@@ -1,0 +1,22 @@
+name: Feature request
+description: Suggest a change to the terminal interface or CLI.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please use fictional examples and leave out private diary data.
+  - type: textarea
+    id: task
+    attributes:
+      label: What are you trying to do?
+      description: Describe where the current workflow gets in your way.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: How would you like it to work?
+      description: A short example with keys, commands or expected output is helpful.
+    validations:
+      required: true

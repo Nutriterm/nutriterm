@@ -1,0 +1,34 @@
+name: Food search or nutrition data
+description: Report a missing food, unexpected search result, serving size or nutrient value.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use a public food name or a made-up example. Please leave out personal meals, diary files and screenshots of real records.
+  - type: input
+    id: query
+    attributes:
+      label: What did you search for?
+      description: Include the exact search text. Add a food ID if you know it.
+      placeholder: oat milk
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What did you see and what did you expect?
+      description: For a serving or nutrient value, include the amount, units and preparation method if relevant.
+    validations:
+      required: true
+  - type: input
+    id: source
+    attributes:
+      label: Reference for a correction
+      description: A public source link or USDA food ID helps us check the value.
+  - type: input
+    id: catalog
+    attributes:
+      label: Version and food catalog
+      description: Which version of Nutriterm and which bundled or optional food source did you use?
+      placeholder: v0.1.0, bundled foods

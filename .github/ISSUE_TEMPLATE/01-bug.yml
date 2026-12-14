@@ -1,0 +1,31 @@
+name: Bug report
+description: Report a crash, installation problem or unexpected behavior.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use a fictional example. Keep real diary entries, exports, backups and personal screenshots private.
+        For security issues, follow [SECURITY.md](https://github.com/Nutriterm/nutriterm/blob/main/SECURITY.md).
+  - type: input
+    id: environment
+    attributes:
+      label: Version and environment
+      description: Include the Nutriterm version or commit, operating system, terminal and installation method. If installation failed, give the archive name or build command.
+      placeholder: v0.1.0, Ubuntu 24.04, GNOME Terminal, Linux x86-64 archive
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can we reproduce it?
+      description: List the keys you pressed or the commands you ran with test data.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What happened and what did you expect?
+      description: Include relevant error text. Remove personal information and file paths.
+    validations:
+      required: true
