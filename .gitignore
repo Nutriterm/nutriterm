@@ -1,0 +1,11 @@
+/target/
+**/*.rs.bk
+*.sqlite
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-*
+/config.toml
+/diary-backup*/
+.DS_Store
+__pycache__/

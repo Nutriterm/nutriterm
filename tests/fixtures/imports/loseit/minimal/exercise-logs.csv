@@ -1,0 +1,4 @@
+Date,Name,Icon,Type,Quantity,Units,Calories,Deleted
+05/06/2026,Aerobics,Calisthenics,Exercise,30,minutes,-180.0,0
+05/06/2026,Walking,Walk,Exercise,45,minutes,-200.0,0
+05/06/2026,Deleted Exercise,X,Exercise,30,minutes,-100,1

@@ -1,0 +1,99 @@
+{
+  "_about": "Expected nutrient IDs, display order and units for the terminal dashboard.",
+  "sections": {
+    "summary": [
+      {"id": "1008", "name": "Energy", "unit": "kcal"},
+      {"id": "1003", "name": "Protein", "unit": "g"},
+      {"id": "1005", "name": "Carbohydrate", "unit": "g"},
+      {"id": "1004", "name": "Total Fat", "unit": "g"}
+    ],
+    "fats": [
+      {"id": "1258", "name": "Saturated", "unit": "g"},
+      {"id": "1292", "name": "Monounsaturated", "unit": "g"},
+      {"id": "1293", "name": "Polyunsaturated", "unit": "g"},
+      {"id": "1257", "name": "Trans Fat", "unit": "g"},
+      {"id": "1253", "name": "Cholesterol", "unit": "mg"},
+      {"id": "1268", "name": "Oleic (18:1)", "unit": "g"},
+      {"id": "1269", "name": "Linoleic (18:2, n-6)", "unit": "g"},
+      {"id": "1270", "name": "Alpha-Linolenic (18:3)", "unit": "g"},
+      {"id": "1278", "name": "EPA (20:5, n-3)", "unit": "g"},
+      {"id": "1272", "name": "DHA (22:6, n-3)", "unit": "g"}
+    ],
+    "carbs": [
+      {"id": "1079", "name": "Fiber (total)", "unit": "g"},
+      {"id": "1082", "name": "Fiber (soluble)", "unit": "g"},
+      {"id": "1084", "name": "Fiber (insoluble)", "unit": "g"},
+      {"id": "2000", "name": "Sugars (total)", "unit": "g"},
+      {"id": "1235", "name": "Added Sugars", "unit": "g"},
+      {"id": "1010", "name": "Sucrose", "unit": "g"},
+      {"id": "1011", "name": "Glucose", "unit": "g"},
+      {"id": "1012", "name": "Fructose", "unit": "g"},
+      {"id": "1013", "name": "Lactose", "unit": "g"},
+      {"id": "1009", "name": "Starch", "unit": "g"}
+    ],
+    "essential_aa": [
+      {"id": "1221", "name": "Histidine", "unit": "g"},
+      {"id": "1212", "name": "Isoleucine", "unit": "g"},
+      {"id": "1213", "name": "Leucine", "unit": "g"},
+      {"id": "1214", "name": "Lysine", "unit": "g"},
+      {"id": "1215", "name": "Methionine", "unit": "g"},
+      {"id": "1217", "name": "Phenylalanine", "unit": "g"},
+      {"id": "1211", "name": "Threonine", "unit": "g"},
+      {"id": "1210", "name": "Tryptophan", "unit": "g"},
+      {"id": "1219", "name": "Valine", "unit": "g"}
+    ],
+    "other_aa": [
+      {"id": "1222", "name": "Alanine", "unit": "g"},
+      {"id": "1220", "name": "Arginine", "unit": "g"},
+      {"id": "1223", "name": "Aspartic Acid", "unit": "g"},
+      {"id": "1224", "name": "Glutamic Acid", "unit": "g"},
+      {"id": "1225", "name": "Glycine", "unit": "g"},
+      {"id": "1226", "name": "Proline", "unit": "g"},
+      {"id": "1227", "name": "Serine", "unit": "g"},
+      {"id": "1218", "name": "Tyrosine", "unit": "g"}
+    ],
+    "vitamins": [
+      {"id": "1106", "name": "Vitamin A (RAE)", "unit": "mcg"},
+      {"id": "1162", "name": "Vitamin C", "unit": "mg"},
+      {"id": "1114", "name": "Vitamin D", "unit": "mcg"},
+      {"id": "1109", "name": "Vitamin E", "unit": "mg"},
+      {"id": "1185", "name": "Vitamin K", "unit": "mcg"},
+      {"id": "1165", "name": "Thiamin (B1)", "unit": "mg"},
+      {"id": "1166", "name": "Riboflavin (B2)", "unit": "mg"},
+      {"id": "1167", "name": "Niacin (B3)", "unit": "mg"},
+      {"id": "1170", "name": "Pantothenic Acid (B5)", "unit": "mg"},
+      {"id": "1175", "name": "Vitamin B6", "unit": "mg"},
+      {"id": "1176", "name": "Biotin (B7)", "unit": "mcg"},
+      {"id": "1190", "name": "Folate (DFE)", "unit": "mcg"},
+      {"id": "1186", "name": "Folic acid", "unit": "mcg"},
+      {"id": "1178", "name": "Vitamin B12", "unit": "mcg"}
+    ],
+    "carotenoids": [
+      {"id": "1180", "name": "Choline", "unit": "mg"},
+      {"id": "1105", "name": "Retinol", "unit": "mcg"},
+      {"id": "1107", "name": "Beta-Carotene", "unit": "mcg"},
+      {"id": "1108", "name": "Alpha-Carotene", "unit": "mcg"},
+      {"id": "1122", "name": "Lycopene", "unit": "mcg"},
+      {"id": "1123", "name": "Lutein + Zeaxanthin", "unit": "mcg"}
+    ],
+    "minerals": [
+      {"id": "1087", "name": "Calcium", "unit": "mg"},
+      {"id": "1089", "name": "Iron", "unit": "mg"},
+      {"id": "1090", "name": "Magnesium", "unit": "mg"},
+      {"id": "1091", "name": "Phosphorus", "unit": "mg"},
+      {"id": "1092", "name": "Potassium", "unit": "mg"},
+      {"id": "1093", "name": "Sodium", "unit": "mg"},
+      {"id": "1095", "name": "Zinc", "unit": "mg"},
+      {"id": "1098", "name": "Copper", "unit": "mg"},
+      {"id": "1101", "name": "Manganese", "unit": "mg"},
+      {"id": "1103", "name": "Selenium", "unit": "mcg"},
+      {"id": "1100", "name": "Iodine", "unit": "mcg"}
+    ],
+    "other": [
+      {"id": "1051", "name": "Water", "unit": "g"},
+      {"id": "1018", "name": "Alcohol", "unit": "g"},
+      {"id": "1057", "name": "Caffeine", "unit": "mg"},
+      {"id": "1058", "name": "Theobromine", "unit": "mg"}
+    ]
+  }
+}

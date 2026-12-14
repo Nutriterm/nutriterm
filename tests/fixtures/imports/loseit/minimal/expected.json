@@ -1,0 +1,211 @@
+{
+  "source": "loseit",
+  "files_processed": [
+    "custom-foods.csv",
+    "exercise-logs.csv",
+    "food-logs.csv",
+    "notes.csv",
+    "recipes.csv",
+    "weights.csv"
+  ],
+  "files_skipped": [
+    {
+      "file": "daily-calorie-summary.csv",
+      "reason": "computed_locally"
+    }
+  ],
+  "warnings": [],
+  "unknown_headers": [],
+  "custom_foods": [
+    {
+      "external_id": "diary|Apple, Medium|1.0|Each",
+      "name": "Apple, Medium",
+      "serving_description": "1.0 Each",
+      "comments": null,
+      "category": null,
+      "nutrients": {
+        "1003": 0.5,
+        "1004": 0.3,
+        "1005": 25,
+        "1008": 95,
+        "1079": 4.4,
+        "1093": 2,
+        "1253": 0,
+        "1258": 0.05,
+        "2000": 19
+      }
+    },
+    {
+      "external_id": "diary|Banana|1.0|Each",
+      "name": "Banana",
+      "serving_description": "1.0 Each",
+      "comments": null,
+      "category": null,
+      "nutrients": {
+        "1003": 1.48,
+        "1004": 0.45,
+        "1005": 31.6,
+        "1008": 121,
+        "1079": 3.54,
+        "1093": 1,
+        "1253": 0,
+        "1258": 0.15,
+        "2000": 16.63
+      }
+    },
+    {
+      "external_id": "diary|Chicken Breast|100.0|g",
+      "name": "Chicken Breast",
+      "serving_description": "100.0 g",
+      "comments": null,
+      "category": null,
+      "nutrients": {
+        "1003": 31,
+        "1004": 3.6,
+        "1005": 0,
+        "1008": 165,
+        "1079": 0,
+        "1093": 74,
+        "1253": 0,
+        "1258": 1,
+        "2000": 0
+      }
+    },
+    {
+      "external_id": "diary|Tortilla Chips|14.0|Servings",
+      "name": "Tortilla Chips",
+      "serving_description": "14.0 Servings",
+      "comments": null,
+      "category": null,
+      "nutrients": {
+        "1003": 28,
+        "1004": 112,
+        "1005": 224,
+        "1008": 1960,
+        "1079": 14,
+        "1093": 2940,
+        "1253": 0,
+        "1258": 14,
+        "2000": 0
+      }
+    },
+    {
+      "external_id": "food_export|abc123uniqueid001",
+      "name": "Whey Protein",
+      "serving_description": "1.0 Serving",
+      "comments": null,
+      "category": null,
+      "nutrients": {
+        "1003": 26,
+        "1004": 2.5,
+        "1005": 4,
+        "1008": 140,
+        "1079": 0,
+        "1093": 4,
+        "1253": 35,
+        "1258": 1.5,
+        "2000": 2
+      }
+    },
+    {
+      "external_id": "recipe|def456uniqueid002",
+      "name": "My Smoothie",
+      "serving_description": "1.0 Serving",
+      "comments": null,
+      "category": null,
+      "nutrients": {
+        "1003": 20,
+        "1004": 5,
+        "1005": 40,
+        "1008": 250,
+        "1079": 3,
+        "1093": 100,
+        "1253": 0,
+        "1258": 1,
+        "2000": 15
+      }
+    }
+  ],
+  "diary_entries": [
+    {
+      "external_id": "2026-05-06|0",
+      "date": "2026-05-06",
+      "meal": "Breakfast",
+      "food_external_id": "diary|Apple, Medium|1.0|Each",
+      "qty": 1,
+      "gram_weight": 100
+    },
+    {
+      "external_id": "2026-05-06|1",
+      "date": "2026-05-06",
+      "meal": "Breakfast",
+      "food_external_id": "diary|Banana|1.0|Each",
+      "qty": 1,
+      "gram_weight": 100
+    },
+    {
+      "external_id": "2026-05-06|2",
+      "date": "2026-05-06",
+      "meal": "Lunch",
+      "food_external_id": "diary|Tortilla Chips|14.0|Servings",
+      "qty": 1,
+      "gram_weight": 100
+    },
+    {
+      "external_id": "2026-05-07|0",
+      "date": "2026-05-07",
+      "meal": "Dinner",
+      "food_external_id": "diary|Chicken Breast|100.0|g",
+      "qty": 1,
+      "gram_weight": 100
+    }
+  ],
+  "daily_meals": [
+    {
+      "external_id": "2026-05-06|Breakfast",
+      "date": "2026-05-06",
+      "meal_name": "Breakfast"
+    },
+    {
+      "external_id": "2026-05-06|Lunch",
+      "date": "2026-05-06",
+      "meal_name": "Lunch"
+    },
+    {
+      "external_id": "2026-05-07|Dinner",
+      "date": "2026-05-07",
+      "meal_name": "Dinner"
+    }
+  ],
+  "weight_log": [
+    {
+      "external_id": "2026-05-06",
+      "date": "2026-05-06",
+      "weight_kg": 85.73
+    }
+  ],
+  "body_fat_log": [],
+  "activity_entries": [
+    {
+      "external_id": "2026-05-06|0",
+      "date": "2026-05-06",
+      "name": "Aerobics",
+      "kcal": 180,
+      "duration_min": 30
+    },
+    {
+      "external_id": "2026-05-06|1",
+      "date": "2026-05-06",
+      "name": "Walking",
+      "kcal": 200,
+      "duration_min": 45
+    }
+  ],
+  "daily_notes": [
+    {
+      "external_id": "2026-05-06",
+      "date": "2026-05-06",
+      "note": "Felt good today"
+    }
+  ]
+}

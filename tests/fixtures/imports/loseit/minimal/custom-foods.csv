@@ -1,0 +1,2 @@
+Name,UniqueId,Brand,Image,Quantity,Measure,Calories,Fat (g),Protein (g),Carbohydrates (g),Saturated Fat (g),Sugars (g),Fiber (g),Cholesterol (mg),Sodium (mg)
+"Whey Protein",abc123uniqueid001,Test Brand,Powder,1.0,Serving,140.0,2.50,26,4,1.50,2,0,35,4

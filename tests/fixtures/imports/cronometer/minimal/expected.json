@@ -1,0 +1,215 @@
+{
+  "source": "cronometer",
+  "files_processed": [
+    "Cronometer_Biometric_Export.csv",
+    "Cronometer_Exercise_Export.csv",
+    "Cronometer_Food_Export.csv",
+    "Cronometer_Food_Recipe_Export.csv",
+    "Cronometer_Notes_Export.csv",
+    "Cronometer_Recipe_Export.csv"
+  ],
+  "files_skipped": [
+    {
+      "file": "Cronometer_Daily_Nutrition_Export.csv",
+      "reason": "computed_locally"
+    }
+  ],
+  "warnings": [
+    {
+      "file": "Cronometer_Biometric_Export.csv",
+      "row": 3,
+      "message": "Skipped unsupported metric: Respiration Rate"
+    }
+  ],
+  "unknown_headers": [],
+  "custom_foods": [
+    {
+      "external_id": "diary|Apple, raw|1.00 medium",
+      "name": "Apple, raw",
+      "serving_description": "1.00 medium",
+      "comments": null,
+      "category": "Fruits and Fruit Juices",
+      "nutrients": {
+        "1003": 0.5,
+        "1004": 0.3,
+        "1005": 25,
+        "1008": 95,
+        "1079": 4.4,
+        "1087": 11,
+        "1089": 0.2,
+        "1093": 2,
+        "1162": 8.4,
+        "1258": 0.05
+      }
+    },
+    {
+      "external_id": "diary|Apple, raw|2.00 medium",
+      "name": "Apple, raw",
+      "serving_description": "2.00 medium",
+      "comments": null,
+      "category": "Fruits and Fruit Juices",
+      "nutrients": {
+        "1003": 1,
+        "1004": 0.6,
+        "1005": 50,
+        "1008": 190,
+        "1079": 8.8,
+        "1087": 22,
+        "1089": 0.4,
+        "1093": 4,
+        "1162": 16.8,
+        "1258": 0.1
+      }
+    },
+    {
+      "external_id": "diary|Chicken Breast, Cooked|100.00 g",
+      "name": "Chicken Breast, Cooked",
+      "serving_description": "100.00 g",
+      "comments": null,
+      "category": "Poultry Products",
+      "nutrients": {
+        "1003": 31,
+        "1004": 3.6,
+        "1005": 0,
+        "1008": 165,
+        "1079": 0,
+        "1087": 15,
+        "1089": 1,
+        "1093": 74,
+        "1162": 0,
+        "1258": 1
+      }
+    },
+    {
+      "external_id": "diary|GNC, Vitamin C, 1000mg|1.00 caplet",
+      "name": "GNC, Vitamin C, 1000mg",
+      "serving_description": "1.00 caplet",
+      "comments": null,
+      "category": "Supplements",
+      "nutrients": {
+        "1162": 1000
+      }
+    },
+    {
+      "external_id": "food_export|71233903",
+      "name": "Test Smoothie",
+      "serving_description": "Serving",
+      "comments": "Daily breakfast",
+      "category": null,
+      "nutrients": {
+        "1003": 15,
+        "1004": 12,
+        "1005": 45,
+        "1008": 350,
+        "1162": 30
+      }
+    },
+    {
+      "external_id": "recipe|71233713",
+      "name": "Family Pasta",
+      "serving_description": "full recipe — 800.0g",
+      "comments": "Sunday dinner",
+      "category": null,
+      "nutrients": {
+        "1003": 55,
+        "1004": 30,
+        "1005": 180,
+        "1008": 1200,
+        "1162": 4
+      }
+    }
+  ],
+  "diary_entries": [
+    {
+      "external_id": "2025-05-09|0",
+      "date": "2025-05-09",
+      "meal": "Cronometer Import",
+      "food_external_id": "diary|Apple, raw|1.00 medium",
+      "qty": 1,
+      "gram_weight": 100
+    },
+    {
+      "external_id": "2025-05-09|1",
+      "date": "2025-05-09",
+      "meal": "Cronometer Import",
+      "food_external_id": "diary|GNC, Vitamin C, 1000mg|1.00 caplet",
+      "qty": 1,
+      "gram_weight": 100
+    },
+    {
+      "external_id": "2025-05-10|0",
+      "date": "2025-05-10",
+      "meal": "Cronometer Import",
+      "food_external_id": "diary|Chicken Breast, Cooked|100.00 g",
+      "qty": 1,
+      "gram_weight": 100
+    },
+    {
+      "external_id": "2025-05-10|1",
+      "date": "2025-05-10",
+      "meal": "Cronometer Import",
+      "food_external_id": "diary|Apple, raw|2.00 medium",
+      "qty": 1,
+      "gram_weight": 100
+    }
+  ],
+  "daily_meals": [
+    {
+      "external_id": "2025-05-09|Cronometer Import",
+      "date": "2025-05-09",
+      "meal_name": "Cronometer Import"
+    },
+    {
+      "external_id": "2025-05-10|Cronometer Import",
+      "date": "2025-05-10",
+      "meal_name": "Cronometer Import"
+    }
+  ],
+  "weight_log": [
+    {
+      "external_id": "2026-05-06",
+      "date": "2026-05-06",
+      "weight_kg": 70.31
+    },
+    {
+      "external_id": "2026-05-07",
+      "date": "2026-05-07",
+      "weight_kg": 70.2
+    }
+  ],
+  "body_fat_log": [
+    {
+      "external_id": "2026-05-05",
+      "date": "2026-05-05",
+      "body_fat_pct": 18.5
+    }
+  ],
+  "activity_entries": [
+    {
+      "external_id": "2025-06-19|0",
+      "date": "2025-06-19",
+      "name": "Running General, Hard",
+      "kcal": 303,
+      "duration_min": 32.5
+    },
+    {
+      "external_id": "2025-06-20|0",
+      "date": "2025-06-20",
+      "name": "Cycling, Light",
+      "kcal": 280,
+      "duration_min": 45
+    }
+  ],
+  "daily_notes": [
+    {
+      "external_id": "2025-06-22",
+      "date": "2025-06-22",
+      "note": "450cals running"
+    },
+    {
+      "external_id": "2025-06-23",
+      "date": "2025-06-23",
+      "note": "Felt good today"
+    }
+  ]
+}

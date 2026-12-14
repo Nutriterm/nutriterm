@@ -1,0 +1,5 @@
+Day,Food Name,Amount,Energy (kcal),Carbs (g),Fiber (g),Protein (g),Fat (g),Saturated (g),Vitamin C (mg),Calcium (mg),Iron (mg),Sodium (mg),Category
+2025-05-09,"Apple, raw","1.00 medium",95.00,25.00,4.40,0.50,0.30,0.05,8.40,11.00,0.20,2.00,"Fruits and Fruit Juices"
+2025-05-09,"GNC, Vitamin C, 1000mg","1.00 caplet",,,,,,,1000.00,,,,"Supplements"
+2025-05-10,"Chicken Breast, Cooked","100.00 g",165.00,0.00,0.00,31.00,3.60,1.00,0.00,15.00,1.00,74.00,"Poultry Products"
+2025-05-10,"Apple, raw","2.00 medium",190.00,50.00,8.80,1.00,0.60,0.10,16.80,22.00,0.40,4.00,"Fruits and Fruit Juices"

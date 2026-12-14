@@ -1,0 +1,46 @@
+nutriterm
+Copyright 2026 Richly Labs Inc.
+
+This product includes software developed by Richly Labs Inc.
+(https://richly.fyi).
+
+Nutriterm(TM) is a trademark of Richly Labs Inc.
+
+================================================================================
+Bundled data attributions
+================================================================================
+
+This product includes nutrition data from the USDA FoodData Central
+SR Legacy and FNDDS datasets (https://fdc.nal.usda.gov/), published by
+the United States Department of Agriculture as a work of the U.S.
+government and in the public domain within the United States.
+
+This product includes a curated supplement dataset authored by
+Richly Labs Inc., referencing nutrient identifiers drawn from the
+USDA FoodData Central system.
+
+The 294 activities use metabolic equivalent (MET) estimates from the
+Compendium of Physical Activities (https://pacompendium.com/). Some
+estimates reflect the 2011 edition and differ from current tables.
+
+Optional data sources
+
+  - USDA FoodData Central (Branded Foods) — public domain
+    https://fdc.nal.usda.gov/
+
+  - NIH Dietary Supplement Label Database (DSLD) — public domain
+    https://dsld.od.nih.gov/
+
+  - Open Food Facts — Open Database License (ODbL) v1.0
+    https://world.openfoodfacts.org/
+    https://opendatacommons.org/licenses/odbl/1-0/
+    Data imported from Open Food Facts remains subject to ODbL and
+    any derivative database you redistribute must comply with it.
+
+================================================================================
+Third-party software
+================================================================================
+
+THIRD_PARTY_NOTICES.md lists the Rust dependencies and their licenses.
+Binary archives include the license texts in THIRD_PARTY_LICENSES.txt.
+SQLite is in the public domain (https://sqlite.org/copyright.html).

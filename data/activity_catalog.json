@@ -1,0 +1,2060 @@
+[
+  {
+    "id": 1,
+    "name": "Running, 4 mph (15 min/mile, very slow jog)",
+    "category": "running",
+    "met": 6.0,
+    "intensity": "moderate"
+  },
+  {
+    "id": 2,
+    "name": "Running, 5 mph (12 min/mile)",
+    "category": "running",
+    "met": 8.3,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 3,
+    "name": "Running, 5.2 mph (11.5 min/mile)",
+    "category": "running",
+    "met": 9.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 4,
+    "name": "Running, 6 mph (10 min/mile)",
+    "category": "running",
+    "met": 9.8,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 5,
+    "name": "Running, 6.7 mph (9 min/mile)",
+    "category": "running",
+    "met": 10.5,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 6,
+    "name": "Running, 7 mph (8.5 min/mile)",
+    "category": "running",
+    "met": 11.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 7,
+    "name": "Running, 7.5 mph (8 min/mile)",
+    "category": "running",
+    "met": 11.5,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 8,
+    "name": "Running, 8 mph (7.5 min/mile)",
+    "category": "running",
+    "met": 11.8,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 9,
+    "name": "Running, 8.6 mph (7 min/mile)",
+    "category": "running",
+    "met": 12.3,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 10,
+    "name": "Running, 9 mph (6.5 min/mile)",
+    "category": "running",
+    "met": 12.8,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 11,
+    "name": "Running, 10 mph (6 min/mile)",
+    "category": "running",
+    "met": 14.5,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 12,
+    "name": "Running, 10.9 mph (5.5 min/mile)",
+    "category": "running",
+    "met": 16.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 13,
+    "name": "Running, 12 mph (5 min/mile)",
+    "category": "running",
+    "met": 19.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 14,
+    "name": "Running, 13 mph (4.6 min/mile)",
+    "category": "running",
+    "met": 19.8,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 15,
+    "name": "Running, 14 mph (4.3 min/mile)",
+    "category": "running",
+    "met": 23.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 16,
+    "name": "Running, cross-country",
+    "category": "running",
+    "met": 9.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 17,
+    "name": "Running, in place",
+    "category": "running",
+    "met": 8.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 18,
+    "name": "Running, on a track, team practice",
+    "category": "running",
+    "met": 10.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 19,
+    "name": "Running, training, pushing wheelchair",
+    "category": "running",
+    "met": 8.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 20,
+    "name": "Running, marathon",
+    "category": "running",
+    "met": 13.3,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 21,
+    "name": "Running, stairs, up",
+    "category": "running",
+    "met": 15.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 22,
+    "name": "Jogging, general",
+    "category": "running",
+    "met": 7.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 23,
+    "name": "Jogging, on mini-tramp",
+    "category": "running",
+    "met": 4.5,
+    "intensity": "moderate"
+  },
+  {
+    "id": 24,
+    "name": "Walking, 2 mph (slow, level)",
+    "category": "walking",
+    "met": 2.8,
+    "intensity": "light"
+  },
+  {
+    "id": 25,
+    "name": "Walking, 2.5 mph (level, firm surface)",
+    "category": "walking",
+    "met": 3.0,
+    "intensity": "moderate"
+  },
+  {
+    "id": 26,
+    "name": "Walking, 3 mph (moderate, level)",
+    "category": "walking",
+    "met": 3.5,
+    "intensity": "moderate"
+  },
+  {
+    "id": 27,
+    "name": "Walking, 3.5 mph (brisk, level)",
+    "category": "walking",
+    "met": 4.3,
+    "intensity": "moderate"
+  },
+  {
+    "id": 28,
+    "name": "Walking, 4 mph (very brisk)",
+    "category": "walking",
+    "met": 5.0,
+    "intensity": "moderate"
+  },
+  {
+    "id": 29,
+    "name": "Walking, 4.5 mph (very, very brisk)",
+    "category": "walking",
+    "met": 7.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 30,
+    "name": "Walking, 5 mph (race walking)",
+    "category": "walking",
+    "met": 8.3,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 31,
+    "name": "Walking, uphill, 3.5 mph, 1–5% grade",
+    "category": "walking",
+    "met": 5.3,
+    "intensity": "moderate"
+  },
+  {
+    "id": 32,
+    "name": "Walking, uphill, 3.5 mph, 6–15% grade",
+    "category": "walking",
+    "met": 8.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 33,
+    "name": "Walking, downstairs",
+    "category": "walking",
+    "met": 3.5,
+    "intensity": "moderate"
+  },
+  {
+    "id": 34,
+    "name": "Walking, upstairs",
+    "category": "walking",
+    "met": 8.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 35,
+    "name": "Walking the dog",
+    "category": "walking",
+    "met": 3.0,
+    "intensity": "moderate"
+  },
+  {
+    "id": 36,
+    "name": "Walking, pushing stroller, 2.5–3 mph",
+    "category": "walking",
+    "met": 4.0,
+    "intensity": "moderate"
+  },
+  {
+    "id": 37,
+    "name": "Walking, with a backpack",
+    "category": "walking",
+    "met": 7.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 38,
+    "name": "Hiking, cross-country",
+    "category": "walking",
+    "met": 6.0,
+    "intensity": "moderate"
+  },
+  {
+    "id": 39,
+    "name": "Hiking, mountain climbing, no load",
+    "category": "walking",
+    "met": 7.5,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 40,
+    "name": "Hiking, with a 10–20 lb pack",
+    "category": "walking",
+    "met": 7.3,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 41,
+    "name": "Hiking, with a 21–42 lb pack",
+    "category": "walking",
+    "met": 8.5,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 42,
+    "name": "Backpacking, hiking with a 42+ lb pack",
+    "category": "walking",
+    "met": 9.5,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 43,
+    "name": "Trail running, easy effort",
+    "category": "walking",
+    "met": 8.5,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 44,
+    "name": "Power walking, 4.5 mph, level, firm surface",
+    "category": "walking",
+    "met": 6.3,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 45,
+    "name": "Stair-stepping, slow pace",
+    "category": "walking",
+    "met": 4.0,
+    "intensity": "moderate"
+  },
+  {
+    "id": 46,
+    "name": "Stair-stepping, fast pace",
+    "category": "walking",
+    "met": 8.8,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 47,
+    "name": "Cycling, leisure, <10 mph",
+    "category": "cycling",
+    "met": 4.0,
+    "intensity": "moderate"
+  },
+  {
+    "id": 48,
+    "name": "Cycling, leisure, 10–11.9 mph",
+    "category": "cycling",
+    "met": 6.8,
+    "intensity": "moderate"
+  },
+  {
+    "id": 49,
+    "name": "Cycling, moderate, 12–13.9 mph",
+    "category": "cycling",
+    "met": 8.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 50,
+    "name": "Cycling, fast, 14–15.9 mph",
+    "category": "cycling",
+    "met": 10.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 51,
+    "name": "Cycling, racing, 16–19 mph",
+    "category": "cycling",
+    "met": 12.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 52,
+    "name": "Cycling, racing, >20 mph",
+    "category": "cycling",
+    "met": 15.8,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 53,
+    "name": "Cycling, BMX",
+    "category": "cycling",
+    "met": 8.5,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 54,
+    "name": "Cycling, mountain, general",
+    "category": "cycling",
+    "met": 8.5,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 55,
+    "name": "Cycling, mountain, uphill, vigorous",
+    "category": "cycling",
+    "met": 14.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 56,
+    "name": "Cycling, mountain, downhill, vigorous",
+    "category": "cycling",
+    "met": 6.5,
+    "intensity": "moderate"
+  },
+  {
+    "id": 57,
+    "name": "Bike commuting, light effort",
+    "category": "cycling",
+    "met": 5.5,
+    "intensity": "moderate"
+  },
+  {
+    "id": 58,
+    "name": "Stationary cycling, very light, 30–50 watts",
+    "category": "cycling",
+    "met": 3.5,
+    "intensity": "moderate"
+  },
+  {
+    "id": 59,
+    "name": "Stationary cycling, light, 51–89 watts",
+    "category": "cycling",
+    "met": 5.8,
+    "intensity": "moderate"
+  },
+  {
+    "id": 60,
+    "name": "Stationary cycling, moderate, 90–100 watts",
+    "category": "cycling",
+    "met": 6.8,
+    "intensity": "moderate"
+  },
+  {
+    "id": 61,
+    "name": "Stationary cycling, vigorous, 101–160 watts",
+    "category": "cycling",
+    "met": 8.8,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 62,
+    "name": "Stationary cycling, very vigorous, 161–200 W",
+    "category": "cycling",
+    "met": 11.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 63,
+    "name": "Stationary cycling, racing, >200 watts",
+    "category": "cycling",
+    "met": 14.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 64,
+    "name": "Stationary cycling, RPM/Spin class",
+    "category": "cycling",
+    "met": 8.5,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 65,
+    "name": "Unicycling",
+    "category": "cycling",
+    "met": 5.0,
+    "intensity": "moderate"
+  },
+  {
+    "id": 66,
+    "name": "Swimming laps, freestyle, slow, light effort",
+    "category": "swimming",
+    "met": 5.8,
+    "intensity": "moderate"
+  },
+  {
+    "id": 67,
+    "name": "Swimming laps, freestyle, moderate effort",
+    "category": "swimming",
+    "met": 8.3,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 68,
+    "name": "Swimming laps, freestyle, fast, vigorous",
+    "category": "swimming",
+    "met": 9.8,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 69,
+    "name": "Swimming, backstroke, recreational",
+    "category": "swimming",
+    "met": 4.8,
+    "intensity": "moderate"
+  },
+  {
+    "id": 70,
+    "name": "Swimming, backstroke, training/competition",
+    "category": "swimming",
+    "met": 9.5,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 71,
+    "name": "Swimming, breaststroke, recreational",
+    "category": "swimming",
+    "met": 5.3,
+    "intensity": "moderate"
+  },
+  {
+    "id": 72,
+    "name": "Swimming, breaststroke, training/competition",
+    "category": "swimming",
+    "met": 10.3,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 73,
+    "name": "Swimming, butterfly, general",
+    "category": "swimming",
+    "met": 13.8,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 74,
+    "name": "Swimming, sidestroke, general",
+    "category": "swimming",
+    "met": 7.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 75,
+    "name": "Swimming, treading water, moderate",
+    "category": "swimming",
+    "met": 3.5,
+    "intensity": "moderate"
+  },
+  {
+    "id": 76,
+    "name": "Swimming, treading water, vigorous",
+    "category": "swimming",
+    "met": 9.8,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 77,
+    "name": "Swimming, leisurely, not laps, general",
+    "category": "swimming",
+    "met": 6.0,
+    "intensity": "moderate"
+  },
+  {
+    "id": 78,
+    "name": "Water aerobics, water calisthenics",
+    "category": "swimming",
+    "met": 5.3,
+    "intensity": "moderate"
+  },
+  {
+    "id": 79,
+    "name": "Water polo",
+    "category": "swimming",
+    "met": 10.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 80,
+    "name": "Water jogging",
+    "category": "swimming",
+    "met": 9.8,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 81,
+    "name": "Surfing, body or board, general",
+    "category": "swimming",
+    "met": 3.0,
+    "intensity": "moderate"
+  },
+  {
+    "id": 82,
+    "name": "Surfing, board, competitive",
+    "category": "swimming",
+    "met": 5.0,
+    "intensity": "moderate"
+  },
+  {
+    "id": 83,
+    "name": "Kayaking, moderate effort",
+    "category": "swimming",
+    "met": 5.0,
+    "intensity": "moderate"
+  },
+  {
+    "id": 84,
+    "name": "Kayaking, vigorous effort",
+    "category": "swimming",
+    "met": 12.5,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 85,
+    "name": "Canoeing, rowing, leisure",
+    "category": "swimming",
+    "met": 3.5,
+    "intensity": "moderate"
+  },
+  {
+    "id": 86,
+    "name": "Canoeing, rowing, moderate effort",
+    "category": "swimming",
+    "met": 5.8,
+    "intensity": "moderate"
+  },
+  {
+    "id": 87,
+    "name": "Canoeing, rowing, vigorous effort",
+    "category": "swimming",
+    "met": 12.5,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 88,
+    "name": "Stand-up paddleboarding (SUP)",
+    "category": "swimming",
+    "met": 6.0,
+    "intensity": "moderate"
+  },
+  {
+    "id": 89,
+    "name": "Sailing, leisure",
+    "category": "swimming",
+    "met": 3.0,
+    "intensity": "moderate"
+  },
+  {
+    "id": 90,
+    "name": "Sailing, in competition",
+    "category": "swimming",
+    "met": 4.5,
+    "intensity": "moderate"
+  },
+  {
+    "id": 91,
+    "name": "Snorkeling",
+    "category": "swimming",
+    "met": 5.0,
+    "intensity": "moderate"
+  },
+  {
+    "id": 92,
+    "name": "SCUBA diving, general",
+    "category": "swimming",
+    "met": 7.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 93,
+    "name": "Weight lifting, light/moderate effort",
+    "category": "strength",
+    "met": 3.5,
+    "intensity": "moderate"
+  },
+  {
+    "id": 94,
+    "name": "Weight lifting, vigorous effort, free weights",
+    "category": "strength",
+    "met": 6.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 95,
+    "name": "Weight lifting, powerlifting or bodybuilding",
+    "category": "strength",
+    "met": 6.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 96,
+    "name": "Circuit training, general",
+    "category": "strength",
+    "met": 7.5,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 97,
+    "name": "Circuit training, kettlebell",
+    "category": "strength",
+    "met": 9.8,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 98,
+    "name": "CrossFit, general",
+    "category": "strength",
+    "met": 9.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 99,
+    "name": "Calisthenics, light (push-ups, sit-ups, etc.)",
+    "category": "strength",
+    "met": 3.8,
+    "intensity": "moderate"
+  },
+  {
+    "id": 100,
+    "name": "Calisthenics, vigorous (burpees, jumping jacks)",
+    "category": "strength",
+    "met": 8.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 101,
+    "name": "Bodyweight squats, lunges",
+    "category": "strength",
+    "met": 5.0,
+    "intensity": "moderate"
+  },
+  {
+    "id": 102,
+    "name": "Pull-ups, push-ups, vigorous effort",
+    "category": "strength",
+    "met": 8.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 103,
+    "name": "Resistance band training",
+    "category": "strength",
+    "met": 3.5,
+    "intensity": "moderate"
+  },
+  {
+    "id": 104,
+    "name": "Plyometric training, jump training",
+    "category": "strength",
+    "met": 5.5,
+    "intensity": "moderate"
+  },
+  {
+    "id": 105,
+    "name": "TRX/suspension training",
+    "category": "strength",
+    "met": 5.0,
+    "intensity": "moderate"
+  },
+  {
+    "id": 106,
+    "name": "Olympic weightlifting (clean, snatch, jerk)",
+    "category": "strength",
+    "met": 6.5,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 107,
+    "name": "Strongman training",
+    "category": "strength",
+    "met": 8.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 108,
+    "name": "Elliptical trainer, general",
+    "category": "cardio_machine",
+    "met": 5.0,
+    "intensity": "moderate"
+  },
+  {
+    "id": 109,
+    "name": "Elliptical trainer, moderate effort",
+    "category": "cardio_machine",
+    "met": 7.5,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 110,
+    "name": "Elliptical trainer, vigorous effort",
+    "category": "cardio_machine",
+    "met": 9.5,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 111,
+    "name": "Rowing, stationary, light effort",
+    "category": "cardio_machine",
+    "met": 4.8,
+    "intensity": "moderate"
+  },
+  {
+    "id": 112,
+    "name": "Rowing, stationary, moderate effort",
+    "category": "cardio_machine",
+    "met": 7.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 113,
+    "name": "Rowing, stationary, vigorous effort",
+    "category": "cardio_machine",
+    "met": 8.5,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 114,
+    "name": "Rowing, stationary, racing effort",
+    "category": "cardio_machine",
+    "met": 12.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 115,
+    "name": "Stair-climbing machine, general",
+    "category": "cardio_machine",
+    "met": 9.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 116,
+    "name": "Ski machine (Nordic Track, etc.)",
+    "category": "cardio_machine",
+    "met": 9.5,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 117,
+    "name": "Versaclimber, moderate effort",
+    "category": "cardio_machine",
+    "met": 8.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 118,
+    "name": "Treadmill, walking, 3 mph",
+    "category": "cardio_machine",
+    "met": 3.3,
+    "intensity": "moderate"
+  },
+  {
+    "id": 119,
+    "name": "Treadmill, jogging, 5 mph",
+    "category": "cardio_machine",
+    "met": 8.3,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 120,
+    "name": "Treadmill, running, 7 mph",
+    "category": "cardio_machine",
+    "met": 11.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 121,
+    "name": "Yoga, Hatha",
+    "category": "mind_body",
+    "met": 2.5,
+    "intensity": "light"
+  },
+  {
+    "id": 122,
+    "name": "Yoga, Vinyasa flow",
+    "category": "mind_body",
+    "met": 3.3,
+    "intensity": "moderate"
+  },
+  {
+    "id": 123,
+    "name": "Yoga, Bikram (hot yoga)",
+    "category": "mind_body",
+    "met": 4.0,
+    "intensity": "moderate"
+  },
+  {
+    "id": 124,
+    "name": "Yoga, Power",
+    "category": "mind_body",
+    "met": 4.0,
+    "intensity": "moderate"
+  },
+  {
+    "id": 125,
+    "name": "Yoga, Ashtanga",
+    "category": "mind_body",
+    "met": 4.5,
+    "intensity": "moderate"
+  },
+  {
+    "id": 126,
+    "name": "Pilates, general",
+    "category": "mind_body",
+    "met": 3.0,
+    "intensity": "moderate"
+  },
+  {
+    "id": 127,
+    "name": "Pilates, vigorous reformer",
+    "category": "mind_body",
+    "met": 4.0,
+    "intensity": "moderate"
+  },
+  {
+    "id": 128,
+    "name": "Tai Chi",
+    "category": "mind_body",
+    "met": 3.0,
+    "intensity": "moderate"
+  },
+  {
+    "id": 129,
+    "name": "Qigong",
+    "category": "mind_body",
+    "met": 2.5,
+    "intensity": "light"
+  },
+  {
+    "id": 130,
+    "name": "Stretching, general flexibility",
+    "category": "mind_body",
+    "met": 2.3,
+    "intensity": "light"
+  },
+  {
+    "id": 131,
+    "name": "Foam rolling, mobility work",
+    "category": "mind_body",
+    "met": 2.0,
+    "intensity": "light"
+  },
+  {
+    "id": 132,
+    "name": "Meditation (sitting)",
+    "category": "mind_body",
+    "met": 1.3,
+    "intensity": "light"
+  },
+  {
+    "id": 133,
+    "name": "Basketball, casual game",
+    "category": "sports",
+    "met": 6.0,
+    "intensity": "moderate"
+  },
+  {
+    "id": 134,
+    "name": "Basketball, competitive game",
+    "category": "sports",
+    "met": 8.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 135,
+    "name": "Basketball, shooting around",
+    "category": "sports",
+    "met": 4.5,
+    "intensity": "moderate"
+  },
+  {
+    "id": 136,
+    "name": "Soccer, casual",
+    "category": "sports",
+    "met": 7.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 137,
+    "name": "Soccer, competitive",
+    "category": "sports",
+    "met": 10.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 138,
+    "name": "Football, touch or flag",
+    "category": "sports",
+    "met": 8.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 139,
+    "name": "Football, American, competitive",
+    "category": "sports",
+    "met": 8.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 140,
+    "name": "Volleyball, casual",
+    "category": "sports",
+    "met": 3.0,
+    "intensity": "moderate"
+  },
+  {
+    "id": 141,
+    "name": "Volleyball, competitive",
+    "category": "sports",
+    "met": 6.0,
+    "intensity": "moderate"
+  },
+  {
+    "id": 142,
+    "name": "Volleyball, beach",
+    "category": "sports",
+    "met": 8.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 143,
+    "name": "Tennis, doubles",
+    "category": "sports",
+    "met": 6.0,
+    "intensity": "moderate"
+  },
+  {
+    "id": 144,
+    "name": "Tennis, singles",
+    "category": "sports",
+    "met": 8.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 145,
+    "name": "Pickleball, casual",
+    "category": "sports",
+    "met": 4.5,
+    "intensity": "moderate"
+  },
+  {
+    "id": 146,
+    "name": "Pickleball, competitive",
+    "category": "sports",
+    "met": 6.0,
+    "intensity": "moderate"
+  },
+  {
+    "id": 147,
+    "name": "Padel, casual",
+    "category": "sports",
+    "met": 5.5,
+    "intensity": "moderate"
+  },
+  {
+    "id": 148,
+    "name": "Squash, general",
+    "category": "sports",
+    "met": 7.3,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 149,
+    "name": "Racquetball, casual",
+    "category": "sports",
+    "met": 7.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 150,
+    "name": "Badminton, social",
+    "category": "sports",
+    "met": 5.5,
+    "intensity": "moderate"
+  },
+  {
+    "id": 151,
+    "name": "Badminton, competitive",
+    "category": "sports",
+    "met": 7.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 152,
+    "name": "Table tennis (ping pong)",
+    "category": "sports",
+    "met": 4.0,
+    "intensity": "moderate"
+  },
+  {
+    "id": 153,
+    "name": "Hockey, ice, casual",
+    "category": "sports",
+    "met": 8.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 154,
+    "name": "Hockey, field",
+    "category": "sports",
+    "met": 7.8,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 155,
+    "name": "Lacrosse",
+    "category": "sports",
+    "met": 8.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 156,
+    "name": "Rugby, competitive",
+    "category": "sports",
+    "met": 8.3,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 157,
+    "name": "Cricket, batting/bowling",
+    "category": "sports",
+    "met": 4.8,
+    "intensity": "moderate"
+  },
+  {
+    "id": 158,
+    "name": "Baseball, casual",
+    "category": "sports",
+    "met": 5.0,
+    "intensity": "moderate"
+  },
+  {
+    "id": 159,
+    "name": "Softball, fast or slow pitch",
+    "category": "sports",
+    "met": 5.0,
+    "intensity": "moderate"
+  },
+  {
+    "id": 160,
+    "name": "Ultimate frisbee",
+    "category": "sports",
+    "met": 8.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 161,
+    "name": "Frisbee, casual",
+    "category": "sports",
+    "met": 3.0,
+    "intensity": "moderate"
+  },
+  {
+    "id": 162,
+    "name": "Golf, walking, carrying clubs",
+    "category": "sports",
+    "met": 4.3,
+    "intensity": "moderate"
+  },
+  {
+    "id": 163,
+    "name": "Golf, walking, pulling clubs",
+    "category": "sports",
+    "met": 4.3,
+    "intensity": "moderate"
+  },
+  {
+    "id": 164,
+    "name": "Golf, using a power cart",
+    "category": "sports",
+    "met": 3.5,
+    "intensity": "moderate"
+  },
+  {
+    "id": 165,
+    "name": "Golf, driving range",
+    "category": "sports",
+    "met": 3.0,
+    "intensity": "moderate"
+  },
+  {
+    "id": 166,
+    "name": "Bowling",
+    "category": "sports",
+    "met": 3.0,
+    "intensity": "moderate"
+  },
+  {
+    "id": 167,
+    "name": "Billiards, pool",
+    "category": "sports",
+    "met": 2.5,
+    "intensity": "light"
+  },
+  {
+    "id": 168,
+    "name": "Darts",
+    "category": "sports",
+    "met": 2.5,
+    "intensity": "light"
+  },
+  {
+    "id": 169,
+    "name": "Archery, non-hunting",
+    "category": "sports",
+    "met": 4.3,
+    "intensity": "moderate"
+  },
+  {
+    "id": 170,
+    "name": "Skateboarding, general",
+    "category": "sports",
+    "met": 5.0,
+    "intensity": "moderate"
+  },
+  {
+    "id": 171,
+    "name": "Skateboarding, competitive",
+    "category": "sports",
+    "met": 6.0,
+    "intensity": "moderate"
+  },
+  {
+    "id": 172,
+    "name": "Roller skating",
+    "category": "sports",
+    "met": 7.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 173,
+    "name": "Inline skating, recreational",
+    "category": "sports",
+    "met": 7.5,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 174,
+    "name": "Inline skating, racing, >15 mph",
+    "category": "sports",
+    "met": 14.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 175,
+    "name": "Horseback riding, walking",
+    "category": "sports",
+    "met": 3.8,
+    "intensity": "moderate"
+  },
+  {
+    "id": 176,
+    "name": "Horseback riding, trotting",
+    "category": "sports",
+    "met": 5.8,
+    "intensity": "moderate"
+  },
+  {
+    "id": 177,
+    "name": "Horseback riding, galloping",
+    "category": "sports",
+    "met": 7.3,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 178,
+    "name": "Boxing, sparring",
+    "category": "combat",
+    "met": 7.8,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 179,
+    "name": "Boxing, in ring, general",
+    "category": "combat",
+    "met": 12.8,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 180,
+    "name": "Boxing, punching bag",
+    "category": "combat",
+    "met": 5.5,
+    "intensity": "moderate"
+  },
+  {
+    "id": 181,
+    "name": "Kickboxing",
+    "category": "combat",
+    "met": 10.3,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 182,
+    "name": "Martial arts, moderate (judo, karate, taekwondo)",
+    "category": "combat",
+    "met": 10.3,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 183,
+    "name": "Martial arts, intense (BJJ, MMA training)",
+    "category": "combat",
+    "met": 11.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 184,
+    "name": "Wrestling",
+    "category": "combat",
+    "met": 6.0,
+    "intensity": "moderate"
+  },
+  {
+    "id": 185,
+    "name": "Fencing",
+    "category": "combat",
+    "met": 6.0,
+    "intensity": "moderate"
+  },
+  {
+    "id": 186,
+    "name": "Capoeira",
+    "category": "combat",
+    "met": 9.5,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 187,
+    "name": "Rock climbing, ascending or traversing",
+    "category": "climbing",
+    "met": 7.5,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 188,
+    "name": "Rock climbing, rappelling",
+    "category": "climbing",
+    "met": 5.0,
+    "intensity": "moderate"
+  },
+  {
+    "id": 189,
+    "name": "Rock climbing, bouldering",
+    "category": "climbing",
+    "met": 8.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 190,
+    "name": "Rock climbing, indoor (top-rope or lead)",
+    "category": "climbing",
+    "met": 7.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 191,
+    "name": "Mountaineering, general",
+    "category": "climbing",
+    "met": 7.5,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 192,
+    "name": "Caving, spelunking",
+    "category": "climbing",
+    "met": 5.0,
+    "intensity": "moderate"
+  },
+  {
+    "id": 193,
+    "name": "Skiing, downhill, light effort",
+    "category": "winter",
+    "met": 4.3,
+    "intensity": "moderate"
+  },
+  {
+    "id": 194,
+    "name": "Skiing, downhill, moderate effort",
+    "category": "winter",
+    "met": 5.3,
+    "intensity": "moderate"
+  },
+  {
+    "id": 195,
+    "name": "Skiing, downhill, vigorous racing",
+    "category": "winter",
+    "met": 8.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 196,
+    "name": "Skiing, cross-country, slow",
+    "category": "winter",
+    "met": 6.8,
+    "intensity": "moderate"
+  },
+  {
+    "id": 197,
+    "name": "Skiing, cross-country, moderate",
+    "category": "winter",
+    "met": 9.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 198,
+    "name": "Skiing, cross-country, vigorous",
+    "category": "winter",
+    "met": 12.5,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 199,
+    "name": "Skiing, cross-country, racing",
+    "category": "winter",
+    "met": 15.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 200,
+    "name": "Skiing, water",
+    "category": "winter",
+    "met": 6.0,
+    "intensity": "moderate"
+  },
+  {
+    "id": 201,
+    "name": "Snowboarding",
+    "category": "winter",
+    "met": 5.3,
+    "intensity": "moderate"
+  },
+  {
+    "id": 202,
+    "name": "Snowboarding, competitive",
+    "category": "winter",
+    "met": 8.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 203,
+    "name": "Ice skating, general",
+    "category": "winter",
+    "met": 7.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 204,
+    "name": "Ice skating, rapidly, > 9 mph",
+    "category": "winter",
+    "met": 9.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 205,
+    "name": "Ice skating, speed, competitive",
+    "category": "winter",
+    "met": 13.3,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 206,
+    "name": "Snowshoeing, moderate effort",
+    "category": "winter",
+    "met": 5.3,
+    "intensity": "moderate"
+  },
+  {
+    "id": 207,
+    "name": "Snowshoeing, vigorous",
+    "category": "winter",
+    "met": 8.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 208,
+    "name": "Sledding, tobogganing",
+    "category": "winter",
+    "met": 7.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 209,
+    "name": "Curling",
+    "category": "winter",
+    "met": 4.0,
+    "intensity": "moderate"
+  },
+  {
+    "id": 210,
+    "name": "Dancing, general",
+    "category": "dance",
+    "met": 4.5,
+    "intensity": "moderate"
+  },
+  {
+    "id": 211,
+    "name": "Dancing, ballroom, slow",
+    "category": "dance",
+    "met": 3.0,
+    "intensity": "moderate"
+  },
+  {
+    "id": 212,
+    "name": "Dancing, ballroom, fast",
+    "category": "dance",
+    "met": 5.5,
+    "intensity": "moderate"
+  },
+  {
+    "id": 213,
+    "name": "Dancing, ballet or modern, twist, jazz, tap",
+    "category": "dance",
+    "met": 4.8,
+    "intensity": "moderate"
+  },
+  {
+    "id": 214,
+    "name": "Dancing, aerobic, low impact",
+    "category": "dance",
+    "met": 5.0,
+    "intensity": "moderate"
+  },
+  {
+    "id": 215,
+    "name": "Dancing, aerobic, high impact",
+    "category": "dance",
+    "met": 7.3,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 216,
+    "name": "Dancing, Zumba",
+    "category": "dance",
+    "met": 6.5,
+    "intensity": "moderate"
+  },
+  {
+    "id": 217,
+    "name": "Dancing, hip-hop",
+    "category": "dance",
+    "met": 6.0,
+    "intensity": "moderate"
+  },
+  {
+    "id": 218,
+    "name": "Dancing, salsa, merengue, flamenco",
+    "category": "dance",
+    "met": 4.5,
+    "intensity": "moderate"
+  },
+  {
+    "id": 219,
+    "name": "Dancing, line, country, polka",
+    "category": "dance",
+    "met": 4.5,
+    "intensity": "moderate"
+  },
+  {
+    "id": 220,
+    "name": "Dancing, square dancing",
+    "category": "dance",
+    "met": 5.5,
+    "intensity": "moderate"
+  },
+  {
+    "id": 221,
+    "name": "Dancing, disco",
+    "category": "dance",
+    "met": 7.8,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 222,
+    "name": "Cleaning, general light effort",
+    "category": "household",
+    "met": 2.5,
+    "intensity": "light"
+  },
+  {
+    "id": 223,
+    "name": "Cleaning, vigorous effort",
+    "category": "household",
+    "met": 3.5,
+    "intensity": "moderate"
+  },
+  {
+    "id": 224,
+    "name": "Vacuuming",
+    "category": "household",
+    "met": 3.3,
+    "intensity": "moderate"
+  },
+  {
+    "id": 225,
+    "name": "Sweeping, mopping floors",
+    "category": "household",
+    "met": 3.8,
+    "intensity": "moderate"
+  },
+  {
+    "id": 226,
+    "name": "Doing laundry, hanging clothes",
+    "category": "household",
+    "met": 2.3,
+    "intensity": "light"
+  },
+  {
+    "id": 227,
+    "name": "Cooking, food prep",
+    "category": "household",
+    "met": 2.5,
+    "intensity": "light"
+  },
+  {
+    "id": 228,
+    "name": "Washing dishes",
+    "category": "household",
+    "met": 2.0,
+    "intensity": "light"
+  },
+  {
+    "id": 229,
+    "name": "Carrying groceries upstairs",
+    "category": "household",
+    "met": 7.5,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 230,
+    "name": "Moving boxes, packing/unpacking",
+    "category": "household",
+    "met": 5.8,
+    "intensity": "moderate"
+  },
+  {
+    "id": 231,
+    "name": "Moving furniture",
+    "category": "household",
+    "met": 5.8,
+    "intensity": "moderate"
+  },
+  {
+    "id": 232,
+    "name": "Mowing lawn, walking, push mower",
+    "category": "household",
+    "met": 5.8,
+    "intensity": "moderate"
+  },
+  {
+    "id": 233,
+    "name": "Mowing lawn, riding mower",
+    "category": "household",
+    "met": 2.5,
+    "intensity": "light"
+  },
+  {
+    "id": 234,
+    "name": "Gardening, general",
+    "category": "household",
+    "met": 3.8,
+    "intensity": "moderate"
+  },
+  {
+    "id": 235,
+    "name": "Gardening, weeding, kneeling",
+    "category": "household",
+    "met": 4.3,
+    "intensity": "moderate"
+  },
+  {
+    "id": 236,
+    "name": "Gardening, digging, spading",
+    "category": "household",
+    "met": 5.0,
+    "intensity": "moderate"
+  },
+  {
+    "id": 237,
+    "name": "Raking lawn",
+    "category": "household",
+    "met": 4.0,
+    "intensity": "moderate"
+  },
+  {
+    "id": 238,
+    "name": "Shoveling snow, by hand, moderate effort",
+    "category": "household",
+    "met": 5.3,
+    "intensity": "moderate"
+  },
+  {
+    "id": 239,
+    "name": "Shoveling snow, by hand, vigorous",
+    "category": "household",
+    "met": 7.5,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 240,
+    "name": "Chopping wood, splitting logs",
+    "category": "household",
+    "met": 6.3,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 241,
+    "name": "Carrying small child, < 25 lbs",
+    "category": "household",
+    "met": 3.0,
+    "intensity": "moderate"
+  },
+  {
+    "id": 242,
+    "name": "Playing with children, light effort",
+    "category": "household",
+    "met": 2.8,
+    "intensity": "light"
+  },
+  {
+    "id": 243,
+    "name": "Playing with children, moderate effort",
+    "category": "household",
+    "met": 4.0,
+    "intensity": "moderate"
+  },
+  {
+    "id": 244,
+    "name": "Playing with children, vigorous effort",
+    "category": "household",
+    "met": 5.8,
+    "intensity": "moderate"
+  },
+  {
+    "id": 245,
+    "name": "Painting, inside house, papering",
+    "category": "household",
+    "met": 3.3,
+    "intensity": "moderate"
+  },
+  {
+    "id": 246,
+    "name": "Carpentry, general",
+    "category": "household",
+    "met": 3.5,
+    "intensity": "moderate"
+  },
+  {
+    "id": 247,
+    "name": "Home repair, general",
+    "category": "household",
+    "met": 3.0,
+    "intensity": "moderate"
+  },
+  {
+    "id": 248,
+    "name": "Construction, exterior",
+    "category": "household",
+    "met": 6.0,
+    "intensity": "moderate"
+  },
+  {
+    "id": 249,
+    "name": "Carrying load upstairs (16–24 lbs)",
+    "category": "household",
+    "met": 6.0,
+    "intensity": "moderate"
+  },
+  {
+    "id": 250,
+    "name": "Cleaning gutters",
+    "category": "household",
+    "met": 5.0,
+    "intensity": "moderate"
+  },
+  {
+    "id": 251,
+    "name": "Sitting at desk, light office work",
+    "category": "occupation",
+    "met": 1.5,
+    "intensity": "light"
+  },
+  {
+    "id": 252,
+    "name": "Standing, light work, retail clerk",
+    "category": "occupation",
+    "met": 3.0,
+    "intensity": "moderate"
+  },
+  {
+    "id": 253,
+    "name": "Walking, light work, waiter, server",
+    "category": "occupation",
+    "met": 4.0,
+    "intensity": "moderate"
+  },
+  {
+    "id": 254,
+    "name": "Construction work, general, heavy",
+    "category": "occupation",
+    "met": 6.5,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 255,
+    "name": "Farming, milking by hand, cleaning barn",
+    "category": "occupation",
+    "met": 4.3,
+    "intensity": "moderate"
+  },
+  {
+    "id": 256,
+    "name": "Coal mining, general",
+    "category": "occupation",
+    "met": 6.0,
+    "intensity": "moderate"
+  },
+  {
+    "id": 257,
+    "name": "Forestry, planting trees",
+    "category": "occupation",
+    "met": 6.0,
+    "intensity": "moderate"
+  },
+  {
+    "id": 258,
+    "name": "Manual labor, heavy lifting",
+    "category": "occupation",
+    "met": 8.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 259,
+    "name": "Police, directing traffic",
+    "category": "occupation",
+    "met": 2.5,
+    "intensity": "light"
+  },
+  {
+    "id": 260,
+    "name": "Firefighter, general",
+    "category": "occupation",
+    "met": 8.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 261,
+    "name": "Nursing, patient care",
+    "category": "occupation",
+    "met": 3.0,
+    "intensity": "moderate"
+  },
+  {
+    "id": 262,
+    "name": "Teaching, gym class",
+    "category": "occupation",
+    "met": 5.5,
+    "intensity": "moderate"
+  },
+  {
+    "id": 263,
+    "name": "HIIT (high-intensity interval training)",
+    "category": "conditioning",
+    "met": 8.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 264,
+    "name": "Tabata training",
+    "category": "conditioning",
+    "met": 9.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 265,
+    "name": "Boot camp class",
+    "category": "conditioning",
+    "met": 8.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 266,
+    "name": "Aerobics, general",
+    "category": "conditioning",
+    "met": 6.5,
+    "intensity": "moderate"
+  },
+  {
+    "id": 267,
+    "name": "Aerobics, step, 6–8 inch step",
+    "category": "conditioning",
+    "met": 8.5,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 268,
+    "name": "Aerobics, step, 10–12 inch step",
+    "category": "conditioning",
+    "met": 10.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 269,
+    "name": "Aerobics, water",
+    "category": "conditioning",
+    "met": 5.3,
+    "intensity": "moderate"
+  },
+  {
+    "id": 270,
+    "name": "Jumping rope, slow pace",
+    "category": "conditioning",
+    "met": 8.8,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 271,
+    "name": "Jumping rope, moderate pace",
+    "category": "conditioning",
+    "met": 11.8,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 272,
+    "name": "Jumping rope, fast pace",
+    "category": "conditioning",
+    "met": 12.3,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 273,
+    "name": "Jumping jacks",
+    "category": "conditioning",
+    "met": 8.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 274,
+    "name": "Burpees",
+    "category": "conditioning",
+    "met": 9.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 275,
+    "name": "Mountain climbers",
+    "category": "conditioning",
+    "met": 8.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 276,
+    "name": "Rowing ergometer, vigorous interval set",
+    "category": "conditioning",
+    "met": 12.0,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 277,
+    "name": "Sexual activity, general moderate effort",
+    "category": "misc",
+    "met": 2.8,
+    "intensity": "light"
+  },
+  {
+    "id": 278,
+    "name": "Sexual activity, vigorous effort",
+    "category": "misc",
+    "met": 4.0,
+    "intensity": "moderate"
+  },
+  {
+    "id": 279,
+    "name": "Sleeping",
+    "category": "misc",
+    "met": 0.95,
+    "intensity": "light"
+  },
+  {
+    "id": 280,
+    "name": "Lying quietly, watching TV",
+    "category": "misc",
+    "met": 1.3,
+    "intensity": "light"
+  },
+  {
+    "id": 281,
+    "name": "Standing quietly",
+    "category": "misc",
+    "met": 1.3,
+    "intensity": "light"
+  },
+  {
+    "id": 282,
+    "name": "Sitting, playing video games",
+    "category": "misc",
+    "met": 1.0,
+    "intensity": "light"
+  },
+  {
+    "id": 283,
+    "name": "Active video games (Wii Fit, dance games)",
+    "category": "misc",
+    "met": 3.8,
+    "intensity": "moderate"
+  },
+  {
+    "id": 284,
+    "name": "Driving a car or light truck",
+    "category": "misc",
+    "met": 2.5,
+    "intensity": "light"
+  },
+  {
+    "id": 285,
+    "name": "Riding in a car",
+    "category": "misc",
+    "met": 1.3,
+    "intensity": "light"
+  },
+  {
+    "id": 286,
+    "name": "Walking, normal, with crutches",
+    "category": "misc",
+    "met": 5.0,
+    "intensity": "moderate"
+  },
+  {
+    "id": 287,
+    "name": "Wheelchair, self-propelled, general",
+    "category": "misc",
+    "met": 3.5,
+    "intensity": "moderate"
+  },
+  {
+    "id": 288,
+    "name": "Wheelchair, basketball",
+    "category": "misc",
+    "met": 7.8,
+    "intensity": "vigorous"
+  },
+  {
+    "id": 289,
+    "name": "Trampoline jumping, recreational",
+    "category": "misc",
+    "met": 3.5,
+    "intensity": "moderate"
+  },
+  {
+    "id": 290,
+    "name": "Trampoline jumping, competitive",
+    "category": "misc",
+    "met": 4.5,
+    "intensity": "moderate"
+  },
+  {
+    "id": 291,
+    "name": "Hula hooping",
+    "category": "misc",
+    "met": 3.5,
+    "intensity": "moderate"
+  },
+  {
+    "id": 292,
+    "name": "Juggling",
+    "category": "misc",
+    "met": 4.0,
+    "intensity": "moderate"
+  },
+  {
+    "id": 293,
+    "name": "Pole dancing fitness",
+    "category": "misc",
+    "met": 6.0,
+    "intensity": "moderate"
+  },
+  {
+    "id": 294,
+    "name": "Tag, playing with children",
+    "category": "misc",
+    "met": 6.0,
+    "intensity": "moderate"
+  }
+]

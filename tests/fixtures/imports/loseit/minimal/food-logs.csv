@@ -1,0 +1,6 @@
+Date,Name,Icon,Meal,Quantity,Units,Calories,Deleted,Fat (g),Protein (g),Carbohydrates (g),Saturated Fat (g),Sugars (g),Fiber (g),Cholesterol (mg),Sodium (mg)
+05/06/2026,"Apple, Medium",Apple,Breakfast,1.0,Each,95,0,0.30,0.50,25.00,0.05,19.00,4.40,0,2
+05/06/2026,"Banana",Banana,Breakfast,1.0,Each,121,0,0.45,1.48,31.60,0.15,16.63,3.54,0,1
+05/06/2026,"Tortilla Chips",Chip,Lunch,14.0,Servings,"1,960",0,112,28,224,14,0,14,0,2940
+05/06/2026,"Deleted Food",Food,Dinner,1.0,Each,500,1,10,5,80,3,40,5,30,500
+05/07/2026,"Chicken Breast",Chicken,Dinner,100.0,g,165,0,3.60,31,0,1,0,0,0,74

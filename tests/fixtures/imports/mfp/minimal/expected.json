@@ -1,0 +1,159 @@
+{
+  "source": "mfp",
+  "files_processed": [
+    "Exercise-Summary.csv",
+    "Measurement-Summary.csv",
+    "Nutrition-Summary.csv"
+  ],
+  "files_skipped": [],
+  "warnings": [],
+  "unknown_headers": [],
+  "custom_foods": [
+    {
+      "external_id": "mfp_meal|2026-05-04|Dinner",
+      "name": "MFP Dinner — 2026-05-04",
+      "serving_description": "1 meal",
+      "comments": null,
+      "category": null,
+      "nutrients": {
+        "1003": 20.00,
+        "1004": 15.00,
+        "1005": 50.00,
+        "1008": 400.00,
+        "1079": 8.00,
+        "1087": 0.00,
+        "1089": 1.00,
+        "1092": 300.00,
+        "1093": 500.00,
+        "1106": 0.00,
+        "1162": 0.00,
+        "1253": 50.00,
+        "1257": 0.00,
+        "1258": 5.00,
+        "1292": 5.00,
+        "1293": 2.00,
+        "2000": 2.00
+      }
+    },
+    {
+      "external_id": "mfp_meal|2026-05-04|Lunch",
+      "name": "MFP Lunch — 2026-05-04",
+      "serving_description": "1 meal",
+      "comments": "Big lunch",
+      "category": null,
+      "nutrients": {
+        "1003": 30.00,
+        "1004": 20.00,
+        "1005": 40.00,
+        "1008": 500.00,
+        "1079": 5.00,
+        "1087": 0.00,
+        "1089": 2.00,
+        "1092": 400.00,
+        "1093": 800.00,
+        "1106": 0.00,
+        "1162": 0.00,
+        "1253": 90.00,
+        "1257": 0.00,
+        "1258": 8.00,
+        "1292": 8.00,
+        "1293": 1.00,
+        "2000": 3.00
+      }
+    },
+    {
+      "external_id": "mfp_meal|2026-05-06|Breakfast",
+      "name": "MFP Breakfast — 2026-05-06",
+      "serving_description": "1 meal",
+      "comments": "Oatmeal day",
+      "category": null,
+      "nutrients": {
+        "1003": 15.00,
+        "1004": 10.00,
+        "1005": 40.00,
+        "1008": 300.00,
+        "1079": 3.00,
+        "1087": 0.00,
+        "1089": 0.00,
+        "1092": 500.00,
+        "1093": 200.00,
+        "1106": 0.00,
+        "1162": 0.00,
+        "1253": 0.00,
+        "1257": 0.00,
+        "1258": 2.00,
+        "1292": 5.00,
+        "1293": 1.00,
+        "2000": 8.00
+      }
+    }
+  ],
+  "diary_entries": [
+    {
+      "external_id": "2026-05-04|Dinner",
+      "date": "2026-05-04",
+      "meal": "Dinner",
+      "food_external_id": "mfp_meal|2026-05-04|Dinner",
+      "qty": 1,
+      "gram_weight": 100
+    },
+    {
+      "external_id": "2026-05-04|Lunch",
+      "date": "2026-05-04",
+      "meal": "Lunch",
+      "food_external_id": "mfp_meal|2026-05-04|Lunch",
+      "qty": 1,
+      "gram_weight": 100
+    },
+    {
+      "external_id": "2026-05-06|Breakfast",
+      "date": "2026-05-06",
+      "meal": "Breakfast",
+      "food_external_id": "mfp_meal|2026-05-06|Breakfast",
+      "qty": 1,
+      "gram_weight": 100
+    }
+  ],
+  "daily_meals": [
+    {
+      "external_id": "2026-05-04|Dinner",
+      "date": "2026-05-04",
+      "meal_name": "Dinner"
+    },
+    {
+      "external_id": "2026-05-04|Lunch",
+      "date": "2026-05-04",
+      "meal_name": "Lunch"
+    },
+    {
+      "external_id": "2026-05-06|Breakfast",
+      "date": "2026-05-06",
+      "meal_name": "Breakfast"
+    }
+  ],
+  "weight_log": [
+    {
+      "external_id": "2026-04-12",
+      "date": "2026-04-12",
+      "weight_kg": 86.18
+    }
+  ],
+  "body_fat_log": [],
+  "activity_entries": [
+    {
+      "external_id": "2026-05-06|0",
+      "date": "2026-05-06",
+      "name": "Crunches",
+      "kcal": 0,
+      "duration_min": null
+    },
+    {
+      "external_id": "2026-05-06|1",
+      "date": "2026-05-06",
+      "name": "Cardio Walk",
+      "kcal": 200,
+      "duration_min": 30
+    }
+  ],
+  "daily_notes": []
+}
