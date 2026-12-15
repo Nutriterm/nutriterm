@@ -5,10 +5,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection};
 
-use super::{
-    build_dedup_index, find_csv_prefix, read_zip_file, rebuild_fts, restore_pragmas,
-    setup_bulk_pragmas,
-};
+use super::{begin_import, build_dedup_index, find_csv_prefix, read_zip_file, rebuild_fts};
 
 const BRANDED_ZIP_URL: &str =
     "https://fdc.nal.usda.gov/fdc-datasets/FoodData_Central_branded_food_csv_2024-10-31.zip";
@@ -107,21 +104,19 @@ fn import_data(
     portion_csv: &str,
     measure_unit_csv: &str,
 ) -> Result<()> {
-    setup_bulk_pragmas(conn)?;
+    let tx = begin_import(conn)?;
 
     // Register source
     let now = chrono::Local::now().to_rfc3339();
-    conn.execute(
+    tx.execute(
         "INSERT OR IGNORE INTO food_sources (code, name, version, imported_at) VALUES (?1, ?2, ?3, ?4)",
         params!["branded", "USDA Branded Foods", "2024-10", now],
     )?;
-    let source_id: i64 = conn.query_row(
+    let source_id: i64 = tx.query_row(
         "SELECT id FROM food_sources WHERE code = 'branded'",
         [],
         |row| row.get(0),
     )?;
-
-    let tx = conn.unchecked_transaction()?;
 
     // 1. Nutrients (reuse/merge with existing)
     eprint!("  Importing nutrients...");
@@ -161,9 +156,8 @@ fn import_data(
         eprintln!(" {}", portion_count);
     }
 
+    rebuild_fts(&tx)?;
     tx.commit()?;
-    restore_pragmas(conn)?;
-    rebuild_fts(conn)?;
 
     eprintln!(
         "Done! Imported {} branded foods, {} nutrient values.",

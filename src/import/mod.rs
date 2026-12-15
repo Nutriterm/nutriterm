@@ -36,33 +36,19 @@ pub fn ensure_bundled(conn: &Connection, quiet: bool) -> Result<()> {
     Ok(())
 }
 
-/// Set up SQLite for fast bulk inserts.
-pub fn setup_bulk_pragmas(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "PRAGMA synchronous = OFF;
-         PRAGMA journal_mode = MEMORY;
-         PRAGMA cache_size = -64000;",
-    )?;
-    Ok(())
-}
-
-/// Restore normal SQLite pragmas after bulk insert.
-pub fn restore_pragmas(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "PRAGMA synchronous = NORMAL;
-         PRAGMA journal_mode = WAL;",
-    )?;
-    Ok(())
+/// The catalog shares a file with the diary. Keep its normal on-disk
+/// journal and commit source registration, foods and search together.
+fn begin_import(conn: &Connection) -> Result<Transaction<'_>> {
+    Ok(Transaction::new_unchecked(
+        conn,
+        TransactionBehavior::Immediate,
+    )?)
 }
 
 /// Rebuild the FTS5 search index after an import.
 pub fn rebuild_fts(conn: &Connection) -> Result<()> {
     eprint!("  Rebuilding search index...");
-    conn.execute_batch(
-        "DROP TABLE IF EXISTS foods_fts;
-         CREATE VIRTUAL TABLE foods_fts USING fts5(description, brand);
-         INSERT INTO foods_fts(rowid, description, brand) SELECT id, description, COALESCE(brand, '') FROM foods;",
-    )?;
+    crate::db::Database::rebuild_fts(conn)?;
     eprintln!(" done");
     Ok(())
 }

@@ -8,7 +8,7 @@ use std::sync::{
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection};
 
-use super::{build_dedup_index, rebuild_fts, restore_pragmas, setup_bulk_pragmas};
+use super::{begin_import, build_dedup_index, rebuild_fts};
 
 const API_BASE: &str = "https://api.ods.od.nih.gov/dsld";
 const CONCURRENT_WORKERS: usize = 3;
@@ -389,23 +389,21 @@ pub fn import_from_cache(conn: &Connection, cache_path: &Path) -> Result<()> {
     let labels: Vec<serde_json::Value> =
         serde_json::from_str(&data).context("Failed to parse DSLD JSON cache")?;
 
-    setup_bulk_pragmas(conn)?;
+    let tx = begin_import(conn)?;
 
     // Register source
     let now = chrono::Local::now().to_rfc3339();
-    conn.execute(
+    tx.execute(
         "INSERT OR IGNORE INTO food_sources (code, name, version, imported_at) VALUES (?1, ?2, ?3, ?4)",
         params!["dsld", "NIH DSLD Supplements", "2024", now],
     )?;
-    let source_id: i64 = conn.query_row(
+    let source_id: i64 = tx.query_row(
         "SELECT id FROM food_sources WHERE code = 'dsld'",
         [],
         |row| row.get(0),
     )?;
 
-    let mut dedup = build_dedup_index(conn);
-
-    let tx = conn.unchecked_transaction()?;
+    let mut dedup = build_dedup_index(&tx);
 
     let mut food_stmt = tx.prepare(
         "INSERT INTO foods (description, brand, is_custom, is_recipe, source_id, source_food_id)
@@ -500,9 +498,8 @@ pub fn import_from_cache(conn: &Connection, cache_path: &Path) -> Result<()> {
 
     drop(food_stmt);
     drop(nutrient_stmt);
+    rebuild_fts(&tx)?;
     tx.commit()?;
-    restore_pragmas(conn)?;
-    rebuild_fts(conn)?;
 
     eprintln!(
         "\r  Done! Imported {} supplements ({} skipped).    ",

@@ -26,7 +26,7 @@ fn setup_schema(conn: &Connection) {
             id INTEGER PRIMARY KEY, description TEXT NOT NULL,
             category_id INTEGER REFERENCES food_categories(id),
             brand TEXT, is_custom INTEGER DEFAULT 0, is_recipe INTEGER DEFAULT 0, created_at TEXT,
-            source_id INTEGER REFERENCES food_sources(id), source_food_id TEXT
+            source_id INTEGER REFERENCES food_sources(id), source_food_id TEXT, deleted_at TEXT
         );
         CREATE INDEX IF NOT EXISTS idx_foods_description ON foods(description);
         CREATE TABLE IF NOT EXISTS food_nutrients (

@@ -5,7 +5,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection};
 
-use super::{build_dedup_index, rebuild_fts, restore_pragmas, setup_bulk_pragmas};
+use super::{begin_import, build_dedup_index, rebuild_fts};
 
 // OFF nutrient columns → USDA nutrient IDs
 const NUTRIENT_MAP: &[(&str, i64, f64)] = &[
@@ -31,15 +31,15 @@ pub fn import_from_file(conn: &Connection, path: &Path) -> Result<()> {
     eprintln!("Importing Open Food Facts from {}...", path.display());
     eprintln!("This may take several minutes for the full dataset.");
 
-    setup_bulk_pragmas(conn)?;
+    let tx = begin_import(conn)?;
 
     // Register source
     let now = chrono::Local::now().to_rfc3339();
-    conn.execute(
+    tx.execute(
         "INSERT OR IGNORE INTO food_sources (code, name, version, imported_at) VALUES (?1, ?2, ?3, ?4)",
         params!["off", "Open Food Facts", "2024", now],
     )?;
-    let source_id: i64 = conn.query_row(
+    let source_id: i64 = tx.query_row(
         "SELECT id FROM food_sources WHERE code = 'off'",
         [],
         |row| row.get(0),
@@ -75,9 +75,7 @@ pub fn import_from_file(conn: &Connection, path: &Path) -> Result<()> {
     let name_col = name_idx.context("product_name column not found in OFF data")?;
 
     // Dedup index: skip foods that already exist with same name+brand
-    let mut dedup = build_dedup_index(conn);
-
-    let tx = conn.unchecked_transaction()?;
+    let mut dedup = build_dedup_index(&tx);
 
     let mut food_stmt = tx.prepare(
         "INSERT INTO foods (description, brand, is_custom, is_recipe, source_id, source_food_id)
@@ -111,13 +109,13 @@ pub fn import_from_file(conn: &Connection, path: &Path) -> Result<()> {
             }
         };
 
-        // Parse nutrients — skip if all zero/missing
+        // A reported zero is meaningful even on a zero-calorie label.
         let mut nutrients: Vec<(i64, f64)> = Vec::new();
         let mut has_any = false;
         for &(col_idx, nutrient_id, multiplier) in &nutrient_indices {
             if let Some(val_str) = record.get(col_idx) {
                 if let Ok(val) = val_str.parse::<f64>() {
-                    if val > 0.0 {
+                    if val.is_finite() && val >= 0.0 {
                         has_any = true;
                         nutrients.push((nutrient_id, val * multiplier));
                     }
@@ -186,9 +184,8 @@ pub fn import_from_file(conn: &Connection, path: &Path) -> Result<()> {
     drop(food_stmt);
     drop(nutrient_stmt);
     drop(portion_stmt);
+    rebuild_fts(&tx)?;
     tx.commit()?;
-    restore_pragmas(conn)?;
-    rebuild_fts(conn)?;
 
     eprintln!(
         "\r  Done! Imported {} foods ({} skipped for missing data).",

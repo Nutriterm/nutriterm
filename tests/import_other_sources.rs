@@ -33,7 +33,7 @@ fn setup_schema(conn: &Connection) {
             id INTEGER PRIMARY KEY, description TEXT NOT NULL,
             category_id INTEGER REFERENCES food_categories(id),
             brand TEXT, is_custom INTEGER DEFAULT 0, is_recipe INTEGER DEFAULT 0, created_at TEXT,
-            source_id INTEGER REFERENCES food_sources(id), source_food_id TEXT
+            source_id INTEGER REFERENCES food_sources(id), source_food_id TEXT, deleted_at TEXT
         );
         CREATE INDEX IF NOT EXISTS idx_foods_description ON foods(description);
         CREATE TABLE IF NOT EXISTS food_nutrients (
@@ -302,6 +302,58 @@ fn fndds_synthetic_zip_imports_food_with_portion() {
 // ─────────────────────────────────────────────────────────────────
 // off.rs — Open Food Facts TSV importer
 // ─────────────────────────────────────────────────────────────────
+
+#[test]
+fn failed_catalog_import_preserves_journal_diary_and_source_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().to_path_buf();
+    let db = nutriterm::db::Database::open(Some(&data)).unwrap();
+    let conn = db.conn();
+    let food = db.create_custom_food("Soup", 15.0, 1.0, 2.0, 0.0).unwrap();
+    let date = chrono::NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+    db.add_diary_entry(date, "Lunch", food, 1.0, None, 100.0)
+        .unwrap();
+    let sync = || {
+        conn.query_row("PRAGMA synchronous", [], |r| r.get::<_, i64>(0))
+            .unwrap()
+    };
+    let original = sync();
+    conn.execute_batch(
+        "CREATE TEMP TRIGGER fail_second BEFORE INSERT ON foods
+         WHEN NEW.description = 'Second' BEGIN SELECT RAISE(ABORT, 'interrupted'); END;",
+    )
+    .unwrap();
+    let path = dir.path().join("sample.tsv");
+    std::fs::write(
+        &path,
+        "product_name\tenergy-kcal_100g\nFirst\t0\nSecond\t12\n",
+    )
+    .unwrap();
+    let error = nutriterm::import::off::import_from_file(conn, &path).unwrap_err();
+    assert!(error.to_string().contains("interrupted"));
+    assert_eq!(sync(), original);
+    let journal: String = conn
+        .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(journal, "wal");
+    assert!(!db.has_source("off"));
+    assert_eq!(db.food_count(), 1);
+    assert_eq!(db.get_diary_entries(date).unwrap()[0].food_id, food);
+    conn.execute_batch("DROP TRIGGER fail_second").unwrap();
+    nutriterm::import::off::import_from_file(conn, &path).unwrap();
+    assert_eq!(db.food_count(), 3);
+    assert_eq!(sync(), original);
+    let hits = db.search_foods("first", 1);
+    assert_eq!(hits.len(), 1);
+    let amount: f64 = conn
+        .query_row(
+            "SELECT amount FROM food_nutrients WHERE food_id = ?1 AND nutrient_id = 1008",
+            [hits[0].0],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(amount, 0.0);
+}
 
 #[test]
 fn off_synthetic_tsv_imports_with_nutrient_rescaling() {
