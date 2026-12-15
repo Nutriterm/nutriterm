@@ -29,7 +29,7 @@ pub fn view_help_line_count(view: View) -> usize {
     let view_specific = match view {
         View::Diary => 21, // 1 blank + 1 group + 4 + 1 + 1 + 6 + 1 + 1 + 5
         View::Dashboard => 8,
-        View::Trends => 12,  // 1 + 1 + 5 + 1 + 1 + 3
+        View::Trends => 17,
         View::Profile => 18, // 1 + 1 + 3 + 1 + 1 + 6 + 1 + 1 + 3
     };
     let global_tail = 7; // 1 blank + 1 group + 5 entries
@@ -207,16 +207,26 @@ fn trends_lines(key: Style, body: Style, dim: Style) -> Vec<Line<'static>> {
     vec![
         blank(),
         group("Charts", dim),
-        kv("←/→", "Scroll focused chart", key, body),
+        kv(
+            "←/→ or hover",
+            "Inspect the same day on all charts",
+            key,
+            body,
+        ),
+        kv("Home / t or End", "Oldest day / today", key, body),
+        kv("↑/↓", "Select a chart slot", key, body),
         kv("+/-", "Zoom in / out", key, body),
-        kv("5/6/7/8/9/0", "Open metric picker for slot 1–6", key, body),
-        kv("Esc", "Close metric picker", key, body),
-        kv("Hover (mouse)", "Date + value tooltip", key, body),
+        kv("5/6/7/8/9/0", "Focus a metric by its number", key, body),
+        kv("b / Enter", "Toggle Focus and Traces", key, body),
+        kv("a / Esc", "Return to Traces", key, body),
+        kv("m / click ▾", "Change the selected metric", key, body),
+        kv("Click title or row", "Focus that metric", key, body),
         blank(),
         group("In metric picker", dim),
         kv("type", "Filter metrics by name", key, body),
         kv("↑/↓ or PgUp/PgDn", "Navigate list", key, body),
         kv("Enter", "Pick metric for this slot", key, body),
+        kv("Esc", "Close without changing the metric", key, body),
     ]
 }
 

@@ -1451,7 +1451,7 @@ fn ratatui_y_label_left_pad_str(widest_y_label: &str, first_x_label: &str, area_
 }
 
 /// Pick "nice" Y-axis tick values inside `[y_min, y_max]` using the
-/// same step-magnitude rounding `trends.rs::compute_y_ticks` uses,
+/// same step-magnitude rounding as the Trends plots,
 /// then snap to round multiples so the labels read 78.0 / 79.0 / 80.0
 /// instead of 76.84 / 79.10 / 81.36 (the padded data extremes). Always
 /// returned in ascending order — the caller passes them straight to

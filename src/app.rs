@@ -609,14 +609,17 @@ pub struct App {
     pub quit_signal: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub db_data_version_seen: i64,
     pub trend_days: u32,
-    pub chart_scroll: usize,     // days scrolled from right edge
-    pub chart_zoom: usize,       // 0=normal, 1=compact, 2=dense
+    pub chart_scroll: usize, // days from today to the right edge
+    pub chart_day: usize,    // selected day, counted back from today
+    pub chart_slot: usize,
+    pub chart_focus: bool,
+    pub chart_zoom: usize,
     pub chart_metrics: [i64; 6], // nutrient ID for each chart (-1=Weight, -2=Water)
     /// The Trends series last read, by (metric, days), and the data
     /// stamp they were read at (see [`App::cached_trend`]).
     pub trend_cache: std::cell::RefCell<TrendCache>,
     target_cache: std::cell::RefCell<NutrientTargets>,
-    pub chart_dropdown: Option<usize>, // which chart (0-2) has its dropdown open
+    pub chart_dropdown: Option<usize>, // slot whose metric picker is open
     pub chart_dropdown_filter: String, // search filter text for metric dropdown
     pub chart_dropdown_cursor: usize,  // cursor position in filtered list
 
@@ -833,6 +836,9 @@ impl App {
             db_data_version_seen: 0,
             trend_days: 90,
             chart_scroll: 0,
+            chart_day: 0,
+            chart_slot: 0,
+            chart_focus: false,
             chart_zoom: trend_chart_zoom,
             chart_metrics: trend_chart_metrics,
             trend_cache: Default::default(),
@@ -1534,7 +1540,9 @@ impl App {
     fn handle_normal_key(&mut self, key: KeyEvent) {
         // If the trends chart-metric dropdown is open, route the key there so
         // Esc / typing / Enter reach it before any global handler.
-        if self.view == View::Trends && self.chart_dropdown.is_some() {
+        if self.view == View::Trends
+            && (self.chart_dropdown.is_some() || (self.chart_focus && key.code == KeyCode::Esc))
+        {
             self.handle_trends_key(key);
             return;
         }
@@ -4481,6 +4489,19 @@ impl App {
         }
     }
 
+    pub(crate) fn chart_days(&self) -> usize {
+        TREND_WINDOWS[self.chart_zoom].min(self.trend_days as usize)
+    }
+
+    fn select_trend_day(&mut self, age: usize) {
+        self.chart_day = age.min(self.trend_days as usize - 1);
+        let first = (self.chart_day + 1).saturating_sub(self.chart_days());
+        let last = self
+            .chart_day
+            .min(self.trend_days as usize - self.chart_days());
+        self.chart_scroll = self.chart_scroll.clamp(first, last);
+    }
+
     fn handle_trends_key(&mut self, key: KeyEvent) {
         // If a dropdown is open, handle it
         if let Some(chart_idx) = self.chart_dropdown {
@@ -4533,47 +4554,31 @@ impl App {
         }
 
         match key.code {
-            // Scroll
-            KeyCode::Left => {
-                self.chart_scroll = self.chart_scroll.saturating_add(5);
-            }
-            KeyCode::Right => {
-                self.chart_scroll = self.chart_scroll.saturating_sub(5);
-            }
-            // Zoom: + zooms in (bigger bars, fewer days), - zooms out (smaller bars, more days)
-            KeyCode::Char('+') | KeyCode::Char('=') => {
-                if self.chart_zoom > 0 {
-                    self.chart_zoom -= 1;
-                    self.chart_scroll = 0;
-                    save_trend_chart_zoom(&self.db, self.chart_zoom);
+            KeyCode::Left => self.select_trend_day(self.chart_day + 1),
+            KeyCode::Right => self.select_trend_day(self.chart_day.saturating_sub(1)),
+            KeyCode::Char('t') | KeyCode::End => self.select_trend_day(0),
+            KeyCode::Home => self.select_trend_day(self.trend_days as usize - 1),
+            KeyCode::Up => self.chart_slot = (self.chart_slot + 5) % 6,
+            KeyCode::Down => self.chart_slot = (self.chart_slot + 1) % 6,
+            KeyCode::Char('+' | '=' | '-') => {
+                let next = if key.code == KeyCode::Char('-') {
+                    (self.chart_zoom + 1).min(TREND_WINDOWS.len() - 1)
+                } else {
+                    self.chart_zoom.saturating_sub(1)
+                };
+                if next != self.chart_zoom {
+                    self.chart_zoom = next;
+                    self.select_trend_day(self.chart_day);
+                    save_trend_chart_zoom(&self.db, next);
                 }
             }
-            KeyCode::Char('-') => {
-                if self.chart_zoom < 3 {
-                    self.chart_zoom += 1;
-                    self.chart_scroll = 0;
-                    save_trend_chart_zoom(&self.db, self.chart_zoom);
-                }
+            KeyCode::Char(c @ ('5'..='9' | '0')) => {
+                self.chart_slot = (c as usize - '0' as usize + 5) % 10;
+                self.chart_focus = true;
             }
-            // Open dropdowns: 5-0 for each chart
-            KeyCode::Char('5') => {
-                self.open_chart_dropdown(0);
-            }
-            KeyCode::Char('6') => {
-                self.open_chart_dropdown(1);
-            }
-            KeyCode::Char('7') => {
-                self.open_chart_dropdown(2);
-            }
-            KeyCode::Char('8') => {
-                self.open_chart_dropdown(3);
-            }
-            KeyCode::Char('9') => {
-                self.open_chart_dropdown(4);
-            }
-            KeyCode::Char('0') => {
-                self.open_chart_dropdown(5);
-            }
+            KeyCode::Char('b' | 'B') | KeyCode::Enter => self.chart_focus = !self.chart_focus,
+            KeyCode::Char('a' | 'A') | KeyCode::Esc => self.chart_focus = false,
+            KeyCode::Char('m') => self.open_chart_dropdown(self.chart_slot),
             _ => {}
         }
     }
@@ -4618,6 +4623,37 @@ impl App {
             -2 => "ml",
             -1 => "kg",
             _ => nutrition::nutrient_unit(id),
+        }
+    }
+
+    fn trend_pointer(&mut self, mouse: MouseEvent, width: u16, height: u16) {
+        use ui::trends::Hit;
+        let area = Rect::new(0, 3, width, height.saturating_sub(4));
+        let click = matches!(mouse.kind, MouseEventKind::Down(_));
+        let hit = ui::trends::hit(self, area, mouse.column, mouse.row);
+        if self.chart_dropdown.is_some() {
+            if click {
+                let code = if let Some(Hit::Item(index)) = hit {
+                    self.chart_dropdown_cursor = index;
+                    KeyCode::Enter
+                } else {
+                    KeyCode::Esc
+                };
+                self.handle_trends_key(KeyEvent::new(code, KeyModifiers::NONE));
+            }
+            return;
+        }
+        match hit {
+            Some(Hit::Day(age)) => self.select_trend_day(age),
+            Some(Hit::Slot(slot)) if click => {
+                self.chart_slot = slot;
+                self.chart_focus = true;
+            }
+            Some(Hit::Picker(slot)) if click => {
+                self.chart_slot = slot;
+                self.open_chart_dropdown(slot);
+            }
+            _ => {}
         }
     }
 
@@ -5099,60 +5135,11 @@ impl App {
                     }
                 }
 
-                // Trends: click on chart title to open dropdown, or click dropdown items
-                if self.view == View::Trends {
-                    let tab_h = 3u16;
-                    let charts_area_y = tab_h;
-                    let chart_row_h = (term_h.saturating_sub(tab_h + 1)) / 3; // 3 rows
-                    let col_w = term_w / 2; // 2 columns
-
-                    if let Some(chart_idx) = self.chart_dropdown {
-                        // Check if click is on a dropdown item
-                        let grid_row = chart_idx / 2;
-                        let grid_col = chart_idx % 2;
-                        let dropdown_y = charts_area_y + (grid_row as u16 * chart_row_h) + 1;
-                        let dropdown_x = (grid_col as u16 * col_w) + 4;
-                        let filtered = self.filtered_metrics();
-                        let filter_rows = if self.chart_dropdown_filter.is_empty() {
-                            0
-                        } else {
-                            1
-                        };
-                        let item_start_y = dropdown_y + 1 + filter_rows as u16;
-                        let dropdown_w = 20u16;
-
-                        if mouse.column >= dropdown_x
-                            && mouse.column < dropdown_x + dropdown_w
-                            && mouse.row >= item_start_y
-                        {
-                            let clicked = (mouse.row - item_start_y) as usize;
-                            if clicked < filtered.len() {
-                                self.chart_metrics[chart_idx] = filtered[clicked];
-                                self.chart_dropdown = None;
-                                self.chart_dropdown_filter.clear();
-                                self.chart_dropdown_cursor = 0;
-                            }
-                        } else {
-                            self.chart_dropdown = None;
-                            self.chart_dropdown_filter.clear();
-                            self.chart_dropdown_cursor = 0;
-                        }
-                    } else {
-                        // Check if click is on a chart title row (3x2 grid)
-                        for grid_row in 0..3u16 {
-                            let title_y = charts_area_y + (grid_row * chart_row_h);
-                            if mouse.row == title_y {
-                                let grid_col = if mouse.column >= col_w { 1 } else { 0 };
-                                let idx = (grid_row as usize) * 2 + grid_col;
-                                if idx < 6 {
-                                    self.open_chart_dropdown(idx);
-                                }
-                                break;
-                            }
-                        }
-                    }
+                if self.view == View::Trends && self.input_mode == InputMode::Normal {
+                    self.trend_pointer(mouse, term_w, term_h);
                     return;
                 }
+
                 // Start tracking drag for water bar (only when visible)
                 if self.view == View::Diary && self.show_water_tracker {
                     let water_y = crate::ui::water_bar_y(term_h);
@@ -5302,7 +5289,11 @@ impl App {
                         self.dashboard_scroll = self.dashboard_scroll.saturating_sub(1);
                     }
                     InputMode::Normal if self.view == View::Trends => {
-                        self.chart_scroll = self.chart_scroll.saturating_add(3);
+                        if self.chart_dropdown.is_some() {
+                            self.handle_trends_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+                        } else {
+                            self.select_trend_day(self.chart_day + 3);
+                        }
                     }
                     InputMode::Normal if self.view == View::Profile => {
                         // Scroll over a chart → scroll its window earlier.
@@ -5378,7 +5369,14 @@ impl App {
                         self.dashboard_scroll = self.dashboard_scroll.saturating_add(1);
                     }
                     InputMode::Normal if self.view == View::Trends => {
-                        self.chart_scroll = self.chart_scroll.saturating_sub(3);
+                        if self.chart_dropdown.is_some() {
+                            self.handle_trends_key(KeyEvent::new(
+                                KeyCode::Down,
+                                KeyModifiers::NONE,
+                            ));
+                        } else {
+                            self.select_trend_day(self.chart_day.saturating_sub(3));
+                        }
                     }
                     InputMode::Normal if self.view == View::Profile => {
                         if let Some(idx) = self.chart_under_cursor(mouse.column, mouse.row) {
@@ -5435,6 +5433,9 @@ impl App {
                 // Cleared per-frame; the Profile branch below repopulates
                 // it when the cursor is over a chart's plot area.
                 self.profile_chart_hover = None;
+                if self.view == View::Trends && self.input_mode == InputMode::Normal {
+                    self.trend_pointer(mouse, term_w, term_h);
+                }
 
                 // Track hover over nutrient sidebar for food-breakdown tooltip
                 if self.view == View::Diary && self.input_mode == InputMode::Normal {
@@ -7618,6 +7619,7 @@ impl App {
 
 const TREND_METRICS_KEY: &str = "trend_chart_metrics";
 const TREND_ZOOM_KEY: &str = "trend_chart_zoom";
+const TREND_WINDOWS: [usize; 5] = [7, 14, 27, 42, 90];
 
 fn grams_label(grams: f64) -> String {
     format!("{}g", nutrition::format_grams(grams))
@@ -7661,12 +7663,10 @@ pub(crate) fn save_trend_chart_metrics(db: &crate::db::Database, metrics: &[i64;
     let _ = db.set_setting(TREND_METRICS_KEY, &serialized);
 }
 
-/// Restore the chart zoom level (0..=3). Out-of-range values are
-/// clamped so a settings row that survived a max-zoom regression
-/// doesn't render an invalid bar style.
+/// Keep the window independent of terminal width, including in Focus.
 pub(crate) fn load_trend_chart_zoom(db: &crate::db::Database) -> usize {
-    let raw = db.get_setting_i64(TREND_ZOOM_KEY, 0);
-    raw.clamp(0, 3) as usize
+    let raw = db.get_setting_i64(TREND_ZOOM_KEY, 2);
+    raw.clamp(0, TREND_WINDOWS.len() as i64 - 1) as usize
 }
 
 pub(crate) fn save_trend_chart_zoom(db: &crate::db::Database, zoom: usize) {
@@ -8244,9 +8244,57 @@ mod tests {
     }
 
     #[test]
+    fn trends_keys_move_focus_and_edit_the_selected_slot() {
+        let mut app = test_app();
+        app.handle_key(key(KeyCode::Char('3')));
+        assert!(!app.chart_focus);
+        for (i, c) in "567890".chars().enumerate() {
+            app.handle_key(key(KeyCode::Char(c)));
+            assert!(app.chart_focus);
+            assert_eq!(app.chart_slot, i);
+            assert!(app.chart_dropdown.is_none());
+        }
+        for c in "miron".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.chart_metrics[5], nutrition::IRON);
+        assert_eq!(load_trend_chart_metrics(&app.db)[5], nutrition::IRON);
+        for code in [KeyCode::Char('m'), KeyCode::Esc] {
+            app.handle_key(key(code));
+        }
+        assert!(app.chart_focus);
+        app.handle_key(key(KeyCode::Esc));
+        assert!(!app.chart_focus);
+        app.handle_key(key(KeyCode::Char('b')));
+        assert!(app.chart_focus);
+        app.handle_key(key(KeyCode::Down));
+        assert_eq!(app.chart_slot, 0);
+        app.handle_key(key(KeyCode::Char('a')));
+        assert!(!app.chart_focus);
+    }
+
+    #[test]
+    fn trends_zoom_keeps_the_selected_date_in_view() {
+        let mut app = test_app();
+        app.view = View::Trends;
+        for _ in 0..120 {
+            app.handle_key(key(KeyCode::Left));
+        }
+        assert_eq!(app.chart_day, 89);
+        for c in "++----++".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+            assert_eq!(app.chart_day, 89);
+            assert_eq!(app.chart_scroll + app.chart_days(), 90);
+        }
+        app.handle_key(key(KeyCode::Char('t')));
+        assert_eq!((app.chart_day, app.chart_scroll), (0, 0));
+    }
+
+    #[test]
     fn test_trend_chart_zoom_default_when_no_setting() {
         let db = crate::db::Database::open_in_memory().unwrap();
-        assert_eq!(0, crate::app::load_trend_chart_zoom(&db));
+        assert_eq!(27, TREND_WINDOWS[crate::app::load_trend_chart_zoom(&db)]);
     }
 
     #[test]
@@ -8258,12 +8306,9 @@ mod tests {
 
     #[test]
     fn test_trend_chart_zoom_clamps_oversized_value() {
-        // A future setting written by a build that allowed zoom=5
-        // shouldn't panic the renderer. Cap at 3 (the highest level
-        // bars_fit_for handles).
         let db = crate::db::Database::open_in_memory().unwrap();
         db.set_setting_i64("trend_chart_zoom", 9).unwrap();
-        assert_eq!(3, crate::app::load_trend_chart_zoom(&db));
+        assert_eq!(90, TREND_WINDOWS[crate::app::load_trend_chart_zoom(&db)]);
     }
 
     #[test]

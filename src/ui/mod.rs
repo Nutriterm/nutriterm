@@ -4,7 +4,7 @@ mod first_run;
 pub mod help;
 mod legal;
 pub mod profile;
-mod trends;
+pub(crate) mod trends;
 
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -356,6 +356,15 @@ fn render_tabs(f: &mut Frame, app: &App, area: Rect) {
             format!(" ◀ {} ▶ ", app.selected_date.format("%m/%d"))
         };
         Some(date_text)
+    } else if app.view == View::Trends {
+        let selected =
+            chrono::Local::now().date_naive() - chrono::Duration::days(app.chart_day as i64);
+        let mode = if app.chart_focus { "Focus" } else { "Traces" };
+        Some(format!(
+            " {mode} · {}d · {} ",
+            app.chart_days(),
+            selected.format("%a, %b %-d")
+        ))
     } else {
         None
     };
@@ -532,7 +541,15 @@ fn render_status_bar(f: &mut Frame, app: &App, area: Rect) {
         InputMode::Normal => match app.view {
             View::Diary => format!("↑/↓:nav  ←/→:day  a:add  d:del  e:edit  m:move  c:actions  t:today  o:options  ?:help{}", clipboard_hint),
             View::Dashboard => format!("↑/↓:scroll  1-4:view  o:options  ?:help  q:quit{}", clipboard_hint),
-            View::Trends => format!("←/→:scroll  +/-:zoom  5-0:metric  ?:help{}", clipboard_hint),
+            View::Trends if app.chart_dropdown.is_some() => "type:filter  ↑/↓:move  Enter:pick  Esc:close".into(),
+            View::Trends => {
+                let action = if app.chart_focus { "Esc:traces" } else { "b:focus" };
+                if area.width < 90 {
+                    format!("{action}  m:metric  ←/→:day  ?:help")
+                } else {
+                    format!("←/→:day  ↑/↓:slot  5-0:focus  {action}  m:metric  +/-:zoom  t:latest  ?:help")
+                }
+            }
             View::Profile => {
                 if app.is_on_inline_target() {
                     format!("←/→:RDA/UL  Enter:edit  d:reset  ↑/↓:nav  o:options  ?:help  q:quit{}", clipboard_hint)

@@ -88,6 +88,14 @@ nutriterm --json summary
 
 Use `nutriterm --help` to discover commands, `nutriterm log --help` for serving options and `nutriterm schema` for nutrient IDs, units and other reference data. `nutriterm completions bash` prints shell completions.
 
+### Trends
+
+Press `3` for **Traces**. Use `←` and `→` or hover over a plot to inspect the same date across all six metrics. Press `t` for today. The `+` and `-` keys change the window between 7, 14, 27, 42 and 90 days.
+
+Press a chart's number (`5` through `0`) to open **Focus**, or use `↑` and `↓` to select a chart and `b` to toggle Focus. Press `Esc` to return. To change a metric, press `m` or click its ▾, type part of the name and press Enter. Nutriterm saves your choices.
+
+Each trace has its own scale. Focus shows daily observations and a trailing seven-day average. The averages use reported days only. Gaps mark missing or incomplete days, and a fraction such as `4/7` shows how many days contributed. A reference outside the plotted range stays in the header.
+
 ### Servings and missing values
 
 Search uses how often and how recently you logged a food to rank similar matches. For raw and cooked options, specify the preparation or log by ID.
