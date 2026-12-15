@@ -409,7 +409,12 @@ fn import_food_nutrients_remapped(
         if !valid_nutrients.contains(&nutrient_id) {
             continue;
         }
-        let amount: f64 = record[3].parse().unwrap_or(0.0);
+        let Ok(amount) = record[3].trim().parse::<f64>() else {
+            continue;
+        };
+        if !amount.is_finite() {
+            continue;
+        }
 
         stmt.execute(params![new_id, nutrient_id, amount])?;
         count += 1;

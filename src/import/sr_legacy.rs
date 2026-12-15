@@ -214,7 +214,12 @@ fn import_food_nutrients(conn: &Connection, csv_data: &str) -> Result<usize> {
         let record = result?;
         let fdc_id: i64 = record[1].parse()?;
         let nutrient_id: i64 = record[2].parse()?;
-        let amount: f64 = record[3].parse().unwrap_or(0.0);
+        let Ok(amount) = record[3].trim().parse::<f64>() else {
+            continue;
+        };
+        if !amount.is_finite() {
+            continue;
+        }
 
         stmt.execute(rusqlite::params![fdc_id, nutrient_id, amount])?;
         count += 1;

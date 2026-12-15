@@ -482,6 +482,24 @@ impl Database {
             Self::install_touch_triggers(&tx)?;
             tx.execute_batch("CREATE INDEX IF NOT EXISTS idx_foods_source ON foods(source_id);")?;
         }
+        // Older diaries may lack the index or entries created from the CLI.
+        // Limit the repair to local ids when the catalog is already indexed.
+        let indexed: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'foods_fts')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !indexed {
+            Self::rebuild_fts(&tx)?;
+        } else {
+            tx.execute(
+                "INSERT INTO foods_fts(rowid, description, brand)
+                 SELECT id, description, COALESCE(brand, '') FROM foods
+                 WHERE id > ?1 AND id < 0 AND deleted_at IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM foods_fts WHERE rowid = foods.id)",
+                [IMPORTED_FOOD_ID_TOP],
+            )?;
+        }
         Self::seed_default_meals(&tx)?;
         tx.commit()?;
         Ok(())
@@ -2125,72 +2143,50 @@ impl Database {
         }
     }
 
-    /// Get daily calorie totals for a range of days (for trends).
-    pub fn daily_calories(&self, days: u32) -> Result<Vec<(NaiveDate, f64)>> {
-        let cutoff = (Local::now().date_naive() - chrono::Duration::days(days as i64))
-            .format("%Y-%m-%d")
-            .to_string();
-
-        let mut stmt = self.conn.prepare(
-            "SELECT de.date,
-                    SUM(COALESCE((SELECT amount FROM food_nutrients WHERE food_id = de.food_id AND nutrient_id = ?2), 0) * de.gram_weight / 100.0) as total_cal
-             FROM diary_entries de
-             WHERE de.date >= ?1 AND de.deleted_at IS NULL
-             GROUP BY de.date
-             ORDER BY de.date",
-        )?;
-
-        let rows = stmt
-            .query_map(params![cutoff, ENERGY_KCAL], |row| {
-                let date_str: String = row.get(0)?;
-                let cal: f64 = row.get(1)?;
-                Ok((
-                    date_str
-                        .parse::<NaiveDate>()
-                        .unwrap_or(Local::now().date_naive()),
-                    cal,
-                ))
-            })?
-            .filter_map(|r| r.ok())
-            .collect();
-
-        Ok(rows)
+    fn trend_dates(days: u32) -> Result<(String, String)> {
+        let today = Local::now().date_naive();
+        let start = today
+            .checked_sub_signed(chrono::Duration::days(i64::from(days) - 1))
+            .ok_or_else(|| anyhow::anyhow!("Trend range is too long"))?;
+        Ok((start.to_string(), today.to_string()))
     }
 
-    /// Get daily totals for a specific nutrient over a range (for trend sparklines).
+    /// Retain logged dates even when an entry has no measurement.
+    pub fn nutrient_days(&self, nutrient: i64, days: u32) -> Result<Vec<(NaiveDate, Option<f64>)>> {
+        let (start, end) = Self::trend_dates(days)?;
+        let mut stmt = self.conn.prepare(
+            "SELECT d.date, CASE WHEN COUNT(n.amount) = COUNT(*)
+                         THEN SUM(n.amount * d.gram_weight / 100.0) END
+             FROM diary_entries d
+             LEFT JOIN food_nutrients n ON n.food_id = d.food_id AND n.nutrient_id = ?3
+             WHERE d.date BETWEEN ?1 AND ?2 AND d.deleted_at IS NULL
+             GROUP BY d.date ORDER BY d.date",
+        )?;
+        let rows = stmt.query_map(params![start, end, nutrient], |row| {
+            let date: String = row.get(0)?;
+            Ok((
+                date.parse().map_err(|_| rusqlite::Error::InvalidQuery)?,
+                row.get(1)?,
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn daily_calories(&self, days: u32) -> Result<Vec<(NaiveDate, f64)>> {
+        self.daily_nutrient_trend(ENERGY_KCAL, days)
+    }
+
+    /// Leave a gap in the chart for incomplete days.
     pub fn daily_nutrient_trend(
         &self,
         nutrient_id: i64,
         days: u32,
     ) -> Result<Vec<(NaiveDate, f64)>> {
-        let cutoff = (Local::now().date_naive() - chrono::Duration::days(days as i64))
-            .format("%Y-%m-%d")
-            .to_string();
-
-        let mut stmt = self.conn.prepare(
-            "SELECT de.date,
-                    SUM(COALESCE((SELECT amount FROM food_nutrients WHERE food_id = de.food_id AND nutrient_id = ?2), 0) * de.gram_weight / 100.0)
-             FROM diary_entries de
-             WHERE de.date >= ?1 AND de.deleted_at IS NULL
-             GROUP BY de.date
-             ORDER BY de.date",
-        )?;
-
-        let rows = stmt
-            .query_map(params![cutoff, nutrient_id], |row| {
-                let date_str: String = row.get(0)?;
-                let val: f64 = row.get(1)?;
-                Ok((
-                    date_str
-                        .parse::<NaiveDate>()
-                        .unwrap_or(Local::now().date_naive()),
-                    val,
-                ))
-            })?
-            .filter_map(|r| r.ok())
-            .collect();
-
-        Ok(rows)
+        Ok(self
+            .nutrient_days(nutrient_id, days)?
+            .into_iter()
+            .filter_map(|(date, amount)| amount.map(|value| (date, value)))
+            .collect())
     }
 
     // ── Custom Foods ─────────────────────────────────────
@@ -2204,37 +2200,19 @@ impl Database {
         carbs: f64,
         fat: f64,
     ) -> Result<i64> {
-        self.ensure_core_macro_nutrients()?;
-        let now = Utc::now().to_rfc3339();
-
-        let custom_id = self.next_negative_food_id();
-
-        self.conn.execute(
-            "INSERT INTO foods (id, description, is_custom, created_at) VALUES (?1, ?2, 1, ?3)",
-            params![custom_id, description, now],
-        )?;
-
-        // Insert core macros
-        let macros = [
-            (ENERGY_KCAL, calories),
-            (PROTEIN, protein),
-            (CARBOHYDRATE, carbs),
-            (TOTAL_FAT, fat),
-        ];
-        for (nid, amount) in &macros {
-            self.conn.execute(
-                "INSERT INTO food_nutrients (food_id, nutrient_id, amount) VALUES (?1, ?2, ?3)",
-                params![custom_id, nid, amount],
-            )?;
-        }
-
-        // Add a default 100g portion
-        self.conn.execute(
-            "INSERT INTO food_portions (food_id, amount, unit, gram_weight, description) VALUES (?1, 100, 'g', 100, '100g')",
-            params![custom_id],
-        )?;
-
-        Ok(custom_id)
+        self.insert_custom_food(
+            description,
+            [
+                Some(calories),
+                Some(protein),
+                Some(carbs),
+                Some(fat),
+                None,
+                None,
+                None,
+            ],
+            None,
+        )
     }
 
     /// Return the next available negative food id. Both custom foods
@@ -2268,72 +2246,72 @@ impl Database {
         Ok(())
     }
 
-    /// Create a custom food with full nutrient info and custom serving.
-    /// All nutrient values are per 100g.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "one argument per form field; callers pass them positionally from the create-food form"
-    )]
-    pub fn create_custom_food_full(
+    /// Nutrients per 100g in the order of the form. A blank label field
+    /// stays unknown. An explicit zero is a measurement.
+    pub fn insert_custom_food(
         &self,
         description: &str,
-        calories: f64,
-        protein: f64,
-        carbs: f64,
-        fat: f64,
-        fiber: f64,
-        sugar: f64,
-        sodium: f64,
-        serving_name: &str,
-        serving_grams: f64,
+        nutrients: [Option<f64>; 7],
+        serving: Option<(&str, f64)>,
     ) -> Result<i64> {
+        let tx = self.conn.unchecked_transaction()?;
         self.ensure_core_macro_nutrients()?;
-        let now = Utc::now().to_rfc3339();
-
-        let custom_id = self.next_negative_food_id();
-
-        self.conn.execute(
+        let id = self.next_negative_food_id();
+        tx.execute(
             "INSERT INTO foods (id, description, is_custom, created_at) VALUES (?1, ?2, 1, ?3)",
-            params![custom_id, description, now],
+            params![id, description, Utc::now().to_rfc3339()],
         )?;
-
-        // Insert all provided nutrients (per 100g), skip zeros
-        let nutrients = [
-            (ENERGY_KCAL, calories),
-            (PROTEIN, protein),
-            (CARBOHYDRATE, carbs),
-            (TOTAL_FAT, fat),
-            (FIBER, fiber),
-            (SUGAR, sugar),
-            (1093, sodium), // Sodium mg
+        let ids = [
+            ENERGY_KCAL,
+            PROTEIN,
+            CARBOHYDRATE,
+            TOTAL_FAT,
+            FIBER,
+            SUGAR,
+            SODIUM,
         ];
-        for (nid, amount) in &nutrients {
-            if *amount > 0.0 {
-                self.conn.execute(
+        for (nid, value) in ids.into_iter().zip(nutrients) {
+            if let Some(amount) = value {
+                anyhow::ensure!(
+                    amount.is_finite() && amount >= 0.0,
+                    "Invalid nutrient amount"
+                );
+                tx.execute(
                     "INSERT INTO food_nutrients (food_id, nutrient_id, amount) VALUES (?1, ?2, ?3)",
-                    params![custom_id, nid, amount],
+                    params![id, nid, amount],
                 )?;
             }
         }
-
-        // Add the custom serving portion
-        self.conn.execute(
-            "INSERT INTO food_portions (food_id, amount, unit, gram_weight, description) VALUES (?1, 1, ?2, ?3, ?4)",
-            params![custom_id, serving_name, serving_grams, serving_name],
+        let (qty, unit, grams, label) = match serving {
+            Some((name, grams)) => (1, name, grams, name),
+            None => (100, "g", 100.0, "100g"),
+        };
+        anyhow::ensure!(grams.is_finite() && grams > 0.0, "Invalid serving weight");
+        tx.execute(
+            "INSERT INTO food_portions (food_id, amount, unit, gram_weight, description)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id, qty, unit, grams, label],
         )?;
-
-        Ok(custom_id)
+        self.fts_insert(id, description, None)?;
+        tx.commit()?;
+        Ok(id)
     }
 
     /// Retire a custom food from the picker. Existing entries still need
     /// its name, portions and nutrients, including in exports and recipes.
     pub fn delete_custom_food(&self, food_id: i64) -> Result<bool> {
-        Ok(self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        let deleted = tx.execute(
             "UPDATE foods
              SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
              WHERE id = ?1 AND is_custom = 1 AND deleted_at IS NULL",
             [food_id],
-        )? != 0)
+        )? != 0;
+        if deleted {
+            tx.execute("DELETE FROM foods_fts WHERE rowid = ?1", [food_id])?;
+        }
+        tx.commit()?;
+        Ok(deleted)
     }
 
     // ── Recipes ──────────────────────────────────────────
@@ -2345,76 +2323,76 @@ impl Database {
         ingredients: &[(i64, f64)], // (food_id, gram_weight)
         servings: f64,
     ) -> Result<i64> {
+        self.create_recipe_with_portion(name, ingredients, servings, None)
+    }
+
+    pub(crate) fn create_recipe_with_portion(
+        &self,
+        name: &str,
+        ingredients: &[(i64, f64)],
+        servings: f64,
+        portion: Option<(&str, f64)>,
+    ) -> Result<i64> {
+        anyhow::ensure!(!ingredients.is_empty(), "A recipe needs an ingredient");
+        anyhow::ensure!(
+            servings.is_finite() && servings > 0.0,
+            "Invalid serving count"
+        );
+        let tx = self.conn.unchecked_transaction()?;
         self.ensure_core_macro_nutrients()?;
-        let now = Utc::now().to_rfc3339();
-
         let recipe_id = self.next_negative_food_id();
-
-        self.conn.execute(
+        tx.execute(
             "INSERT INTO foods (id, description, is_custom, is_recipe, created_at) VALUES (?1, ?2, 0, 1, ?3)",
-            params![recipe_id, name, now],
+            params![recipe_id, name, Utc::now().to_rfc3339()],
         )?;
-
-        // Add ingredients
-        for (i, (food_id, grams)) in ingredients.iter().enumerate() {
-            self.conn.execute(
+        let mut seen = std::collections::HashSet::new();
+        for (i, &(food_id, grams)) in ingredients.iter().enumerate() {
+            anyhow::ensure!(
+                grams.is_finite() && grams > 0.0,
+                "Invalid ingredient weight"
+            );
+            anyhow::ensure!(
+                seen.insert(food_id),
+                "Combine repeated weights for food {food_id}"
+            );
+            anyhow::ensure!(food_id != recipe_id, "A recipe cannot contain itself");
+            tx.execute(
                 "INSERT INTO recipe_ingredients (recipe_id, food_id, gram_weight, sort_order) VALUES (?1, ?2, ?3, ?4)",
                 params![recipe_id, food_id, grams, i as i32],
             )?;
         }
 
-        // Compute nutrient totals from ingredients, store per-serving as per-100g equivalent
         let total_grams: f64 = ingredients.iter().map(|(_, g)| g).sum();
         let per_serving_grams = total_grams / servings;
-
-        // Get all unique nutrient IDs across ingredients
-        let food_ids: Vec<String> = ingredients.iter().map(|(id, _)| id.to_string()).collect();
-        let placeholders = food_ids.join(",");
-        let query = format!(
-            "SELECT nutrient_id, SUM(amount * ?1 / 100.0) / ?2 * 100.0
-             FROM food_nutrients
-             WHERE food_id IN ({})
-             GROUP BY nutrient_id",
-            placeholders
+        anyhow::ensure!(
+            per_serving_grams.is_finite() && per_serving_grams > 0.0,
+            "Invalid recipe weight"
         );
-
-        // This is tricky with dynamic IN clauses — compute in Rust instead
-        let mut nutrient_totals: std::collections::HashMap<i64, f64> =
-            std::collections::HashMap::new();
-        for (food_id, grams) in ingredients {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT nutrient_id, amount FROM food_nutrients WHERE food_id = ?1")?;
-            let rows = stmt
-                .query_map(params![food_id], |row| {
-                    Ok((row.get::<_, i64>(0)?, row.get::<_, f64>(1)?))
-                })?
-                .filter_map(|r| r.ok());
-
-            for (nid, amount_per_100g) in rows {
-                let actual = amount_per_100g * grams / 100.0;
-                *nutrient_totals.entry(nid).or_insert(0.0) += actual;
-            }
-        }
-
-        // Store per 100g of one serving
-        for (nid, total) in &nutrient_totals {
-            let per_100g_of_serving = total / servings / per_serving_grams * 100.0;
-            self.conn.execute(
-                "INSERT OR REPLACE INTO food_nutrients (food_id, nutrient_id, amount) VALUES (?1, ?2, ?3)",
-                params![recipe_id, nid, per_100g_of_serving],
-            )?;
-        }
-
-        // Add a "1 serving" portion
-        self.conn.execute(
-            "INSERT INTO food_portions (food_id, amount, unit, gram_weight, description) VALUES (?1, 1, 'serving', ?2, '1 serving')",
-            params![recipe_id, per_serving_grams],
+        // Only report a nutrient when all ingredients provide a value.
+        // Weighting a partial sum as a complete serving would understate it.
+        tx.execute(
+            "INSERT INTO food_nutrients (food_id, nutrient_id, amount)
+             SELECT ?1, n.nutrient_id, SUM(n.amount * (i.gram_weight / ?2))
+             FROM recipe_ingredients i JOIN food_nutrients n ON n.food_id = i.food_id
+             WHERE i.recipe_id = ?1
+             GROUP BY n.nutrient_id HAVING COUNT(*) = ?3",
+            params![recipe_id, total_grams, ingredients.len() as i64],
         )?;
-
-        // Suppress unused variable warning
-        drop(query);
-
+        let (unit, grams, label) = match portion {
+            Some((label, grams)) => (label, grams, label),
+            None => ("serving", per_serving_grams, "1 serving"),
+        };
+        anyhow::ensure!(
+            grams.is_finite() && grams > 0.0,
+            "Invalid recipe serving weight"
+        );
+        tx.execute(
+            "INSERT INTO food_portions (food_id, amount, unit, gram_weight, description)
+             VALUES (?1, 1, ?2, ?3, ?4)",
+            params![recipe_id, unit, grams, label],
+        )?;
+        self.fts_insert(recipe_id, name, None)?;
+        tx.commit()?;
         Ok(recipe_id)
     }
 
@@ -2471,16 +2449,14 @@ impl Database {
 
     /// Get water entries for the last N days (for trends).
     pub fn daily_water_trend(&self, days: u32) -> Result<Vec<(NaiveDate, i32)>> {
-        let cutoff = (Local::now().date_naive() - chrono::Duration::days(days as i64))
-            .format("%Y-%m-%d")
-            .to_string();
+        let (start, end) = Self::trend_dates(days)?;
         let mut stmt = self.conn.prepare(
             "SELECT date, SUM(amount_ml) FROM water_log
-             WHERE date >= ?1 AND deleted_at IS NULL
+             WHERE date BETWEEN ?1 AND ?2 AND deleted_at IS NULL
              GROUP BY date ORDER BY date",
         )?;
         let rows = stmt
-            .query_map(params![cutoff], |row| {
+            .query_map(params![start, end], |row| {
                 let date_str: String = row.get(0)?;
                 let ml: i32 = row.get(1)?;
                 Ok((
@@ -2785,18 +2761,16 @@ impl Database {
 
     /// Get weight entries for the last N days.
     pub fn weight_entries(&self, days: u32) -> Result<Vec<(NaiveDate, f64)>> {
-        let cutoff = (Local::now().date_naive() - chrono::Duration::days(days as i64))
-            .format("%Y-%m-%d")
-            .to_string();
+        let (start, end) = Self::trend_dates(days)?;
 
         let mut stmt = self.conn.prepare(
             "SELECT date, weight FROM weight_log
-             WHERE date >= ?1 AND deleted_at IS NULL
+             WHERE date BETWEEN ?1 AND ?2 AND deleted_at IS NULL
              ORDER BY date",
         )?;
 
         let rows = stmt
-            .query_map(params![cutoff], |row| {
+            .query_map(params![start, end], |row| {
                 let date_str: String = row.get(0)?;
                 let weight: f64 = row.get(1)?;
                 Ok((
@@ -3229,12 +3203,12 @@ impl Database {
         Vec::new()
     }
 
-    /// Add a single food to the FTS index (for custom foods).
-    pub fn fts_insert(&self, food_id: i64, description: &str, brand: Option<&str>) {
-        let _ = self.conn.execute(
+    fn fts_insert(&self, id: i64, description: &str, brand: Option<&str>) -> Result<()> {
+        self.conn.execute(
             "INSERT INTO foods_fts(rowid, description, brand) VALUES (?1, ?2, ?3)",
-            params![food_id, description, brand.unwrap_or("")],
-        );
+            params![id, description, brand.unwrap_or("")],
+        )?;
+        Ok(())
     }
 
     /// Rebuild the full FTS index.
@@ -4253,6 +4227,28 @@ mod tests {
     }
 
     #[test]
+    fn trend_window_counts_today_and_keeps_unknowns_distinct_from_zero() {
+        let db = test_db();
+        let today = Local::now().date_naive();
+        let zero = db.create_custom_food("Water", 0.0, 0.0, 0.0, 0.0).unwrap();
+        let unknown = db.insert_custom_food("Mystery", [None; 7], None).unwrap();
+        for offset in [-7, -6, 0, 1] {
+            let date = today + chrono::Duration::days(offset);
+            db.add_diary_entry(date, "Lunch", zero, 1.0, None, 100.0)
+                .unwrap();
+        }
+        db.add_diary_entry(today, "Lunch", unknown, 1.0, None, 100.0)
+            .unwrap();
+        let first = today - chrono::Duration::days(6);
+        assert_eq!(
+            db.nutrient_days(ENERGY_KCAL, 7).unwrap(),
+            vec![(first, Some(0.0)), (today, None)]
+        );
+        assert_eq!(db.daily_calories(7).unwrap(), vec![(first, 0.0)]);
+        assert!(db.daily_calories(0).unwrap().is_empty());
+    }
+
+    #[test]
     fn test_daily_calories_trend() {
         let db = test_db();
         let food_id = seed_test_food(&db);
@@ -4569,6 +4565,59 @@ mod tests {
 
         let counts = db.food_history();
         assert_eq!(counts[&food_id].0, 3);
+    }
+
+    #[test]
+    fn local_foods_and_recipes_are_indexed_and_recipe_errors_roll_back() {
+        let db = test_db();
+        let first = db
+            .create_custom_food("Banana", 90.0, 1.0, 20.0, 0.0)
+            .unwrap();
+        db.rebuild_fts_index().unwrap();
+        let mut nutrients = [None; 7];
+        nutrients[0] = Some(0.0);
+        let second = db
+            .insert_custom_food("Frozen banana", nutrients, None)
+            .unwrap();
+        let bad = db.create_recipe("Bad banana", &[(first, 50.0), (first, 70.0)], 2.0);
+        assert!(bad.is_err());
+        assert_eq!(db.food_count(), 2);
+        let recipe = db
+            .create_recipe("Iced banana", &[(first, 50.0), (second, 50.0)], 1.0)
+            .unwrap();
+        let hits = db.search_foods("banana", 20);
+        for id in [first, second, recipe] {
+            assert!(hits.iter().any(|row| row.0 == id));
+        }
+        let values = db.get_food_nutrients(recipe).unwrap();
+        assert_eq!(values.len(), 1);
+        assert_eq!(values[0].nutrient_id, ENERGY_KCAL);
+        assert_eq!(values[0].amount, 45.0);
+        db.conn
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_portion BEFORE INSERT ON food_portions
+             BEGIN SELECT RAISE(ABORT, 'failed serving'); END;",
+            )
+            .unwrap();
+        assert!(db.create_recipe("Failed", &[(first, 10.0)], 1.0).is_err());
+        assert_eq!(db.food_count(), 3);
+        assert!(db.search_foods("failed", 5).is_empty());
+    }
+
+    #[test]
+    fn reopening_repairs_missing_local_search_entries() {
+        let temp = TempDataDir::new();
+        let dir = temp.path().to_path_buf();
+        let db = Database::open(Some(&dir)).unwrap();
+        let id = db
+            .create_custom_food("Green banana", 80.0, 1.0, 19.0, 0.0)
+            .unwrap();
+        db.conn
+            .execute("DELETE FROM foods_fts WHERE rowid = ?1", [id])
+            .unwrap();
+        drop(db);
+        let db = Database::open(Some(&dir)).unwrap();
+        assert_eq!(db.search_foods("banana", 2)[0].0, id);
     }
 
     #[test]
@@ -5062,8 +5111,6 @@ mod tests {
         let dead_id = db
             .create_custom_food("Dead Bar", 100.0, 10.0, 10.0, 5.0)
             .unwrap();
-        db.fts_insert(live_id, "Living Bar", None);
-        db.fts_insert(dead_id, "Dead Bar", None);
         db.delete_custom_food(dead_id).unwrap();
 
         db.rebuild_fts_index().unwrap();

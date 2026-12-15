@@ -42,17 +42,26 @@ pub struct ThemeConfig {
     pub over_limit: Option<String>,
 }
 
-pub fn load_config(path: Option<PathBuf>) -> Result<Config> {
-    let config_path = path.unwrap_or_else(|| {
+pub fn config_path(path: Option<PathBuf>) -> PathBuf {
+    path.unwrap_or_else(|| {
         dirs::config_dir()
             .unwrap_or_else(|| PathBuf::from("~/.config"))
             .join("nutriterm")
             .join("config.toml")
-    });
+    })
+}
 
+pub fn load_config(path: Option<PathBuf>) -> Result<Config> {
+    let config_path = config_path(path);
     if config_path.exists() {
         let contents = std::fs::read_to_string(&config_path)?;
-        let config: Config = toml::from_str(&contents)?;
+        let mut config: Config = toml::from_str(&contents)?;
+        if let Some(Ok(rest)) = config.data_dir.as_ref().map(|path| path.strip_prefix("~")) {
+            let home = dirs::home_dir().ok_or_else(|| {
+                anyhow::anyhow!("Cannot expand ~ in data_dir. Specify an absolute directory.")
+            })?;
+            config.data_dir = Some(home.join(rest));
+        }
         Ok(config)
     } else {
         Ok(Config::default())

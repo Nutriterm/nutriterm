@@ -1107,6 +1107,31 @@ fn test_summary_json_exposes_all_metrics() {
 }
 
 #[test]
+fn incomplete_calories_are_unknown_in_aggregates_and_trends() {
+    let (dir, config) = make_test_env();
+    let db = nutriterm::db::Database::open(Some(&dir)).unwrap();
+    let unknown = db.insert_custom_food("Unknown", [None; 7], None).unwrap();
+    let date = chrono::Local::now().date_naive();
+    db.add_diary_entry(date, "Lunch", unknown, 1.0, None, 100.0)
+        .unwrap();
+    drop(db);
+    for range in ["--week", "--month"] {
+        let (ok, out, err) = run_nutriterm(&config, &["--json", "summary", range]);
+        assert!(ok, "{err}");
+        let report = parse_json(&out);
+        assert_eq!(report["days_logged"], 1);
+        assert_eq!(report["days_complete"], 0);
+        assert!(report["total_calories"].is_null());
+        assert!(report["avg_calories"].is_null());
+        assert!(report["daily"][0]["calories"].is_null());
+    }
+    let (ok, out, err) = run_nutriterm(&config, &["--json", "trends", "calories"]);
+    assert!(ok, "{err}");
+    assert!(parse_json(&out)["points"][0]["value"].is_null());
+    cleanup(&dir);
+}
+
+#[test]
 fn test_summary_json_week_range() {
     let (dir, config) = make_test_env();
     let (ok, stdout, _s) = run_nutriterm(&config, &["--json", "summary", "--week"]);
@@ -1590,6 +1615,54 @@ fn test_custom_food_create_returns_negative_id() {
         v["id"]
     );
     assert_eq!(v["name"], "Protein Bar");
+    cleanup(&dir);
+}
+
+#[test]
+fn cli_custom_zeroes_survive_a_named_serving_and_search() {
+    let (dir, config) = make_test_env();
+    let json = |args: &[&str]| {
+        let (ok, out, err) = run_nutriterm(&config, args);
+        assert!(ok, "{err}");
+        parse_json(&out)
+    };
+    json(&["--json", "search", "banana"]);
+    let food = json(&[
+        "--json",
+        "custom-food",
+        "create",
+        "Diet banana soda",
+        "--serving-name",
+        "can",
+        "--serving-grams",
+        "355",
+        "--kcal",
+        "0",
+        "--protein",
+        "0",
+        "--carbs",
+        "0",
+        "--fat",
+        "0",
+        "--sodium",
+        "0",
+    ]);
+    let id = food["id"].to_string();
+    let found = json(&["--json", "search", "banana", "--limit", "100"]);
+    assert!(found["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v["food_id"] == food["id"]));
+    let info = json(&["--json", "food", "--", &id]);
+    let values = info["nutrients_per_100g"].as_array().unwrap();
+    assert_eq!(values.len(), 5);
+    assert!(values.iter().any(|n| n["nutrient_id"] == 1093));
+    json(&["--json", "log", &format!("--id={id}"), "--grams", "100"]);
+    let report = json(&["--json", "summary"]);
+    assert_eq!(report["totals"]["calories"], 0.0);
+    assert_eq!(report["reported_entries"]["calories"], 1);
+    assert_eq!(report["reported_entries"]["fiber"], 0);
     cleanup(&dir);
 }
 
@@ -2851,6 +2924,31 @@ fn test_data_dir_env_var_loses_to_config_flag() {
     );
     let _ = fs::remove_dir_all(&env_dir);
     cleanup(&config_dir);
+}
+
+#[test]
+fn info_expands_a_configured_home_directory() {
+    let (dir, _) = make_test_env();
+    let config = dir.join("custom.toml");
+    fs::write(&config, "data_dir = \"~/example\"\n").unwrap();
+    let output = Command::new(binary_path())
+        .env("HOME", &dir)
+        .current_dir(&dir)
+        .arg("--config")
+        .arg(&config)
+        .args(["--json", "info"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let info = parse_json(&String::from_utf8(output.stdout).unwrap());
+    assert_eq!(info["config_path"], config.to_string_lossy().as_ref());
+    assert_eq!(
+        info["data_dir"],
+        dir.join("example").to_string_lossy().as_ref()
+    );
+    assert!(dir.join("example/diary.sqlite3").is_file());
+    assert!(!dir.join("~").exists());
+    cleanup(&dir);
 }
 
 #[test]

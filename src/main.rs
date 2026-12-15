@@ -613,12 +613,17 @@ fn dispatch(cli: Cli) -> Result<()> {
         }
         Some(Command::Info) => {
             let db = Database::open(config.data_dir.as_ref())?;
-            cmd_info(&config, &db, cli.json)
+            cmd_info(&config, &db, cli.json, config::config_path(cli.config))
         }
         Some(Command::Schema) => cmd_schema(),
         Some(Command::Completions { shell }) => {
             let mut cmd = Cli::command();
-            let bin_name = cmd.get_name().to_string();
+            let bin_name = match std::env::args_os().next().map(PathBuf::from) {
+                Some(path) if path.file_stem().is_some_and(|name| name == "nutriterm-tui") => {
+                    "nutriterm-tui"
+                }
+                _ => "nutriterm",
+            };
             clap_complete::generate(shell, &mut cmd, bin_name, &mut io::stdout());
             Ok(())
         }
@@ -780,14 +785,14 @@ enum CustomFoodAction {
         #[arg(long, value_parser = non_negative_number)]
         fat: f64,
         /// Fiber per 100g (grams)
-        #[arg(long, default_value = "0", value_parser = non_negative_number)]
-        fiber: f64,
+        #[arg(long, value_parser = non_negative_number)]
+        fiber: Option<f64>,
         /// Sugar per 100g (grams)
-        #[arg(long, default_value = "0", value_parser = non_negative_number)]
-        sugar: f64,
+        #[arg(long, value_parser = non_negative_number)]
+        sugar: Option<f64>,
         /// Sodium per 100g (mg)
-        #[arg(long, default_value = "0", value_parser = non_negative_number)]
-        sodium: f64,
+        #[arg(long, value_parser = non_negative_number)]
+        sodium: Option<f64>,
         /// Serving name (e.g. "slice", "cup"). Defaults to "100g".
         #[arg(long = "serving-name")]
         serving_name: Option<String>,
@@ -1727,58 +1732,45 @@ fn cmd_summary(
 ) -> Result<()> {
     if week || month {
         let days = if week { 7 } else { 30 };
-        let data = db.daily_calories(days)?;
-        let total: f64 = data.iter().map(|(_, c)| c).sum();
-        let avg = if data.is_empty() {
-            0.0
-        } else {
-            total / data.len() as f64
-        };
+        let data = db.nutrient_days(nutrition::ENERGY_KCAL, days)?;
+        let complete = data.iter().filter(|(_, amount)| amount.is_some()).count();
+        let total: Option<f64> = data.iter().map(|(_, amount)| *amount).sum();
+        let avg = total
+            .filter(|_| !data.is_empty())
+            .map(|v| v / data.len() as f64);
         if json {
-            let out = serde_json::json!({
+            print_json(serde_json::json!({
                 "schema_version": SCHEMA_VERSION,
                 "range": if week { "week" } else { "month" },
                 "days": days,
                 "days_logged": data.len(),
-                "avg_calories": r1(avg),
-                "total_calories": r1(total),
+                "days_complete": complete,
+                "avg_calories": avg.map(r1),
+                "total_calories": total.map(r1),
                 "daily": data.iter().map(|(d, c)| serde_json::json!({
                     "date": d.to_string(),
-                    "calories": r1(*c),
+                    "calories": c.map(r1),
                 })).collect::<Vec<_>>(),
-            });
-            print_json(out)?;
-            return Ok(());
-        }
-    }
-
-    if week {
-        println!("Weekly Summary (last 7 days):");
-        let data = db.daily_calories(7)?;
-        let total: f64 = data.iter().map(|(_, c)| c).sum();
-        let avg = if data.is_empty() {
-            0.0
+            }))?;
         } else {
-            total / data.len() as f64
-        };
-        println!("  Days logged: {}", data.len());
-        println!("  Avg calories: {:.0} kcal", avg);
-        for (d, cal) in &data {
-            println!("    {}  {:.0} kcal", d, cal);
+            let period = if week { "Weekly" } else { "Monthly" };
+            println!("{period} Summary (last {days} days):");
+            println!("  Days logged: {}", data.len());
+            match avg {
+                Some(value) => println!("  Avg calories: {value:.0} kcal"),
+                None if data.is_empty() => println!("  No food entries."),
+                None => println!(
+                    "  Avg calories: ? ({complete}/{} days complete)",
+                    data.len()
+                ),
+            }
+            if week {
+                for (date, calories) in data {
+                    let amount = calories.map_or_else(|| "?".to_string(), |v| format!("{v:.0}"));
+                    println!("    {date}  {amount} kcal");
+                }
+            }
         }
-        return Ok(());
-    }
-    if month {
-        println!("Monthly Summary (last 30 days):");
-        let data = db.daily_calories(30)?;
-        let total: f64 = data.iter().map(|(_, c)| c).sum();
-        let avg = if data.is_empty() {
-            0.0
-        } else {
-            total / data.len() as f64
-        };
-        println!("  Days logged: {}", data.len());
-        println!("  Avg calories: {:.0} kcal", avg);
         return Ok(());
     }
 
@@ -2369,36 +2361,20 @@ fn cmd_food(db: &Database, id: i64, json: bool) -> Result<()> {
 
 fn cmd_trends(db: &Database, metric: &str, days: u32, json: bool) -> Result<()> {
     let metric = metric.to_lowercase();
-    let series: Vec<(String, f64)> = match metric.as_str() {
-        "calories" => db
-            .daily_calories(days)?
-            .into_iter()
-            .map(|(d, v)| (d.to_string(), v))
-            .collect(),
-        "protein" => db
-            .daily_nutrient_trend(crate::nutrition::PROTEIN, days)?
-            .into_iter()
-            .map(|(d, v)| (d.to_string(), v))
-            .collect(),
-        "carbs" => db
-            .daily_nutrient_trend(crate::nutrition::CARBOHYDRATE, days)?
-            .into_iter()
-            .map(|(d, v)| (d.to_string(), v))
-            .collect(),
-        "fat" => db
-            .daily_nutrient_trend(crate::nutrition::TOTAL_FAT, days)?
-            .into_iter()
-            .map(|(d, v)| (d.to_string(), v))
-            .collect(),
+    let series: Vec<(chrono::NaiveDate, Option<f64>)> = match metric.as_str() {
+        "calories" => db.nutrient_days(nutrition::ENERGY_KCAL, days)?,
+        "protein" => db.nutrient_days(nutrition::PROTEIN, days)?,
+        "carbs" => db.nutrient_days(nutrition::CARBOHYDRATE, days)?,
+        "fat" => db.nutrient_days(nutrition::TOTAL_FAT, days)?,
         "water" => db
             .daily_water_trend(days)?
             .into_iter()
-            .map(|(d, v)| (d.to_string(), v as f64))
+            .map(|(d, v)| (d, Some(v as f64)))
             .collect(),
         "weight" => db
             .weight_entries(days)?
             .into_iter()
-            .map(|(d, v)| (d.to_string(), v))
+            .map(|(d, v)| (d, Some(v)))
             .collect(),
         other => {
             return Err(anyhow!(
@@ -2424,7 +2400,7 @@ fn cmd_trends(db: &Database, metric: &str, days: u32, json: bool) -> Result<()> 
             "days": days,
             "points": series.iter().map(|(d, v)| serde_json::json!({
                 "date": d,
-                "value": round(*v),
+                "value": v.map(round),
             })).collect::<Vec<_>>(),
         });
         print_json(out)?;
@@ -2437,7 +2413,10 @@ fn cmd_trends(db: &Database, metric: &str, days: u32, json: bool) -> Result<()> 
         return Ok(());
     }
     for (d, v) in &series {
-        println!("  {}  {:>10.2}", d, v);
+        match v {
+            Some(value) => println!("  {d}  {value:>10.2}"),
+            None => println!("  {d}           ?"),
+        }
     }
     Ok(())
 }
@@ -2936,7 +2915,7 @@ fn cmd_schema() -> Result<()> {
     Ok(())
 }
 
-fn cmd_info(config: &Config, db: &Database, json: bool) -> Result<()> {
+fn cmd_info(config: &Config, db: &Database, json: bool, config_path: PathBuf) -> Result<()> {
     let version = env!("CARGO_PKG_VERSION");
     // Resolved path is more useful than "(system default)" — agents
     // and scripts that set NUTRITERM_DATA_DIR want to see where it
@@ -2952,6 +2931,7 @@ fn cmd_info(config: &Config, db: &Database, json: bool) -> Result<()> {
         let out = serde_json::json!({
             "version": version,
             "data_dir": data_dir,
+            "config_path": config_path.display().to_string(),
             "food_count": food_count,
             "sources": sources.iter().map(|(code, name, count)| serde_json::json!({
                 "code": code,
@@ -2964,6 +2944,7 @@ fn cmd_info(config: &Config, db: &Database, json: bool) -> Result<()> {
     }
 
     println!("nutriterm {}", version);
+    println!("  config file:       {}", config_path.display());
     println!("  data dir:          {}", data_dir);
     println!("  foods indexed:     {}", food_count);
     println!("  sources imported:  {}", sources.len());
@@ -2987,37 +2968,24 @@ fn cmd_custom_food(db: &Database, action: CustomFoodAction, json: bool) -> Resul
             serving_name,
             serving_grams,
         } => {
-            for (label, value) in [
-                ("kcal", kcal),
-                ("protein", protein),
-                ("carbs", carbs),
-                ("fat", fat),
-                ("fiber", fiber),
-                ("sugar", sugar),
-                ("sodium", sodium),
-            ] {
-                if value < 0.0 {
-                    return Err(anyhow!("--{} cannot be negative (got {})", label, value));
-                }
-            }
-
-            let id = if serving_name.is_some()
-                || serving_grams.is_some()
-                || fiber > 0.0
-                || sugar > 0.0
-                || sodium > 0.0
-            {
-                let serving = serving_name.unwrap_or_else(|| "100g".to_string());
-                let grams = serving_grams.unwrap_or(100.0);
-                if grams <= 0.0 {
-                    return Err(anyhow!("--serving-grams must be positive"));
-                }
-                db.create_custom_food_full(
-                    &name, kcal, protein, carbs, fat, fiber, sugar, sodium, &serving, grams,
-                )?
+            let serving = if serving_name.is_some() || serving_grams.is_some() {
+                Some((
+                    serving_name.as_deref().unwrap_or("100g"),
+                    serving_grams.unwrap_or(100.0),
+                ))
             } else {
-                db.create_custom_food(&name, kcal, protein, carbs, fat)?
+                None
             };
+            let nutrients = [
+                Some(kcal),
+                Some(protein),
+                Some(carbs),
+                Some(fat),
+                fiber,
+                sugar,
+                sodium,
+            ];
+            let id = db.insert_custom_food(&name, nutrients, serving)?;
 
             if json {
                 print_json(serde_json::json!({

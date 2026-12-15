@@ -4160,7 +4160,14 @@ impl App {
             return;
         }
 
-        let servings: f64 = self.recipe_servings.parse::<f64>().unwrap_or(1.0).max(0.1);
+        let servings = self.recipe_servings.trim().parse().unwrap_or(0.0);
+        let serving_name = self.recipe_serving_name.trim();
+        let serving_grams = self.recipe_serving_grams.trim();
+        let portion = if serving_name.is_empty() || serving_grams.is_empty() {
+            None
+        } else {
+            Some((serving_name, serving_grams.parse().unwrap_or(0.0)))
+        };
         let ingredients: Vec<(i64, f64)> = self
             .recipe_ingredients
             .iter()
@@ -4169,26 +4176,15 @@ impl App {
 
         match self
             .db
-            .create_recipe(&self.recipe_name, &ingredients, servings)
+            .create_recipe_with_portion(&self.recipe_name, &ingredients, servings, portion)
         {
-            Ok(recipe_id) => {
-                // Update serving info if provided
-                let serving_name = self.recipe_serving_name.trim();
-                let serving_grams: f64 = self.recipe_serving_grams.parse().unwrap_or(0.0);
-                if !serving_name.is_empty() && serving_grams > 0.0 {
-                    self.check_write(self.db.conn().execute(
-                        "UPDATE food_portions SET unit = ?1, gram_weight = ?2, description = ?3 WHERE food_id = ?4",
-                        rusqlite::params![serving_name, serving_grams, serving_name, recipe_id],
-                    ));
-                }
+            Ok(_) => {
                 self.rebuild_search_index();
                 self.set_status(&format!("Created recipe: {}", self.recipe_name));
+                self.input_mode = InputMode::Normal;
             }
-            Err(e) => {
-                self.set_status(&format!("Error: {}", e));
-            }
+            Err(e) => self.set_status(&format!("Error: {}", e)),
         }
-        self.input_mode = InputMode::Normal;
     }
 
     fn handle_add_meal_input_key(&mut self, key: KeyEvent) {
@@ -6509,40 +6505,38 @@ impl App {
             return;
         }
         let serving_name = self.create_food_values[1].trim().to_string();
-        let serving_grams: f64 = self.create_food_values[2].parse().unwrap_or(0.0);
-        if serving_grams <= 0.0 {
+        let serving_grams: f64 = self.create_food_values[2].trim().parse().unwrap_or(0.0);
+        if !serving_grams.is_finite() || serving_grams <= 0.0 {
             self.set_status("Serving weight must be > 0");
             return;
         }
 
-        // Values are per serving — convert to per 100g
-        let scale = 100.0 / serving_grams;
-        let cal: f64 = self.create_food_values[3].parse().unwrap_or(0.0) * scale;
-        let protein: f64 = self.create_food_values[4].parse().unwrap_or(0.0) * scale;
-        let carbs: f64 = self.create_food_values[5].parse().unwrap_or(0.0) * scale;
-        let fat: f64 = self.create_food_values[6].parse().unwrap_or(0.0) * scale;
-        let fiber: f64 = self.create_food_values[7].parse().unwrap_or(0.0) * scale;
-        let sugar: f64 = self.create_food_values[8].parse().unwrap_or(0.0) * scale;
-        let sodium: f64 = self.create_food_values[9].parse().unwrap_or(0.0) * scale;
-
-        match self.db.create_custom_food_full(
-            &name,
-            cal,
-            protein,
-            carbs,
-            fat,
-            fiber,
-            sugar,
-            sodium,
-            &serving_name,
-            serving_grams,
-        ) {
+        let mut nutrients = [None; 7];
+        for (i, slot) in nutrients.iter_mut().enumerate() {
+            let raw = self.create_food_values[i + 3].trim();
+            if raw.is_empty() {
+                continue;
+            }
+            let field = CreateFoodField::ALL[i + 3];
+            let value = raw.parse::<f64>().map(|n| n * (100.0 / serving_grams));
+            match value {
+                Ok(n) if n.is_finite() && n >= 0.0 => *slot = Some(n),
+                _ => {
+                    self.create_food_field = field;
+                    self.set_status(&format!("Enter a nonnegative number for {}", field.label()));
+                    return;
+                }
+            }
+        }
+        let serving = Some((serving_name.as_str(), serving_grams));
+        match self.db.insert_custom_food(&name, nutrients, serving) {
             Ok(_id) => {
                 self.rebuild_search_index();
                 self.set_status(&format!("Created: {}", name));
             }
             Err(e) => {
                 self.set_status(&format!("Error: {}", e));
+                return;
             }
         }
 
@@ -7589,10 +7583,8 @@ impl App {
         }
     }
 
-    /// Rebuild the search index (call after adding custom foods).
+    /// The database has already updated the index in the same transaction.
     pub fn rebuild_search_index(&mut self) {
-        // Rebuild FTS5 index in the database
-        self.check_write(self.db.rebuild_fts_index());
         self.food_count = self.db.food_count();
         // Refresh log counts for ranking
         self.food_search = FoodSearch::from_db(&self.db);
@@ -8175,6 +8167,27 @@ mod tests {
     }
 
     // ── Default Chart Metrics ──
+
+    #[test]
+    fn custom_food_form_distinguishes_blank_zero_and_invalid_input() {
+        let mut app = test_app();
+        app.input_mode = InputMode::CreateFood;
+        app.create_food_values =
+            ["Soda", "can", "355", "0", "", "", "0", "", "", "oops"].map(String::from);
+        app.save_custom_food();
+        assert_eq!(app.db.food_count(), 0);
+        assert_eq!(app.create_food_field, CreateFoodField::Sodium);
+        assert_eq!(app.create_food_values[0], "Soda");
+        app.create_food_values[9] = "35.5".into();
+        app.save_custom_food();
+        let id = app.db.search_foods("soda", 1)[0].0;
+        let rows = app.db.get_food_nutrients(id).unwrap();
+        let amount = |nid| rows.iter().find(|r| r.nutrient_id == nid).map(|r| r.amount);
+        assert_eq!(amount(1008), Some(0.0));
+        assert_eq!(amount(1004), Some(0.0));
+        assert_eq!(amount(1003), None);
+        assert!((amount(1093).unwrap() - 10.0).abs() < 1e-9);
+    }
 
     #[test]
     fn test_default_chart_metrics() {
