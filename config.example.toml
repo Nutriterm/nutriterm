@@ -1,5 +1,7 @@
 # Nutriterm configuration
 # On Linux, place this file at ~/.config/nutriterm/config.toml.
+# On macOS, use ~/Library/Application Support/nutriterm/config.toml.
+# Run `nutriterm info` to check the exact path.
 
 # Optional dedicated directory for the diary. Use an absolute path.
 # data_dir = "/path/to/nutriterm"

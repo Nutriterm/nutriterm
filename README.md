@@ -10,7 +10,7 @@ Nutriterm works offline from the first search. The executable includes 13,324 fo
 
 ## Install
 
-The release targets are Linux (x86-64, glibc) and macOS (Apple silicon).
+The [release downloads](https://github.com/Nutriterm/nutriterm/releases/latest) support Linux (x86-64, glibc 2.39 or newer) and macOS (Apple silicon). On Linux, run `getconf GNU_LIBC_VERSION` to check your version. For older systems, build from source.
 
 ### From source
 
@@ -27,13 +27,13 @@ If you have a release archive, keep its matching `.sha256` file in the same dire
 
 | Platform | Archive |
 | --- | --- |
-| Linux x86-64 | `nutriterm-0.1.0-x86_64-unknown-linux-gnu.tar.gz` |
-| Apple silicon | `nutriterm-0.1.0-aarch64-apple-darwin.tar.gz` |
+| Linux x86-64 | `nutriterm-0.1.1-x86_64-unknown-linux-gnu.tar.gz` |
+| Apple silicon | `nutriterm-0.1.1-aarch64-apple-darwin.tar.gz` |
 
 For example, in a fresh directory on Linux, run the following commands. On macOS, set `archive` to the Apple silicon filename and replace `sha256sum -c` with `shasum -a 256 -c`.
 
 ```sh
-archive=nutriterm-0.1.0-x86_64-unknown-linux-gnu.tar.gz
+archive=nutriterm-0.1.1-x86_64-unknown-linux-gnu.tar.gz
 sha256sum -c "$archive.sha256" &&
   tar -xzf "$archive" &&
   "./${archive%.tar.gz}/nutriterm"
@@ -79,22 +79,35 @@ In the nutrient view, a dash in the amount column means no entry reported a valu
 
 The diary uses `?` for unknown calories or macros and `+` for a subtotal with missing entries. When calorie data is incomplete, the diary hides the remaining calorie budget. Food exports leave missing amounts blank in CSV and use `null` in JSON. The daily JSON summary gives a `reported_entries` count for each total.
 
+When creating a custom food, enter `0` for a measured zero and leave unknown fields blank. A new recipe reports a nutrient only when every ingredient supplies it. Weekly and monthly calorie totals and averages are unknown if any logged day lacks calorie data. The JSON summary includes `days_complete`. Nutrient charts leave a gap for incomplete days.
+
+Deleting a custom food removes it from search and keeps its past entries. To append food and activities from another day, use `nutriterm day copy --help`. To replace a day's food, activities and meal slots with the previous day's, use `nutriterm day clone-previous --replace`. Without `--replace` the destination must be empty.
+
 The folate target uses dietary folate equivalents (DFE). The folic acid and retinol rows use the amounts reported for those forms to flag upper limits. Many foods omit these details. See the NIH fact sheets on [folate](https://ods.od.nih.gov/factsheets/Folate-HealthProfessional/) and [vitamin A](https://ods.od.nih.gov/factsheets/VitaminA-HealthProfessional/).
 
 ## Food data
 
 The default catalog contains **13,324 entries**. It includes 7,793 USDA SR Legacy foods, 5,332 additional USDA survey foods (FNDDS) and 199 supplements. See [credits](CREDITS.md) and [notices](NOTICE) for sources and attribution.
 
+Make a backup before importing additional catalogs or diary data. Large imports need space for both the expanded data and the SQLite journal.
+
 - `nutriterm sources` shows what is installed.
 - `nutriterm download branded` downloads USDA Branded Foods. `nutriterm download dsld` fetches supplement labels from the NIH. Both are optional and can require substantial time and disk space.
 - `nutriterm import --source off foods.csv` reads a local Open Food Facts file.
-- `nutriterm import-data --help` explains how to bring in a diary export from Cronometer, MyFitnessPal or Lose It! Make a backup first.
+- `nutriterm import-data --help` explains how to bring in a diary export from Cronometer, MyFitnessPal or Lose It!
 
 The bundled [October 2024 FNDDS archive](https://fdc.nal.usda.gov/fdc-datasets/FoodData_Central_survey_food_csv_2024-10-31.zip) is stored in `data/fndds.zip`. Its SHA-256 is `5ccc25ec2777a8982fbb61378a42f415316173eb11e48c9a8ba4cb19f5a4f29c`.
 
 ## Data and backups
 
-`nutriterm info` shows the storage location. On Linux the defaults are `~/.local/share/nutriterm/diary.sqlite3` and `~/.config/nutriterm/config.toml`. Use the [example configuration](config.example.toml) to change units, colors or the data directory. A top-level `data_dir` setting takes precedence over `NUTRITERM_DATA_DIR`. Choose a dedicated, private directory.
+Run `nutriterm info` to see the diary directory and configuration path. The default paths are below.
+
+| Platform | Diary | Configuration |
+| --- | --- | --- |
+| Linux | `~/.local/share/nutriterm/diary.sqlite3` | `~/.config/nutriterm/config.toml` |
+| macOS | `~/Library/Application Support/nutriterm/diary.sqlite3` | `~/Library/Application Support/nutriterm/config.toml` |
+
+Use the [example configuration](config.example.toml) to change units, colors or the data directory. A top-level `data_dir` setting takes precedence over `NUTRITERM_DATA_DIR`. Choose a dedicated, private directory.
 
 ```sh
 nutriterm backup ./diary-backup
