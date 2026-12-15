@@ -31,13 +31,13 @@ If you have a release archive, keep its matching `.sha256` file in the same dire
 
 | Platform | Archive |
 | --- | --- |
-| Linux x86-64 | `nutriterm-0.1.1-x86_64-unknown-linux-gnu.tar.gz` |
-| Apple silicon | `nutriterm-0.1.1-aarch64-apple-darwin.tar.gz` |
+| Linux x86-64 | `nutriterm-0.2.0-x86_64-unknown-linux-gnu.tar.gz` |
+| Apple silicon | `nutriterm-0.2.0-aarch64-apple-darwin.tar.gz` |
 
 For example, in a fresh directory on Linux, run the following commands. On macOS, set `archive` to the Apple silicon filename and replace `sha256sum -c` with `shasum -a 256 -c`.
 
 ```sh
-archive=nutriterm-0.1.1-x86_64-unknown-linux-gnu.tar.gz
+archive=nutriterm-0.2.0-x86_64-unknown-linux-gnu.tar.gz
 sha256sum -c "$archive.sha256" &&
   tar -xzf "$archive" &&
   "./${archive%.tar.gz}/nutriterm"
@@ -48,6 +48,21 @@ To use `nutriterm` from any directory, put the extracted executable on your `PAT
 ### First launch
 
 On first launch, Nutriterm builds a local search index from the data embedded in the executable. Read the disclaimer and press Enter to open the diary. The first food search from the command line also sets up the index.
+
+## Match your terminal
+
+Try `nutriterm --theme terminal` to use your terminal's foreground, background and ANSI palette. Your terminal controls the font, padding and transparency. The other six presets are still available, with Catppuccin as the default.
+
+Press `o`, go to **Appearance → Theme** and use the arrow keys to save a preset for this diary. To keep the same look across diaries, put a preset in your [config file](#data-and-backups). For example, this follows your terminal with a brighter accent and a custom breakfast color.
+
+```toml
+[theme]
+preset = "terminal"
+accent = "bright-cyan"
+meal_breakfast = "#ffb86c"
+```
+
+`--theme` takes priority over the config preset, which takes priority over the diary. When either sets the preset, cycling in Options previews it for this session. Individual color overrides apply in all three cases. See [config.example.toml](config.example.toml) for all 16 color settings.
 
 ## Log breakfast
 

@@ -7,7 +7,7 @@
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use ratatui::Frame;
 
 use crate::app::App;
@@ -20,7 +20,7 @@ pub fn render(f: &mut Frame, app: &App, area: Rect) {
     let y = area.height.saturating_sub(height) / 2;
     let overlay = Rect::new(x, y, width, height);
 
-    f.render_widget(Clear, overlay);
+    super::clear(f, app, overlay);
 
     let block = Block::default()
         .title(Span::styled(

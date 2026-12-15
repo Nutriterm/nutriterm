@@ -26,6 +26,7 @@ def wait_for(fd, marker):
         if not data:
             raise EOFError(f"terminal closed before {marker!r}")
         screen.extend(data)
+    return screen
 
 
 def claim_terminal():
@@ -42,10 +43,14 @@ def exercise(cmd, env, mode):
     finally:
         os.close(slave)
     try:
-        if mode == "quit":
-            wait_for(master, b"acknowledge")
-            os.write(master, b"\r")
-            wait_for(master, b"help")
+        if mode in ("quit", "palette"):
+            if mode == "quit":
+                wait_for(master, b"acknowledge")
+                os.write(master, b"\r")
+            screen = wait_for(master, b"help")
+            if mode == "palette":
+                if b"terminal" not in screen or b"38;2;" in screen or b"48;2;" in screen:
+                    raise RuntimeError("expected a terminal palette with no RGB escapes")
             os.write(master, b"q")
             # Drain the final screen so writing it cannot block exit.
             deadline = time.monotonic() + 5
@@ -70,7 +75,7 @@ def exercise(cmd, env, mode):
             master = None
 
         result = proc.wait(timeout=4)
-        allowed = {0} if mode == "quit" else {0, 1, -signal.SIGHUP}
+        allowed = {0} if mode in ("quit", "palette") else {0, 1, -signal.SIGHUP}
         if result not in allowed:
             raise RuntimeError(f"{mode} returned {result}")
         print(f"{mode} exited promptly ({result})")
@@ -91,6 +96,7 @@ def check(executable):
                        env=env, check=True)
         for mode in ("quit", "hangup", "detached"):
             exercise(cmd, env, mode)
+        exercise(cmd + ["--theme", "terminal"], env, "palette")
         result = subprocess.check_output(cmd + ["list"], env=env)
         if b"Oat milk" not in result:
             raise RuntimeError("lost the test entry after disconnect")

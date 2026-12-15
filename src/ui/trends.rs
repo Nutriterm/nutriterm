@@ -2,7 +2,7 @@ use chrono::Datelike;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 
 use crate::app::{App, InputMode};
@@ -562,7 +562,7 @@ fn render_chart_body(
             };
             ("\u{2508}", color) // ┈ dashed
         } else if is_bg_grid {
-            ("\u{2508}", Color::Rgb(40, 40, 40)) // very faint dashed
+            ("\u{2508}", app.theme.grid)
         } else {
             (" ", app.theme.border)
         };
@@ -679,7 +679,7 @@ fn render_dropdown(f: &mut Frame, app: &App, charts_area: Rect, _chart_idx: usiz
     let y = charts_area.y + (charts_area.height.saturating_sub(height)) / 2;
     let overlay = Rect::new(x, y, width, height);
 
-    f.render_widget(Clear, overlay);
+    super::clear(f, app, overlay);
 
     let title = if has_filter {
         format!(" Search: {} ", app.chart_dropdown_filter)
@@ -794,7 +794,7 @@ fn render_weight_input(f: &mut Frame, app: &App, area: Rect) {
         .border_style(Style::default().fg(app.theme.accent));
 
     let inner = block.inner(input_area);
-    f.render_widget(Clear, input_area);
+    super::clear(f, app, input_area);
     f.render_widget(block, input_area);
 
     let input_style = if app.weight_unit_focus {
@@ -807,10 +807,7 @@ fn render_weight_input(f: &mut Frame, app: &App, area: Rect) {
     let cursor_char = if app.weight_unit_focus { "" } else { "_" };
 
     let btn_style = if app.weight_unit_focus {
-        Style::default()
-            .fg(ratatui::style::Color::Black)
-            .bg(app.theme.accent)
-            .add_modifier(Modifier::BOLD)
+        app.theme.selected().add_modifier(Modifier::BOLD)
     } else {
         Style::default().fg(app.theme.fg_dim)
     };
@@ -833,7 +830,7 @@ fn render_weight_input(f: &mut Frame, app: &App, area: Rect) {
         let dd_w = 7u16;
         let dd_h = 4u16; // 2 options + 2 borders
         let dd_area = Rect::new(dd_x, dd_y, dd_w, dd_h);
-        f.render_widget(Clear, dd_area);
+        super::clear(f, app, dd_area);
 
         let dd_block = Block::default()
             .borders(Borders::ALL)
@@ -846,10 +843,7 @@ fn render_weight_input(f: &mut Frame, app: &App, area: Rect) {
             if i == app.weight_unit_cursor {
                 dd_lines.push(Line::from(Span::styled(
                     format!("{:<width$}", opt, width = dd_inner.width as usize),
-                    Style::default()
-                        .fg(ratatui::style::Color::Black)
-                        .bg(app.theme.accent)
-                        .add_modifier(Modifier::BOLD),
+                    app.theme.selected().add_modifier(Modifier::BOLD),
                 )));
             } else {
                 dd_lines.push(Line::from(Span::styled(

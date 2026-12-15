@@ -32,10 +32,7 @@ pub fn render_summary(f: &mut Frame, app: &App, area: Rect) {
         .fg(app.theme.accent)
         .add_modifier(Modifier::BOLD);
     let sep = Span::styled(" │ ", dim);
-    let field_active = Style::default()
-        .fg(ratatui::style::Color::Black)
-        .bg(app.theme.accent)
-        .add_modifier(Modifier::BOLD);
+    let field_active = app.theme.selected().add_modifier(Modifier::BOLD);
 
     // ── Calories + budget ──
     let profile = app.db.get_profile().unwrap_or_default();

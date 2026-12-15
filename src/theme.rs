@@ -1,7 +1,8 @@
-use ratatui::style::Color;
+use ratatui::style::{Color, Modifier, Style};
 
 use crate::config::ThemeConfig;
 
+// Indices are stored in existing diaries. Append new presets at the end.
 pub const PRESET_NAMES: &[&str] = &[
     "warm-coffee",
     "lofi-night",
@@ -9,6 +10,7 @@ pub const PRESET_NAMES: &[&str] = &[
     "catppuccin",
     "nord",
     "gruvbox",
+    "terminal",
 ];
 
 pub struct Theme {
@@ -16,11 +18,13 @@ pub struct Theme {
     pub fg: Color,
     pub fg_dim: Color,
     pub accent: Color,
+    pub on_accent: Option<Color>,
     pub good: Color,
     pub warning: Color,
     pub danger: Color,
     pub over_limit: Color,
     pub border: Color,
+    pub grid: Color,
     pub highlight: Color,
     pub meal_breakfast: Color,
     pub meal_lunch: Color,
@@ -32,8 +36,14 @@ pub struct Theme {
 
 impl Theme {
     pub fn from_config(config: &ThemeConfig) -> Self {
-        let preset_name = config.preset.as_deref().unwrap_or("catppuccin");
-        let mut theme = Self::from_preset(preset_name);
+        Self::resolve(config, None)
+    }
+
+    pub(crate) fn resolve(config: &ThemeConfig, saved: Option<usize>) -> Self {
+        let mut theme = match config.preset.as_deref() {
+            Some(name) => Self::from_preset(name),
+            None => saved.map(Self::by_index).unwrap_or_default(),
+        };
         theme.apply_overrides(config);
         theme
     }
@@ -45,6 +55,7 @@ impl Theme {
             "rose-pine" => Self::rose_pine(),
             "nord" => Self::nord(),
             "gruvbox" => Self::gruvbox(),
+            "terminal" => Self::terminal(),
             _ => Self::catppuccin(),
         }
     }
@@ -57,42 +68,46 @@ impl Theme {
         theme
     }
 
-    fn apply_overrides(&mut self, config: &ThemeConfig) {
-        if let Some(ref hex) = config.background {
-            if let Some(c) = parse_hex(hex) {
-                self.bg = c;
+    pub(crate) fn apply_overrides(&mut self, config: &ThemeConfig) {
+        for (slot, value) in [
+            (&mut self.bg, &config.background),
+            (&mut self.fg, &config.foreground),
+            (&mut self.fg_dim, &config.foreground_dim),
+            (&mut self.accent, &config.accent),
+            (&mut self.good, &config.good),
+            (&mut self.warning, &config.warning),
+            (&mut self.danger, &config.danger),
+            (&mut self.over_limit, &config.over_limit),
+            (&mut self.border, &config.border),
+            (&mut self.grid, &config.grid),
+            (&mut self.highlight, &config.highlight),
+            (&mut self.meal_breakfast, &config.meal_breakfast),
+            (&mut self.meal_lunch, &config.meal_lunch),
+            (&mut self.meal_dinner, &config.meal_dinner),
+            (&mut self.meal_snacks, &config.meal_snacks),
+        ] {
+            if let Some(color) = value.as_deref().and_then(parse_color) {
+                *slot = color;
             }
         }
-        if let Some(ref hex) = config.foreground {
-            if let Some(c) = parse_hex(hex) {
-                self.fg = c;
-            }
+        self.on_accent = config.on_accent.as_deref().and_then(parse_color);
+    }
+
+    pub(crate) fn base(&self) -> Style {
+        Style::new().fg(self.fg).bg(self.bg)
+    }
+
+    pub(crate) fn selected(&self) -> Style {
+        if let Some(ink) = self.on_accent {
+            return Style::new().fg(ink).bg(self.accent);
         }
-        if let Some(ref hex) = config.accent {
-            if let Some(c) = parse_hex(hex) {
-                self.accent = c;
-            }
+        // Reset as a foreground selects the default *text* color. Reverse
+        // video lets the terminal supply its actual background, light or dark.
+        if self.preset_name == "terminal" || self.bg != Color::Reset || self.accent == Color::Reset
+        {
+            return self.base().fg(self.accent).add_modifier(Modifier::REVERSED);
         }
-        if let Some(ref hex) = config.good {
-            if let Some(c) = parse_hex(hex) {
-                self.good = c;
-            }
-        }
-        if let Some(ref hex) = config.warning {
-            if let Some(c) = parse_hex(hex) {
-                self.warning = c;
-            }
-        }
-        if let Some(ref hex) = config.danger {
-            if let Some(c) = parse_hex(hex) {
-                self.danger = c;
-            }
-        }
-        if let Some(ref hex) = config.over_limit {
-            if let Some(c) = parse_hex(hex) {
-                self.over_limit = c;
-            }
-        }
+        Style::new().fg(Color::Black).bg(self.accent)
     }
 
     #[cfg(test)]
@@ -125,9 +140,34 @@ impl Theme {
 
     // ── Presets ───────────────────────────────────────────
 
+    fn terminal() -> Self {
+        Self {
+            bg: Color::Reset,
+            fg: Color::Reset,
+            fg_dim: Color::Indexed(8),
+            accent: Color::Cyan,
+            on_accent: None,
+            good: Color::Green,
+            warning: Color::Yellow,
+            danger: Color::Red,
+            over_limit: Color::Magenta,
+            border: Color::Indexed(8),
+            grid: Color::Indexed(8),
+            highlight: Color::Blue,
+            meal_breakfast: Color::Yellow,
+            meal_lunch: Color::Green,
+            meal_dinner: Color::Blue,
+            meal_snacks: Color::Magenta,
+            preset_index: 6,
+            preset_name: "terminal",
+        }
+    }
+
     fn catppuccin() -> Self {
         Self {
             bg: Color::Reset,
+            on_accent: None,
+            grid: Color::Rgb(40, 40, 40),
             fg: Color::Rgb(205, 214, 244),
             fg_dim: Color::Rgb(108, 112, 134),
             accent: Color::Rgb(249, 226, 175),
@@ -149,6 +189,8 @@ impl Theme {
     fn warm_coffee() -> Self {
         Self {
             bg: Color::Reset,
+            on_accent: None,
+            grid: Color::Rgb(40, 40, 40),
             fg: Color::Rgb(210, 195, 172),
             fg_dim: Color::Rgb(100, 88, 72),
             accent: Color::Rgb(232, 168, 73),
@@ -170,6 +212,8 @@ impl Theme {
     fn lofi_night() -> Self {
         Self {
             bg: Color::Reset,
+            on_accent: None,
+            grid: Color::Rgb(40, 40, 40),
             fg: Color::Rgb(220, 200, 230),
             fg_dim: Color::Rgb(110, 78, 130),
             accent: Color::Rgb(255, 180, 100),
@@ -191,6 +235,8 @@ impl Theme {
     fn rose_pine() -> Self {
         Self {
             bg: Color::Reset,
+            on_accent: None,
+            grid: Color::Rgb(40, 40, 40),
             fg: Color::Rgb(224, 222, 230),
             fg_dim: Color::Rgb(82, 78, 96),
             accent: Color::Rgb(246, 193, 119),
@@ -212,6 +258,8 @@ impl Theme {
     fn nord() -> Self {
         Self {
             bg: Color::Reset,
+            on_accent: None,
+            grid: Color::Rgb(40, 40, 40),
             fg: Color::Rgb(229, 233, 240),
             fg_dim: Color::Rgb(76, 86, 106),
             accent: Color::Rgb(235, 203, 139),
@@ -233,6 +281,8 @@ impl Theme {
     fn gruvbox() -> Self {
         Self {
             bg: Color::Reset,
+            on_accent: None,
+            grid: Color::Rgb(40, 40, 40),
             fg: Color::Rgb(251, 241, 199),
             fg_dim: Color::Rgb(124, 111, 100),
             accent: Color::Rgb(250, 189, 47),
@@ -256,6 +306,28 @@ impl Default for Theme {
     fn default() -> Self {
         Self::catppuccin()
     }
+}
+
+fn parse_color(value: &str) -> Option<Color> {
+    let value = value.trim().to_ascii_lowercase();
+    if value == "default" {
+        return Some(Color::Reset);
+    }
+    if let Some(index) = value.strip_prefix("ansi:") {
+        return index.parse::<u8>().ok().map(Color::Indexed);
+    }
+    // Named ANSI slots, including white (slot 7) and bright black (slot 8).
+    const NAMES: [&str; 8] = [
+        "black", "red", "green", "yellow", "blue", "magenta", "cyan", "white",
+    ];
+    let (base, name) = match value.strip_prefix("bright-") {
+        Some(name) => (8, name),
+        None => (0, value.as_str()),
+    };
+    if let Some(i) = NAMES.iter().position(|&color| color == name) {
+        return Some(Color::Indexed(base + i as u8));
+    }
+    parse_hex(&value)
 }
 
 fn parse_hex(hex: &str) -> Option<Color> {
@@ -283,10 +355,84 @@ mod tests {
 
     #[test]
     fn test_all_presets_load() {
-        for name in PRESET_NAMES {
+        for (i, name) in PRESET_NAMES.iter().enumerate() {
             let theme = Theme::from_preset(name);
             assert_eq!(theme.preset_name, *name);
+            assert_eq!(theme.preset_index, i);
         }
+    }
+
+    #[test]
+    fn terminal_uses_default_text_and_reverses_selection_for_light_and_dark() {
+        let theme = Theme::from_preset("terminal");
+        assert_eq!((theme.fg, theme.bg), (Color::Reset, Color::Reset));
+        let selected = theme.selected();
+        assert_eq!(selected.fg, Some(theme.accent));
+        assert_eq!(selected.bg, Some(Color::Reset));
+        assert!(selected.add_modifier.contains(Modifier::REVERSED));
+    }
+
+    #[test]
+    fn ansi_slots_and_hex_are_unambiguous() {
+        assert_eq!(parse_color(" Blue "), Some(Color::Indexed(4)));
+        assert_eq!(parse_color("bright-white"), Some(Color::Indexed(15)));
+        assert_eq!(parse_color("default"), Some(Color::Reset));
+        assert_eq!(parse_color("ansi:0"), Some(Color::Indexed(0)));
+        assert_eq!(parse_color("ansi:255"), Some(Color::Indexed(255)));
+        assert_eq!(parse_color("123456"), Some(Color::Rgb(18, 52, 86)));
+        for bad in ["ansi:256", "ansi:-1", "bright-pink", "ab€c", ""] {
+            assert_eq!(parse_color(bad), None);
+        }
+    }
+
+    #[test]
+    fn dotfile_controls_all_roles() {
+        let config: ThemeConfig = toml::from_str(
+            r##"
+                preset = "terminal"
+                background = "default"
+                foreground = "#ffffff"
+                foreground_dim = "ansi:2"
+                border = "ansi:3"
+                grid = "ansi:4"
+                highlight = "ansi:5"
+                accent = "ansi:6"
+                on_accent = "white"
+                good = "ansi:8"
+                warning = "ansi:9"
+                danger = "ansi:10"
+                over_limit = "ansi:11"
+                meal_breakfast = "ansi:12"
+                meal_lunch = "ansi:13"
+                meal_dinner = "ansi:14"
+                meal_snacks = "ansi:15"
+            "##,
+        )
+        .unwrap();
+        let t = Theme::from_config(&config);
+        assert_eq!((t.bg, t.fg), (Color::Reset, Color::Rgb(255, 255, 255)));
+        let colors = [
+            t.fg_dim,
+            t.border,
+            t.grid,
+            t.highlight,
+            t.accent,
+            t.on_accent.unwrap(),
+            t.good,
+            t.warning,
+            t.danger,
+            t.over_limit,
+            t.meal_breakfast,
+            t.meal_lunch,
+            t.meal_dinner,
+            t.meal_snacks,
+        ];
+        for (i, color) in colors.into_iter().enumerate() {
+            assert_eq!(color, Color::Indexed(i as u8 + 2));
+        }
+        assert_eq!(t.selected().fg, t.on_accent);
+        assert_eq!(t.selected().bg, Some(t.accent));
+        assert!(!t.selected().add_modifier.contains(Modifier::REVERSED));
     }
 
     #[test]

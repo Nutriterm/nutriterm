@@ -1,7 +1,7 @@
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 
 use crate::app::App;
@@ -20,7 +20,7 @@ pub fn render_disclaimer(f: &mut Frame, app: &App, area: Rect) {
     let y = area.height.saturating_sub(height) / 2;
     let overlay = Rect::new(x, y, width, height);
 
-    f.render_widget(Clear, overlay);
+    super::clear(f, app, overlay);
 
     let block = Block::default()
         .title(Span::styled(
@@ -84,13 +84,7 @@ pub fn render_disclaimer(f: &mut Frame, app: &App, area: Rect) {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(": scroll   ", Style::default().fg(app.theme.fg_dim)),
-        Span::styled(
-            " Enter ",
-            Style::default()
-                .fg(app.theme.bg)
-                .bg(app.theme.accent)
-                .add_modifier(Modifier::BOLD),
-        ),
+        Span::styled(" Enter ", app.theme.selected().add_modifier(Modifier::BOLD)),
         Span::styled(": I acknowledge   ", Style::default().fg(app.theme.fg_dim)),
         Span::styled(
             "Ctrl+C",

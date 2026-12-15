@@ -11,14 +11,34 @@
 # units = "metric"
 
 [theme]
-# Built-in presets: "warm-coffee", "lofi-night", "rose-pine", "catppuccin", "nord", "gruvbox"
-# preset = "catppuccin"
+# Use your terminal's palette, including its default background and transparency.
+# Other presets: catppuccin (default), warm-coffee, lofi-night, rose-pine, nord, gruvbox.
+# Omit preset to save your selection in Options. A preset here pins the startup
+# theme across diaries. Try another for one session with --theme NAME.
+# preset = "terminal"
 
-# Individual color overrides (hex, applied on top of preset)
-# background = "#1e1e2e"
-# foreground = "#cdd6f4"
-# accent = "#f9e2af"
-# good = "#a6e3a1"
-# warning = "#f9e2af"
-# danger = "#f38ba8"
-# over_limit = "#fab387"
+# Override individual colors on any preset. Use "default" for the terminal's
+# foreground or background, "#rrggbb" for RGB, or "ansi:0" through "ansi:255".
+# ANSI names are black, red, green, yellow, blue, magenta, cyan and white.
+# Prefix a name with bright- for slots 8 through 15. Invalid colors are ignored.
+# background = "default"
+# foreground = "default"
+# foreground_dim = "bright-black"
+# border = "ansi:8"
+# grid = "ansi:8"
+# accent = "cyan"
+# highlight = "blue"
+# good = "green"
+# warning = "yellow"
+# danger = "red"
+# over_limit = "magenta"
+
+# Text on selected buttons and the status badge. Leave unset for automatic
+# reverse video with the terminal preset on both light and dark backgrounds.
+# on_accent = "#1e1e2e"
+
+# Meal slots in diary order. Extra meals cycle through the same four colors.
+# meal_breakfast = "yellow"
+# meal_lunch = "green"
+# meal_dinner = "blue"
+# meal_snacks = "magenta"

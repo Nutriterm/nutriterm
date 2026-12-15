@@ -3,7 +3,7 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::symbols;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Axis, Block, Borders, Chart, Clear, Dataset, GraphType, Paragraph};
+use ratatui::widgets::{Axis, Block, Borders, Chart, Dataset, GraphType, Paragraph};
 use ratatui::Frame;
 
 use crate::app::{App, InputMode, ProfileField, INLINE_TARGET_IDS};
@@ -112,7 +112,7 @@ pub fn render(f: &mut Frame, app: &App, area: Rect) {
             let py = (area.height.saturating_sub(popup_h)) / 2;
             let popup = Rect::new(px, py, popup_w, popup_h);
 
-            f.render_widget(Clear, popup);
+            super::clear(f, app, popup);
             let block = Block::default()
                 .title(Span::styled(
                     " Confirm ",
@@ -703,10 +703,7 @@ fn render_left_panel(f: &mut Frame, app: &App, area: Rect) {
         if editing_goal {
             // Show the unit button (focused or not) for the dropdown
             let btn_style = if app.profile_unit_focus {
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(app.theme.accent)
-                    .add_modifier(Modifier::BOLD)
+                app.theme.selected().add_modifier(Modifier::BOLD)
             } else {
                 Style::default().fg(app.theme.fg_dim)
             };
@@ -753,10 +750,7 @@ fn render_left_panel(f: &mut Frame, app: &App, area: Rect) {
             ((iw.saturating_sub(PRESET_INDENT)) / PRESET_CELL_W).clamp(1, PRESET_MAX_PER_ROW);
 
         let label_normal = Style::default().fg(app.theme.fg_dim);
-        let label_active = Style::default()
-            .fg(Color::Black)
-            .bg(app.theme.accent)
-            .add_modifier(Modifier::BOLD);
+        let label_active = app.theme.selected().add_modifier(Modifier::BOLD);
         let border_normal = Style::default().fg(app.theme.border);
         let border_active = Style::default()
             .fg(app.theme.accent)
@@ -818,7 +812,7 @@ fn render_left_panel(f: &mut Frame, app: &App, area: Rect) {
             btn_y.saturating_sub(dd_h)
         };
         let dd_area = Rect::new(btn_x, dd_y, dd_w, dd_h);
-        f.render_widget(Clear, dd_area);
+        super::clear(f, app, dd_area);
 
         let dd_block = Block::default()
             .borders(Borders::ALL)
@@ -831,10 +825,7 @@ fn render_left_panel(f: &mut Frame, app: &App, area: Rect) {
             if i == app.profile_unit_cursor {
                 dd_lines.push(Line::from(Span::styled(
                     format!("{:<width$}", opt, width = dd_inner.width as usize),
-                    Style::default()
-                        .fg(Color::Black)
-                        .bg(app.theme.accent)
-                        .add_modifier(Modifier::BOLD),
+                    app.theme.selected().add_modifier(Modifier::BOLD),
                 )));
             } else {
                 dd_lines.push(Line::from(Span::styled(
@@ -1575,7 +1566,7 @@ fn render_empty_chart(f: &mut Frame, app: &App, area: Rect, msg: &str) {
 /// enough to read.
 fn render_chart_hover_tooltip(
     f: &mut Frame,
-    _app: &App,
+    app: &App,
     layout: &ProfileChartLayout,
     date: NaiveDate,
     value: f64,
@@ -1645,7 +1636,7 @@ fn render_chart_hover_tooltip(
     }
 
     let rect = Rect::new(x, y, lw.min(bx_end.saturating_sub(x)), 1);
-    f.render_widget(Clear, rect);
+    super::clear(f, app, rect);
     f.render_widget(
         Paragraph::new(Span::styled(
             label,
@@ -1929,7 +1920,7 @@ pub fn render_bmi_tooltip(f: &mut Frame, app: &App, x: u16, y: u16, area: Rect) 
     };
 
     let tooltip_area = Rect::new(px, py, tooltip_w, tooltip_h);
-    f.render_widget(Clear, tooltip_area);
+    super::clear(f, app, tooltip_area);
 
     let block = Block::default()
         .title(Span::styled(
@@ -2054,10 +2045,7 @@ fn render_field<'a>(
             };
 
             let btn_style = if app.profile_unit_focus {
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(app.theme.accent)
-                    .add_modifier(Modifier::BOLD)
+                app.theme.selected().add_modifier(Modifier::BOLD)
             } else {
                 Style::default().fg(app.theme.fg_dim)
             };
@@ -2092,10 +2080,7 @@ fn render_field<'a>(
         // Unit dropdown button for height (cm mode)
         if matches!(field, ProfileField::Height) {
             let btn_style = if app.profile_unit_focus {
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(app.theme.accent)
-                    .add_modifier(Modifier::BOLD)
+                app.theme.selected().add_modifier(Modifier::BOLD)
             } else {
                 Style::default().fg(app.theme.fg_dim)
             };
@@ -2132,7 +2117,7 @@ fn render_unit_dropdown(f: &mut Frame, app: &App, panel_area: Rect) {
         let dropdown_h = opts.len() as u16 + 2;
 
         let overlay = Rect::new(btn_x, row_y, dropdown_w, dropdown_h);
-        f.render_widget(Clear, overlay);
+        super::clear(f, app, overlay);
 
         let block = Block::default()
             .borders(Borders::ALL)
@@ -2146,10 +2131,7 @@ fn render_unit_dropdown(f: &mut Frame, app: &App, panel_area: Rect) {
             if is_highlighted {
                 dd_lines.push(Line::from(Span::styled(
                     format!("{:<width$}", opt, width = dd_inner.width as usize),
-                    Style::default()
-                        .fg(Color::Black)
-                        .bg(app.theme.accent)
-                        .add_modifier(Modifier::BOLD),
+                    app.theme.selected().add_modifier(Modifier::BOLD),
                 )));
             } else {
                 dd_lines.push(Line::from(Span::styled(

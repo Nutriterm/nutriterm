@@ -708,15 +708,10 @@ impl App {
         let show_water_tracker = db.get_setting_bool("show_water_tracker", true);
         let show_notes_row = db.get_setting_bool("show_notes_row", true);
 
-        // Theme: persisted preset index wins over config.toml if set.
-        let theme = match db.get_setting("theme_preset_index") {
-            Some(s) => s
-                .parse::<usize>()
-                .ok()
-                .map(Theme::by_index)
-                .unwrap_or_else(|| Theme::from_config(&config.theme)),
-            None => Theme::from_config(&config.theme),
-        };
+        let saved = db
+            .get_setting("theme_preset_index")
+            .and_then(|s| s.parse().ok());
+        let theme = Theme::resolve(&config.theme, saved);
 
         let food_search = FoodSearch::from_db(&db);
 
@@ -3422,6 +3417,19 @@ impl App {
         order
     }
 
+    fn cycle_theme(&mut self, forward: bool) {
+        let len = PRESET_NAMES.len();
+        let step = if forward { 1 } else { len - 1 };
+        let next = (self.theme.preset_index + step) % len;
+        self.theme = Theme::by_index(next);
+        self.theme.apply_overrides(&self.config.theme);
+        // A command-line or dotfile preset pins the startup theme. Previewing
+        // other presets here should leave the diary's saved choice alone.
+        if self.config.theme.preset.is_none() {
+            self.check_write(self.db.set_setting_i64("theme_preset_index", next as i64));
+        }
+    }
+
     fn handle_options_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Down => {
@@ -3444,14 +3452,7 @@ impl App {
             }
             KeyCode::Right | KeyCode::Left => {
                 if self.options_cursor == Self::OPT_THEME {
-                    let len = PRESET_NAMES.len();
-                    let next = if matches!(key.code, KeyCode::Right) {
-                        (self.theme.preset_index + 1) % len
-                    } else {
-                        (self.theme.preset_index + len - 1) % len
-                    };
-                    self.theme = Theme::by_index(next);
-                    self.check_write(self.db.set_setting_i64("theme_preset_index", next as i64));
+                    self.cycle_theme(key.code == KeyCode::Right);
                 } else if self.options_cursor == Self::OPT_WEIGHT_UNIT {
                     // Toggle (only two options) — Left/Right both flip.
                     self.weight_unit_kg = !self.weight_unit_kg;
@@ -3523,13 +3524,7 @@ impl App {
                         // Notes row is part of the diary rows list; rebuild.
                         self.rebuild_diary_rows();
                     }
-                    Self::OPT_THEME => {
-                        let next = (self.theme.preset_index + 1) % PRESET_NAMES.len();
-                        self.theme = Theme::by_index(next);
-                        self.check_write(
-                            self.db.set_setting_i64("theme_preset_index", next as i64),
-                        );
-                    }
+                    Self::OPT_THEME => self.cycle_theme(true),
                     Self::OPT_WEIGHT_UNIT => {
                         self.weight_unit_kg = !self.weight_unit_kg;
                         self.check_write(
@@ -8981,6 +8976,40 @@ mod tests {
         app.handle_options_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(!app.show_notes_row);
         assert!(!app.db.get_setting_bool("show_notes_row", true));
+    }
+
+    #[test]
+    fn configured_preset_wins_and_preview_preserves_diary_choice() {
+        let db = crate::db::Database::open_in_memory().unwrap();
+        db.set_setting_i64("theme_preset_index", 2).unwrap();
+        let mut config = Config::default();
+        config.theme.preset = Some("terminal".into());
+        config.theme.meal_lunch = Some("ansi:111".into());
+        let mut app = App::new(config, db);
+        assert_eq!(app.theme.preset_name, "terminal");
+        app.options_cursor = App::OPT_THEME;
+        app.handle_options_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.theme.preset_name, "warm-coffee");
+        assert_eq!(app.theme.meal_lunch, ratatui::style::Color::Indexed(111));
+        app.handle_options_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        assert_eq!(app.theme.preset_name, "terminal");
+        assert_eq!(app.db.get_setting_i64("theme_preset_index", -1), 2);
+    }
+
+    #[test]
+    fn saved_theme_respects_overrides_across_switches_and_restart() {
+        let db = crate::db::Database::open_in_memory().unwrap();
+        db.set_setting_i64("theme_preset_index", 5).unwrap();
+        let mut config = Config::default();
+        config.theme.accent = Some("ansi:114".into());
+        let mut app = App::new(config, db);
+        assert_eq!(app.theme.preset_name, "gruvbox");
+        assert_eq!(app.theme.accent, ratatui::style::Color::Indexed(114));
+        app.options_cursor = App::OPT_THEME;
+        app.handle_options_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        let app = App::new(app.config, app.db);
+        assert_eq!(app.theme.preset_name, "terminal");
+        assert_eq!(app.theme.accent, ratatui::style::Color::Indexed(114));
     }
 
     #[test]

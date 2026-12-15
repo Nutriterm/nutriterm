@@ -35,11 +35,20 @@ pub struct ThemeConfig {
     pub preset: Option<String>,
     pub background: Option<String>,
     pub foreground: Option<String>,
+    pub foreground_dim: Option<String>,
+    pub border: Option<String>,
+    pub grid: Option<String>,
+    pub highlight: Option<String>,
     pub accent: Option<String>,
+    pub on_accent: Option<String>,
     pub good: Option<String>,
     pub warning: Option<String>,
     pub danger: Option<String>,
     pub over_limit: Option<String>,
+    pub meal_breakfast: Option<String>,
+    pub meal_lunch: Option<String>,
+    pub meal_dinner: Option<String>,
+    pub meal_snacks: Option<String>,
 }
 
 pub fn config_path(path: Option<PathBuf>) -> PathBuf {

@@ -7,7 +7,7 @@ pub mod profile;
 mod trends;
 
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Tabs};
 use ratatui::Frame;
@@ -36,8 +36,15 @@ const MIN_ROWS: u16 = 16;
 /// diary entries more room.
 const SIDEBAR_COLLAPSE_W: u16 = 100;
 
+// Clear also resets a popup's colors, so restore the same canvas underneath it.
+fn clear(f: &mut Frame, app: &App, area: Rect) {
+    f.render_widget(Clear, area);
+    f.buffer_mut().set_style(area, app.theme.base());
+}
+
 pub fn render(f: &mut Frame, app: &App) {
     let size = f.area();
+    f.buffer_mut().set_style(size, app.theme.base());
 
     // Guard: if terminal is too small, show a resize message instead
     // of rendering a broken layout.
@@ -441,10 +448,7 @@ fn render_water_bar(f: &mut Frame, app: &App, area: Rect) {
         app.theme.fg_dim
     });
 
-    let flash_style = Style::default()
-        .fg(Color::Black)
-        .bg(app.theme.accent)
-        .add_modifier(Modifier::BOLD);
+    let flash_style = app.theme.selected().add_modifier(Modifier::BOLD);
     let minus_flash = app.is_flashing(FlashTarget::WaterMinus);
     let plus_flash = app.is_flashing(FlashTarget::WaterPlus);
 
@@ -517,10 +521,7 @@ fn render_status_bar(f: &mut Frame, app: &App, area: Rect) {
     if app.show_help {
         let hints: String = "↑/↓:scroll  PgUp/PgDn:page  ?/Esc:close".into();
         let spans = vec![
-            Span::styled(
-                format!(" {} ", app.theme.preset_name),
-                Style::default().fg(Color::Black).bg(app.theme.accent),
-            ),
+            Span::styled(format!(" {} ", app.theme.preset_name), app.theme.selected()),
             Span::raw(" "),
             Span::styled(hints, Style::default().fg(app.theme.fg_dim)),
         ];
@@ -637,10 +638,7 @@ fn render_status_bar(f: &mut Frame, app: &App, area: Rect) {
     };
 
     let mut spans = vec![
-        Span::styled(
-            format!(" {} ", app.theme.preset_name),
-            Style::default().fg(Color::Black).bg(app.theme.accent),
-        ),
+        Span::styled(format!(" {} ", app.theme.preset_name), app.theme.selected()),
         Span::raw(" "),
         Span::styled(hints, Style::default().fg(app.theme.fg_dim)),
     ];
@@ -703,7 +701,7 @@ fn render_search_overlay(f: &mut Frame, app: &App, area: Rect) {
     let y = (area.height.saturating_sub(height)) / 2;
     let overlay_area = Rect::new(x, y, width, height);
 
-    f.render_widget(Clear, overlay_area);
+    clear(f, app, overlay_area);
 
     let title_span = Span::styled(
         " Search Foods · per 100 g ",
@@ -880,7 +878,7 @@ fn render_edit_serving(f: &mut Frame, app: &App, area: Rect) {
     let y = area.height / 2;
     let overlay = Rect::new(x, y, width, 3);
 
-    f.render_widget(Clear, overlay);
+    clear(f, app, overlay);
 
     let block = Block::default()
         .title(Span::styled(
@@ -913,7 +911,7 @@ fn render_meal_selector(f: &mut Frame, app: &App, area: Rect) {
     let y = (area.height.saturating_sub(height)) / 2;
     let overlay = Rect::new(x, y, width, height);
 
-    f.render_widget(Clear, overlay);
+    clear(f, app, overlay);
 
     let block = Block::default()
         .title(Span::styled(
@@ -981,7 +979,7 @@ fn render_day_actions(f: &mut Frame, app: &App, area: Rect) {
     let y = (area.height.saturating_sub(height)) / 2;
     let overlay = Rect::new(x, y, width, height);
 
-    f.render_widget(Clear, overlay);
+    clear(f, app, overlay);
 
     let block = Block::default()
         .title(Span::styled(
@@ -1030,7 +1028,7 @@ fn render_save_day_template(f: &mut Frame, app: &App, area: Rect) {
     let y = (area.height.saturating_sub(height)) / 2;
     let overlay = Rect::new(x, y, width, height);
 
-    f.render_widget(Clear, overlay);
+    clear(f, app, overlay);
     let block = Block::default()
         .title(Span::styled(
             " Save Day As Template ",
@@ -1076,7 +1074,7 @@ fn render_day_template_picker(f: &mut Frame, app: &App, area: Rect) {
     let y = (area.height.saturating_sub(height)) / 2;
     let overlay = Rect::new(x, y, width, height);
 
-    f.render_widget(Clear, overlay);
+    clear(f, app, overlay);
     let block = Block::default()
         .title(Span::styled(
             " Apply Template ",
@@ -1135,7 +1133,7 @@ fn render_confirm_replace_with_template(f: &mut Frame, app: &App, area: Rect) {
     let y = (area.height.saturating_sub(height)) / 2;
     let overlay = Rect::new(x, y, width, height);
 
-    f.render_widget(Clear, overlay);
+    clear(f, app, overlay);
     let block = Block::default()
         .title(Span::styled(
             " Replace Day ",
@@ -1182,7 +1180,7 @@ fn render_confirm_clear_day(f: &mut Frame, app: &App, area: Rect) {
     let y = (area.height.saturating_sub(height)) / 2;
     let overlay = Rect::new(x, y, width, height);
 
-    f.render_widget(Clear, overlay);
+    clear(f, app, overlay);
 
     let block = Block::default()
         .title(Span::styled(
@@ -1228,7 +1226,7 @@ fn render_confirm_clone_previous_day(f: &mut Frame, app: &App, area: Rect) {
     let y = (area.height.saturating_sub(height)) / 2;
     let overlay = Rect::new(x, y, width, height);
 
-    f.render_widget(Clear, overlay);
+    clear(f, app, overlay);
 
     let block = Block::default()
         .title(Span::styled(
@@ -1279,7 +1277,7 @@ fn render_confirm_clone_day_to_today(f: &mut Frame, app: &App, area: Rect) {
     let y = (area.height.saturating_sub(height)) / 2;
     let overlay = Rect::new(x, y, width, height);
 
-    f.render_widget(Clear, overlay);
+    clear(f, app, overlay);
 
     let block = Block::default()
         .title(Span::styled(
@@ -1334,7 +1332,7 @@ fn render_confirm_delete_meal(f: &mut Frame, app: &App, area: Rect) {
     let y = (area.height.saturating_sub(height)) / 2;
     let overlay = Rect::new(x, y, width, height);
 
-    f.render_widget(Clear, overlay);
+    clear(f, app, overlay);
 
     let block = Block::default()
         .title(Span::styled(
@@ -1397,7 +1395,7 @@ fn render_confirm_delete_entry(f: &mut Frame, app: &App, area: Rect) {
     let y = (area.height.saturating_sub(height)) / 2;
     let overlay = Rect::new(x, y, width, height);
 
-    f.render_widget(Clear, overlay);
+    clear(f, app, overlay);
 
     let block = Block::default()
         .title(Span::styled(
@@ -1445,7 +1443,7 @@ pub fn options_overlay_rect(area: Rect) -> Rect {
 fn render_options(f: &mut Frame, app: &App, area: Rect) {
     let overlay = options_overlay_rect(area);
 
-    f.render_widget(Clear, overlay);
+    clear(f, app, overlay);
 
     let block = Block::default()
         .title(Span::styled(
@@ -1604,6 +1602,14 @@ fn render_options(f: &mut Frame, app: &App, area: Rect) {
             } else {
                 Style::default().fg(app.theme.border)
             },
+        ),
+        Span::styled(
+            if app.config.theme.preset.is_some() {
+                "  (session only)"
+            } else {
+                ""
+            },
+            Style::new().fg(app.theme.fg_dim),
         ),
     ]));
 
@@ -1841,7 +1847,7 @@ fn render_nutrient_targets(f: &mut Frame, app: &App, area: Rect) {
 
     let overlay = nutrient_targets_overlay_rect(area, filtered.len());
 
-    f.render_widget(Clear, overlay);
+    clear(f, app, overlay);
 
     let title = if app.target_filter.is_empty() {
         " Nutrient Targets (type to search) ".to_string()
@@ -1979,7 +1985,7 @@ fn render_nutrient_targets(f: &mut Frame, app: &App, area: Rect) {
         let py = (area.height.saturating_sub(popup_h)) / 2;
         let popup = Rect::new(px, py, popup_w, popup_h);
 
-        f.render_widget(Clear, popup);
+        clear(f, app, popup);
         let block = Block::default()
             .title(Span::styled(
                 " Confirm ",
@@ -2254,7 +2260,7 @@ fn render_confirm_serving(f: &mut Frame, app: &App, area: Rect) {
     let y = (area.height.saturating_sub(height)) / 2;
     let overlay = Rect::new(x, y, width, height);
 
-    f.render_widget(Clear, overlay);
+    clear(f, app, overlay);
 
     let title = if app.editing_entry_id.is_some() {
         " Edit Serving "
@@ -2401,7 +2407,7 @@ fn render_rename_meal(f: &mut Frame, app: &App, area: Rect) {
     let y = area.height / 2;
     let overlay = Rect::new(x, y, width, 3);
 
-    f.render_widget(Clear, overlay);
+    clear(f, app, overlay);
 
     let block = Block::default()
         .title(Span::styled(
@@ -2436,7 +2442,7 @@ fn render_weight_overlay(f: &mut Frame, app: &App, area: Rect) {
     let y = area.height / 2;
     let overlay = Rect::new(x, y, width, 3);
 
-    f.render_widget(Clear, overlay);
+    clear(f, app, overlay);
 
     let block = Block::default()
         .title(Span::styled(
@@ -2461,10 +2467,7 @@ fn render_weight_overlay(f: &mut Frame, app: &App, area: Rect) {
     let cursor_char = if app.weight_unit_focus { "" } else { "_" };
 
     let btn_style = if app.weight_unit_focus {
-        Style::default()
-            .fg(Color::Black)
-            .bg(app.theme.accent)
-            .add_modifier(Modifier::BOLD)
+        app.theme.selected().add_modifier(Modifier::BOLD)
     } else {
         Style::default().fg(app.theme.fg_dim)
     };
@@ -2487,7 +2490,7 @@ fn render_weight_overlay(f: &mut Frame, app: &App, area: Rect) {
         let dd_w = 7u16;
         let dd_h = 4u16;
         let dd_area = Rect::new(dd_x, dd_y, dd_w, dd_h);
-        f.render_widget(Clear, dd_area);
+        clear(f, app, dd_area);
 
         let dd_block = Block::default()
             .borders(Borders::ALL)
@@ -2500,10 +2503,7 @@ fn render_weight_overlay(f: &mut Frame, app: &App, area: Rect) {
             if i == app.weight_unit_cursor {
                 dd_lines.push(Line::from(Span::styled(
                     format!("{:<width$}", opt, width = dd_inner.width as usize),
-                    Style::default()
-                        .fg(Color::Black)
-                        .bg(app.theme.accent)
-                        .add_modifier(Modifier::BOLD),
+                    app.theme.selected().add_modifier(Modifier::BOLD),
                 )));
             } else {
                 dd_lines.push(Line::from(Span::styled(
@@ -2522,7 +2522,7 @@ fn render_body_fat_overlay(f: &mut Frame, app: &App, area: Rect) {
     let y = area.height / 2;
     let overlay = Rect::new(x, y, width, 3);
 
-    f.render_widget(Clear, overlay);
+    clear(f, app, overlay);
 
     let block = Block::default()
         .title(Span::styled(
@@ -2555,7 +2555,7 @@ fn render_sleep_overlay(f: &mut Frame, app: &App, area: Rect) {
     let y = area.height / 2;
     let overlay = Rect::new(x, y, width, 4);
 
-    f.render_widget(Clear, overlay);
+    clear(f, app, overlay);
 
     let block = Block::default()
         .title(Span::styled(
@@ -2602,7 +2602,7 @@ fn render_note_overlay(f: &mut Frame, app: &App, area: Rect) {
     let y = area.height / 3;
     let overlay = Rect::new(x, y, width, 4);
 
-    f.render_widget(Clear, overlay);
+    clear(f, app, overlay);
 
     let block = Block::default()
         .title(Span::styled(
@@ -2663,7 +2663,7 @@ fn render_activity_overlay(f: &mut Frame, app: &App, area: Rect) {
     let y = area.height.saturating_sub(height) / 2;
     let overlay = Rect::new(x, y, width, height);
 
-    f.render_widget(Clear, overlay);
+    clear(f, app, overlay);
 
     let block = Block::default()
         .title(Span::styled(
@@ -2754,18 +2754,12 @@ fn render_activity_overlay(f: &mut Frame, app: &App, area: Rect) {
     let cancel_label = "[ Cancel ]";
     let done_label = "[ Done ]";
     let cancel_style = if on_cancel {
-        Style::default()
-            .fg(Color::Black)
-            .bg(app.theme.fg_dim)
-            .add_modifier(Modifier::BOLD)
+        app.theme.selected().add_modifier(Modifier::BOLD)
     } else {
         Style::default().fg(app.theme.fg_dim)
     };
     let done_style = if on_done {
-        Style::default()
-            .fg(Color::Black)
-            .bg(app.theme.accent)
-            .add_modifier(Modifier::BOLD)
+        app.theme.selected().add_modifier(Modifier::BOLD)
     } else {
         Style::default()
             .fg(app.theme.accent)
@@ -2810,7 +2804,7 @@ fn render_activity_overlay(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn render_activity_catalog_overlay(f: &mut Frame, app: &App, area: Rect) {
-    use ratatui::widgets::{Clear, List, ListItem, ListState};
+    use ratatui::widgets::{List, ListItem, ListState};
 
     // Modal sizing — wide enough for the longest activity description
     // ("Stationary cycling, very vigorous, 161–200 W" ≈ 47 chars) + chrome.
@@ -2825,7 +2819,7 @@ fn render_activity_catalog_overlay(f: &mut Frame, app: &App, area: Rect) {
         height,
     };
 
-    f.render_widget(Clear, popup);
+    clear(f, app, popup);
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(ratatui::widgets::BorderType::Plain)
@@ -2929,7 +2923,7 @@ fn render_activity_catalog_overlay(f: &mut Frame, app: &App, area: Rect) {
         list_state.select(Some(app.catalog_pick_idx));
     }
     let highlight = if app.catalog_focus == 0 {
-        Style::default().bg(app.theme.accent).fg(app.theme.bg)
+        app.theme.selected()
     } else {
         Style::default().fg(app.theme.fg_dim)
     };
@@ -3003,7 +2997,7 @@ fn render_water_input(f: &mut Frame, app: &App, area: Rect) {
     let y = area.height / 2;
     let overlay = Rect::new(x, y, width, 3);
 
-    f.render_widget(Clear, overlay);
+    clear(f, app, overlay);
 
     let block = Block::default()
         .title(Span::styled(
@@ -3037,7 +3031,7 @@ fn render_add_meal(f: &mut Frame, app: &App, area: Rect) {
     let y = area.height / 2;
     let overlay = Rect::new(x, y, width, 3);
 
-    f.render_widget(Clear, overlay);
+    clear(f, app, overlay);
 
     let block = Block::default()
         .title(Span::styled(
@@ -3078,7 +3072,7 @@ fn render_calendar(f: &mut Frame, app: &App, area: Rect) {
     let y = (area.height.saturating_sub(height)) / 2;
     let overlay = Rect::new(x, y, width, height);
 
-    f.render_widget(Clear, overlay);
+    clear(f, app, overlay);
 
     let title = format!(" {} {} ", view.format("%B"), view.year());
     let block = Block::default()
@@ -3152,10 +3146,7 @@ fn render_calendar(f: &mut Frame, app: &App, area: Rect) {
         let day_str = format!("{:>2}", day);
 
         let style = if is_selected {
-            Style::default()
-                .fg(Color::Black)
-                .bg(app.theme.accent)
-                .add_modifier(Modifier::BOLD)
+            app.theme.selected().add_modifier(Modifier::BOLD)
         } else if is_current {
             Style::default()
                 .fg(app.theme.accent)
@@ -3208,7 +3199,7 @@ fn render_calendar_month_picker(f: &mut Frame, app: &App, area: Rect) {
     let y = (area.height.saturating_sub(height)) / 2;
     let overlay = Rect::new(x, y, width, height);
 
-    f.render_widget(Clear, overlay);
+    clear(f, app, overlay);
 
     let block = Block::default()
         .title(Span::styled(
@@ -3258,7 +3249,7 @@ fn render_calendar_year_picker(f: &mut Frame, app: &App, area: Rect) {
     let y = (area.height.saturating_sub(height)) / 2;
     let overlay = Rect::new(x, y, width, height);
 
-    f.render_widget(Clear, overlay);
+    clear(f, app, overlay);
 
     let block = Block::default()
         .title(Span::styled(
@@ -3324,7 +3315,7 @@ fn render_create_food(f: &mut Frame, app: &App, area: Rect) {
     let y = (area.height.saturating_sub(height)) / 2;
     let overlay = Rect::new(x, y, width, height);
 
-    f.render_widget(Clear, overlay);
+    clear(f, app, overlay);
 
     let block = Block::default()
         .title(Span::styled(
@@ -3399,7 +3390,7 @@ fn render_create_food_picker(f: &mut Frame, app: &App, area: Rect) {
     let y = (area.height.saturating_sub(height)) / 2;
     let overlay = Rect::new(x, y, width, height);
 
-    f.render_widget(Clear, overlay);
+    clear(f, app, overlay);
 
     let block = Block::default()
         .title(Span::styled(
@@ -3442,7 +3433,7 @@ fn render_recipe_editor(f: &mut Frame, app: &App, area: Rect) {
     let y = (area.height.saturating_sub(height)) / 2;
     let overlay = Rect::new(x, y, width, height);
 
-    f.render_widget(Clear, overlay);
+    clear(f, app, overlay);
 
     let block = Block::default()
         .title(Span::styled(
@@ -3665,7 +3656,7 @@ fn render_nutrient_tooltip(f: &mut Frame, app: &App, hover: &HoverNutrient, area
     };
 
     let tooltip_area = Rect::new(x, y, tooltip_w, tooltip_h);
-    f.render_widget(Clear, tooltip_area);
+    clear(f, app, tooltip_area);
 
     let block = Block::default()
         .title(Span::styled(
@@ -3814,7 +3805,7 @@ fn render_description_tooltip(f: &mut Frame, app: &App, hover: &HoverDescription
     };
 
     let tooltip_area = Rect::new(x, y, tooltip_w, tooltip_h);
-    f.render_widget(Clear, tooltip_area);
+    clear(f, app, tooltip_area);
 
     let block = Block::default()
         .title(Span::styled(
@@ -4034,6 +4025,40 @@ mod search_scroll_tests {
     fn empty_results_clamps_to_zero() {
         // No foods, cursor on Create — nothing to skip.
         assert_eq!(compute_search_scroll_offset(0, 0, 5), 0);
+    }
+}
+
+#[cfg(test)]
+mod palette_tests {
+    use super::*;
+    use ratatui::style::Color;
+
+    #[test]
+    fn native_frames_follow_the_palette_including_popups() {
+        let mut config = crate::config::Config::default();
+        config.theme.preset = Some("terminal".into());
+        let mut app = App::new(config, crate::db::Database::open_in_memory().unwrap());
+        let backend = ratatui::backend::TestBackend::new(140, 48);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        for view in [View::Diary, View::Dashboard, View::Trends, View::Profile] {
+            app.view = view;
+            for mode in [InputMode::Normal, InputMode::Options, InputMode::Search] {
+                app.input_mode = mode;
+                terminal.draw(|f| render(f, &app)).unwrap();
+                for cell in terminal.backend().buffer().content() {
+                    for color in [cell.fg, cell.bg] {
+                        assert!(!matches!(color, Color::Rgb(..) | Color::Indexed(16..)));
+                    }
+                }
+            }
+        }
+        app.theme.bg = Color::Indexed(234);
+        app.input_mode = InputMode::Options;
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let buf = terminal.backend().buffer();
+        assert_eq!(buf[(0, 0)].bg, app.theme.bg);
+        let popup = options_overlay_rect(buf.area);
+        assert_eq!(buf[(popup.x + 1, popup.y + 1)].bg, app.theme.bg);
     }
 }
 

@@ -11,7 +11,7 @@
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 
 use crate::app::{App, View};
@@ -55,7 +55,7 @@ pub fn overlay_rect(area: Rect, view: View) -> Rect {
 pub fn render(f: &mut Frame, app: &App, area: Rect) {
     let overlay = overlay_rect(area, app.view);
 
-    f.render_widget(Clear, overlay);
+    super::clear(f, app, overlay);
 
     let title = format!(" Help — {} ", app.view.label());
     let block = Block::default()

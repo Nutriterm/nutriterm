@@ -29,6 +29,12 @@ struct Cli {
     #[arg(short, long, global = true)]
     config: Option<PathBuf>,
 
+    /// Open the TUI with this preset for one session
+    #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(
+        nutriterm::theme::PRESET_NAMES.iter().copied()
+    ))]
+    theme: Option<String>,
+
     /// Emit machine-readable JSON instead of human-readable text on
     /// every command that supports it. Designed for programmatic /
     /// AI-agent use.
@@ -394,7 +400,13 @@ fn main() -> Result<()> {
 }
 
 fn dispatch(cli: Cli) -> Result<()> {
-    let config = config::load_config(cli.config.clone())?;
+    let mut config = config::load_config(cli.config.clone())?;
+    if let Some(theme) = cli.theme {
+        if cli.command.is_some() {
+            bail!("--theme is only available when opening the TUI");
+        }
+        config.theme.preset = Some(theme);
+    }
 
     match cli.command {
         None => run_tui(config),
