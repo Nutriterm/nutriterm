@@ -14,12 +14,16 @@ The [release downloads](https://github.com/Nutriterm/nutriterm/releases/latest) 
 
 ### From source
 
-From the repository root, use a current stable Rust toolchain and a C compiler. Cargo fetches the locked dependencies on the first build. SQLite is compiled with the app.
+You'll need Git, a current stable Rust toolchain with Cargo, and a C compiler. Run this in a directory where Git can create a new `nutriterm` folder.
 
 ```sh
-cargo install --path . --locked
+git clone https://github.com/Nutriterm/nutriterm.git &&
+cd nutriterm &&
+cargo install --path . --locked &&
 nutriterm
 ```
+
+Cargo downloads the locked dependencies and compiles SQLite with the app. If your shell can't find `nutriterm`, add Cargo's bin directory (usually `$HOME/.cargo/bin`) to your `PATH`.
 
 ### From a binary archive
 
