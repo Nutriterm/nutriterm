@@ -653,11 +653,14 @@ enum ReorderDir {
 
 #[derive(Subcommand)]
 enum DayAction {
-    /// Copy yesterday's entries into a target date (defaults to today)
+    /// Clone the previous day into an empty date (defaults to today)
     ClonePrevious {
         /// Target date for the cloned entries
         #[arg(long)]
         date: Option<String>,
+        /// Replace the target's food entries, activities and meal slots
+        #[arg(long)]
+        replace: bool,
     },
     /// Copy an entire day's entries into today
     CopyToToday {
@@ -792,7 +795,7 @@ enum CustomFoodAction {
         #[arg(long = "serving-grams", value_parser = positive_number)]
         serving_grams: Option<f64>,
     },
-    /// Delete a custom food by id
+    /// Remove a custom food from search while keeping past diary entries
     Delete {
         /// Custom food id (negative integer — see `nutriterm search` with --json)
         #[arg(allow_hyphen_values = true)]
@@ -2628,29 +2631,20 @@ fn cmd_template(db: &Database, action: TemplateAction, json: bool) -> Result<()>
 
 fn cmd_day(db: &Database, action: DayAction, json: bool) -> Result<()> {
     match action {
-        DayAction::ClonePrevious { date } => {
+        DayAction::ClonePrevious { date, replace } => {
             let target = parse_date_or_today(date.as_deref())?;
             let source = target
                 .pred_opt()
                 .ok_or_else(|| anyhow!("No previous day"))?;
-            // clone_day is now destructive — `target`'s existing
-            // entries/activities/meal slots are soft-deleted before
-            // the source is copied in. UIs surfacing this should
-            // confirm with the user first; the CLI assumes the
-            // operator typed `clone` deliberately.
-            let count = db.clone_day(source, target)?;
+            let count = db.clone_day_checked(source, target, replace).map_err(|e| {
+                anyhow!("{e} Use --replace to overwrite the target or day copy to append.")
+            })?;
             if json {
                 print_json(serde_json::json!({
                     "ok": true, "from": source.to_string(), "to": target.to_string(), "copied": count,
                 }))?;
             } else {
-                println!(
-                    "Cloned {} entr{} from {} to {} (target's prior entries cleared).",
-                    count,
-                    if count == 1 { "y" } else { "ies" },
-                    source,
-                    target
-                );
+                println!("Cloned {count} food entries from {source} to {target}.");
             }
             Ok(())
         }

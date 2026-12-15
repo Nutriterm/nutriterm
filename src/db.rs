@@ -1217,6 +1217,31 @@ impl Database {
     /// source with no entries and no activities returns `Ok(0)` and
     /// leaves the target alone rather than emptying it.
     pub fn clone_day(&self, from_date: NaiveDate, to_date: NaiveDate) -> Result<usize> {
+        self.clone_day_checked(from_date, to_date, true)
+    }
+
+    pub fn has_day_content(&self, date: NaiveDate) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM diary_entries WHERE date = ?1 AND deleted_at IS NULL)
+                 OR EXISTS(SELECT 1 FROM activity_entries WHERE date = ?1 AND deleted_at IS NULL)
+                 OR EXISTS(SELECT 1 FROM daily_meals WHERE date = ?1 AND deleted_at IS NULL)",
+            [date.to_string()],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Check the destination under the same writer lock as the replacement.
+    pub fn clone_day_checked(
+        &self,
+        from_date: NaiveDate,
+        to_date: NaiveDate,
+        replace: bool,
+    ) -> Result<usize> {
+        anyhow::ensure!(from_date != to_date, "Choose two different dates");
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
         let from_str = from_date.format("%Y-%m-%d").to_string();
         let to_str = to_date.format("%Y-%m-%d").to_string();
         let now_expr = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
@@ -1233,10 +1258,10 @@ impl Database {
             return Ok(0);
         }
 
-        // copy_day below writes through the same connection, so it
-        // runs inside this transaction; dropping it uncommitted (any
-        // `?` below) rolls the clear back.
-        let tx = self.conn.unchecked_transaction()?;
+        anyhow::ensure!(
+            replace || !self.has_day_content(to_date)?,
+            "{to_date} already has entries, activities or meal slots. Confirm replacement first."
+        );
 
         self.conn.execute(
             &format!(
@@ -1817,7 +1842,7 @@ impl Database {
                     (SELECT amount FROM food_nutrients WHERE food_id = de.food_id AND nutrient_id = ?4) as carb,
                     (SELECT amount FROM food_nutrients WHERE food_id = de.food_id AND nutrient_id = ?5) as fat
              FROM diary_entries de
-             LEFT JOIN foods f ON f.id = de.food_id AND f.deleted_at IS NULL
+             LEFT JOIN foods f ON f.id = de.food_id
              WHERE {predicate} AND de.deleted_at IS NULL
              ORDER BY de.date,
                 COALESCE((SELECT sort_order FROM meals WHERE name = de.meal), 999),
@@ -2300,34 +2325,15 @@ impl Database {
         Ok(custom_id)
     }
 
-    /// Delete a custom food (only custom foods can be deleted).
+    /// Retire a custom food from the picker. Existing entries still need
+    /// its name, portions and nutrients, including in exports and recipes.
     pub fn delete_custom_food(&self, food_id: i64) -> Result<bool> {
-        let is_custom: bool = self
-            .conn
-            .query_row(
-                "SELECT is_custom FROM foods WHERE id = ?1 AND deleted_at IS NULL",
-                params![food_id],
-                |row| row.get::<_, i32>(0).map(|v| v != 0),
-            )
-            .unwrap_or(false);
-
-        if !is_custom {
-            return Ok(false);
-        }
-
-        self.conn.execute(
+        Ok(self.conn.execute(
             "UPDATE foods
              SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-             WHERE id = ?1",
-            params![food_id],
-        )?;
-        self.conn.execute(
-            "UPDATE diary_entries
-             SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-             WHERE food_id = ?1 AND deleted_at IS NULL",
-            params![food_id],
-        )?;
-        Ok(true)
+             WHERE id = ?1 AND is_custom = 1 AND deleted_at IS NULL",
+            [food_id],
+        )? != 0)
     }
 
     // ── Recipes ──────────────────────────────────────────
@@ -2997,7 +3003,11 @@ impl Database {
     /// Get the food count.
     pub fn food_count(&self) -> i64 {
         self.conn
-            .query_row("SELECT COUNT(*) FROM foods", [], |row| row.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM foods WHERE deleted_at IS NULL",
+                [],
+                |row| row.get(0),
+            )
             .unwrap_or(0)
     }
 
@@ -4852,7 +4862,7 @@ mod tests {
     }
 
     #[test]
-    fn test_delete_custom_food_cascades_to_diary_entries() {
+    fn test_delete_custom_food_keeps_diary_history() {
         let db = test_db();
         seed_core_nutrients(&db);
         let food_id = db
@@ -4864,19 +4874,11 @@ mod tests {
 
         assert!(db.delete_custom_food(food_id).unwrap());
 
-        // API surfaces no entries
-        assert!(db.get_diary_entries(today).unwrap().is_empty());
-        // Raw rows still exist with deleted_at
-        let count: i64 = db
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM diary_entries
-                 WHERE food_id = ?1 AND deleted_at IS NOT NULL",
-                params![food_id],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(count, 1);
+        let entries = db.get_diary_entries(today).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].food_name, "Cascade Bar");
+        assert_eq!(entries[0].calories, Some(100.0));
+        assert_eq!(db.food_count(), 0);
     }
 
     #[test]

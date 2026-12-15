@@ -1220,10 +1220,7 @@ fn render_confirm_clear_day(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(Paragraph::new(lines), inner);
 }
 
-/// Confirm popup for the destructive Clone-previous-day flow. Mirrors
-/// the Clear Day popup's shape so the destructive intent is obvious;
-/// the message explicitly names how many entries are about to be
-/// erased so the user can back out if they hit `r` by accident.
+/// Show the affected date even when browsing a past or future day.
 fn render_confirm_clone_previous_day(f: &mut Frame, app: &App, area: Rect) {
     let width = 50u16.min(area.width);
     let height = 6u16.min(area.height);
@@ -1246,14 +1243,13 @@ fn render_confirm_clone_previous_day(f: &mut Frame, app: &App, area: Rect) {
     let inner = block.inner(overlay);
     f.render_widget(block, overlay);
 
-    let count = app.diary_entries.len();
     let lines = vec![
         Line::from(Span::styled(
-            format!("  Replace today's {} entries with yesterday's?", count),
+            format!("  Replace {} with the previous day?", app.selected_date),
             Style::default().fg(app.theme.fg),
         )),
         Line::from(Span::styled(
-            "  This cannot be undone.",
+            "  Overwrites food, activities and meal slots.",
             Style::default().fg(app.theme.fg_dim),
         )),
         Line::from(""),
@@ -1305,7 +1301,7 @@ fn render_confirm_clone_day_to_today(f: &mut Frame, app: &App, area: Rect) {
             Style::default().fg(app.theme.fg),
         )),
         Line::from(Span::styled(
-            "  This cannot be undone.",
+            "  Overwrites food, activities and meal slots.",
             Style::default().fg(app.theme.fg_dim),
         )),
         Line::from(""),

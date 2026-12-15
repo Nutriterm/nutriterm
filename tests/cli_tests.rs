@@ -2244,6 +2244,42 @@ fn test_day_clone_previous_copies_entries() {
 }
 
 #[test]
+fn clone_requires_replace_and_retiring_a_food_keeps_both_dates() {
+    let (dir, config) = make_test_env();
+    let source = "2026-07-10";
+    let target = "2026-07-11";
+    let food = make_custom_food(&config, "Cornbread");
+    let id = format!("--id={food}");
+    assert!(run_nutriterm(&config, &["log", &id, "--date", source]).0);
+    let list = |date: &str| {
+        let (ok, out, err) = run_nutriterm(&config, &["--json", "list", "--date", date]);
+        assert!(ok, "{err}");
+        parse_json(&out)
+    };
+    let activity = ["activity", "Walk", "--kcal", "25", "--date", target];
+    assert!(run_nutriterm(&config, &activity).0);
+    let clone = ["day", "clone-previous", "--date", target];
+    let (ok, _, err) = run_nutriterm(&config, &clone);
+    assert!(!ok && err.contains("--replace"), "{err}");
+    assert_eq!(list(target)["activities"][0]["name"], "Walk");
+    log_custom_food(&config, "Keep first", "lunch", target);
+    let old = list(target);
+    assert!(!run_nutriterm(&config, &clone).0);
+    assert_eq!(list(target), old);
+    let replace = ["day", "clone-previous", "--date", target, "--replace"];
+    assert!(run_nutriterm(&config, &replace).0);
+    assert_eq!(list(target)["activities"], serde_json::json!([]));
+    let remove = ["custom-food", "delete", &food.to_string()];
+    assert!(run_nutriterm(&config, &remove).0);
+    for date in [source, target] {
+        let result = list(date);
+        assert_eq!(result["entries"][0]["food_name"], "Cornbread");
+        assert!(result["entries"][0]["calories"].is_number());
+    }
+    cleanup(&dir);
+}
+
+#[test]
 fn test_day_copy_between_arbitrary_dates() {
     let (dir, config) = make_test_env();
     log_custom_food(&config, "Copy Me", "lunch", "2026-07-15");

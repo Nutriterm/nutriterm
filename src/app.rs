@@ -2643,14 +2643,14 @@ impl App {
     /// `ConfirmClonePreviousDay` input mode; we still no-op the
     /// destructive bit when the diary is already empty so the
     /// confirmation can be skipped in that case.
-    fn clone_previous_day(&mut self) {
+    fn clone_previous_day(&mut self, replace: bool) {
         let prev = self.selected_date.pred_opt().unwrap_or(self.selected_date);
-        match self.db.clone_day(prev, self.selected_date) {
+        match self.db.clone_day_checked(prev, self.selected_date, replace) {
             Ok(0) => self.set_status("Previous day has no entries to clone"),
             Ok(count) => {
                 self.refresh_diary();
                 self.set_status(&format!(
-                    "Cloned {} entries from {} (today's prior entries cleared)",
+                    "Cloned {} entries from {} to the selected date",
                     count,
                     prev.format("%b %-d")
                 ));
@@ -2682,8 +2682,8 @@ impl App {
     /// Entry point from the menu: if today has entries, route through
     /// the confirmation popup; otherwise just clone.
     fn clone_previous_day_with_confirm(&mut self) {
-        if self.diary_entries.is_empty() {
-            self.clone_previous_day();
+        if matches!(self.db.has_day_content(self.selected_date), Ok(false)) {
+            self.clone_previous_day(false);
         } else {
             self.input_mode = InputMode::ConfirmClonePreviousDay;
         }
@@ -2692,7 +2692,7 @@ impl App {
     fn handle_confirm_clone_previous_day_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Char('y') | KeyCode::Enter => {
-                self.clone_previous_day();
+                self.clone_previous_day(true);
                 self.input_mode = InputMode::Normal;
             }
             _ => {
@@ -3121,14 +3121,14 @@ impl App {
     /// when the user is browsing a non-today date. The caller routes
     /// through [`InputMode::ConfirmCloneDayToToday`] when today has
     /// entries; this method does the unconditional clone.
-    fn clone_day_to_today(&mut self) {
+    fn clone_day_to_today(&mut self, replace: bool) {
         let today = Local::now().date_naive();
         if self.selected_date == today {
             self.set_status("Already viewing today");
             return;
         }
         let source = self.selected_date;
-        match self.db.clone_day(source, today) {
+        match self.db.clone_day_checked(source, today, replace) {
             Ok(0) => self.set_status("Source day has no entries to clone"),
             Ok(count) => {
                 let from = source.format("%b %-d").to_string();
@@ -3152,24 +3152,17 @@ impl App {
             self.set_status("Already viewing today");
             return;
         }
-        // Cheap probe — only the today-side state matters for the
-        // confirmation decision; if today is empty we skip the dialog.
-        let today_has_entries = self
-            .db
-            .get_diary_entries(today)
-            .map(|v| !v.is_empty())
-            .unwrap_or(false);
-        if today_has_entries {
-            self.input_mode = InputMode::ConfirmCloneDayToToday;
+        if matches!(self.db.has_day_content(today), Ok(false)) {
+            self.clone_day_to_today(false);
         } else {
-            self.clone_day_to_today();
+            self.input_mode = InputMode::ConfirmCloneDayToToday;
         }
     }
 
     fn handle_confirm_clone_day_to_today_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Char('y') | KeyCode::Enter => {
-                self.clone_day_to_today();
+                self.clone_day_to_today(true);
                 self.input_mode = InputMode::Normal;
             }
             _ => {
@@ -10184,6 +10177,22 @@ mod tests {
         let entries = app.db.get_diary_entries(today).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].meal, "Lunch");
+    }
+
+    #[test]
+    fn cloning_requires_confirmation_for_activities_or_custom_meals_alone() {
+        let mut app = test_app();
+        let today = app.selected_date;
+        app.db.add_activity(today, "Walk", 50, true).unwrap();
+        app.clone_previous_day_with_confirm();
+        assert!(matches!(app.input_mode, InputMode::ConfirmClonePreviousDay));
+        app.selected_date = today.pred_opt().unwrap();
+        app.db.add_daily_meal(app.selected_date, "Tea").unwrap();
+        app.input_mode = InputMode::Normal;
+        app.clone_previous_day_with_confirm();
+        assert!(matches!(app.input_mode, InputMode::ConfirmClonePreviousDay));
+        app.clone_day_to_today_with_confirm();
+        assert!(matches!(app.input_mode, InputMode::ConfirmCloneDayToToday));
     }
 
     #[test]

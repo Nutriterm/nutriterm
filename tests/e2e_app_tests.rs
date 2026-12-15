@@ -356,14 +356,16 @@ fn test_custom_food_workflow() {
     assert!(!portions.is_empty());
     assert!(approx(portions[0].gram_weight, 100.0));
 
-    // Delete the custom food (also removes diary entries)
-    let deleted = db.delete_custom_food(custom_id).unwrap();
-    assert!(deleted);
-
-    // Verify it is gone
+    assert!(db.delete_custom_food(custom_id).unwrap());
     assert!(db.get_food(custom_id).unwrap().is_none());
+    assert!(db
+        .search_foods("granola", 50)
+        .iter()
+        .all(|f| f.0 != custom_id));
     let entries = db.get_diary_entries(today).unwrap();
-    assert!(entries.is_empty());
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].food_name, "Homemade granola");
+    assert_eq!(entries[0].calories, Some(360.0));
 }
 
 // ---------------------------------------------------------------------------
