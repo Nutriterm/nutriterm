@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-<p align="center"><strong>An offline food diary for the terminal.</strong><br>
+<p align="center"><strong>An offline nutrition tracker for the terminal.</strong><br>
 Search 13,324 foods and supplements. Log a meal with the keyboard or from a script.</p>
 
 <p align="center">
