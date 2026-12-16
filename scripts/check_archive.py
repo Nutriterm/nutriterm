@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tarfile
@@ -19,14 +20,17 @@ def check(archive):
     checksum = archive.with_name(archive.name + ".sha256")
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()
     assert checksum.read_text().strip() == f"{digest}  {archive.name}"
-    files = {*DOCS, "nutriterm", "THIRD_PARTY_LICENSES.txt", "RUST-COPYRIGHT.html",
-             "docs/demo.png", "docs/demo.gif"}
+    files = {*DOCS, "nutriterm", "THIRD_PARTY_LICENSES.txt", "RUST-COPYRIGHT.html"}
     with tempfile.TemporaryDirectory() as tmp, tarfile.open(archive, "r:gz") as tar:
         home = Path(tmp)
         members = tar.getmembers()
         assert len(members) == len(files)
         assert {f.name for f in members} == {f"{name}/{path}" for path in files}
         assert all(f.isfile() and f.size and not f.uname and not f.gname for f in members)
+        # Check Markdown links and HTML sources, including the dark-mode wordmark.
+        readme = tar.extractfile(f"{name}/README.md").read().decode("utf-8")
+        images = set(re.findall(r'["(](docs/[\w.-]+\.(?:png|gif|svg|webp))', readme))
+        assert images <= files, f"Missing README images: {sorted(images - files)}"
         licenses = tar.extractfile(f"{name}/THIRD_PARTY_LICENSES.txt").read()
         for line in ("// Portions Copyright (c) 2016, Google Inc.",
                      "// Copyright 2022 Rafael Fernández López.", "libsqlite3-sys "):

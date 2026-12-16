@@ -14,7 +14,10 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 DOCS = ("README.md", "CREDITS.md", "LICENSE", "NOTICE", "DISCLAIMER.md",
-        "SECURITY.md", "THIRD_PARTY_NOTICES.md", "AGENTS.md", "config.example.toml")
+        "SECURITY.md", "THIRD_PARTY_NOTICES.md", "AGENTS.md", "config.example.toml",
+        "docs/blossom.png", "docs/broth-dark.svg", "docs/broth-light.svg",
+        "docs/default.png", "docs/demo.gif", "docs/desktop.png", "docs/diary.png",
+        "docs/focus.png", "docs/search.png", "docs/traces.png")
 NOTICE = re.compile(r"^(licen[cs]e|copying|copyright|notice|unlicense)", re.I)
 
 
@@ -126,11 +129,9 @@ def main():
         stage.mkdir()
         notices(metadata, host, stage)
         build(metadata, host, stage)
+        (stage / "docs").mkdir()
         for path in DOCS:
             shutil.copyfile(ROOT / path, stage / path)
-        (stage / "docs").mkdir()
-        for asset in ("demo.gif", "demo.png"):
-            shutil.copyfile(ROOT / "docs" / asset, stage / "docs" / asset)
         with tarfile.open(archive, "x:gz") as tar:
             for file in sorted(stage.rglob("*")):
                 if file.is_file():

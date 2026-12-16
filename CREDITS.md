@@ -49,3 +49,33 @@ Key dependencies include the following projects.
 ## Inspiration
 
 Nutriterm exists because the terminal is underserved by nutrition tooling, and because projects like [Cronometer](https://cronometer.com), [MyFitnessPal](https://www.myfitnesspal.com), and the broader quantified-self community proved that this kind of data can genuinely change how people eat. We are grateful to them for mapping the territory — even when we disagree about where the tools should live.
+
+## README artwork and desktop
+
+The sample diary is fictional. The screenshots show Nutriterm running in Kitty on Ubuntu. The desktop uses i3, Picom, Polybar, CAVA, gVim and JetBrains Mono. The terminal colors follow [Sakura Mochi](https://github.com/OldJobobo/omarchy-sakura-mochi-theme) by OldJobobo. The [Neon Smoke Orb wallpaper](https://github.com/OldJobobo/omarchy-sakura-mochi-theme/blob/master/backgrounds/5-neon-smoke-orb.jpg) is part of that theme.
+
+The following notice applies to the Sakura Mochi theme.
+
+```text
+MIT License
+
+Copyright (c) 2026 OldJobobo
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
