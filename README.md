@@ -292,8 +292,6 @@ cargo test --workspace --locked
 
 To build a native archive with checksums and dependency notices, use Python 3, Cargo and the Rust documentation component. Run `python3 scripts/package.py` in a clean checkout. Output goes to `target/dist`. Test a trusted local build with `python3 scripts/check_archive.py target/dist/<archive>.tar.gz` on its target platform.
 
-See [AGENTS.md](AGENTS.md) for the source layout and test conventions.
-
 </details>
 
 ## License

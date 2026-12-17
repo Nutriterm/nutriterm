@@ -30,7 +30,6 @@ include = [
     "/docs/traces.png",
     "/scripts/package.py",
     "/scripts/check_archive.py",
-    "/AGENTS.md",
     "/config.example.toml",
     "/LICENSE",
     "/NOTICE",

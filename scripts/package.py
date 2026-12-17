@@ -14,7 +14,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 DOCS = ("README.md", "CREDITS.md", "LICENSE", "NOTICE", "DISCLAIMER.md",
-        "SECURITY.md", "THIRD_PARTY_NOTICES.md", "AGENTS.md", "config.example.toml",
+        "SECURITY.md", "THIRD_PARTY_NOTICES.md", "config.example.toml",
         "docs/blossom.png", "docs/broth-dark.svg", "docs/broth-light.svg",
         "docs/default.png", "docs/demo.gif", "docs/desktop.png", "docs/diary.png",
         "docs/focus.png", "docs/search.png", "docs/traces.png")
