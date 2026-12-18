@@ -6,9 +6,10 @@ use std::sync::{
 };
 
 use anyhow::{Context, Result};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 
 use super::{begin_import, build_dedup_index, rebuild_fts};
+use crate::nutrition::{FOLATE, FOLIC_ACID, TOTAL_FOLATE};
 
 const API_BASE: &str = "https://api.ods.od.nih.gov/dsld";
 const CONCURRENT_WORKERS: usize = 3;
@@ -27,7 +28,8 @@ fn ingredient_group_to_nutrient_id(group: &str) -> Option<i64> {
         "riboflavin" | "vitamin b-2" | "vitamin b2" => Some(1166),
         "niacin" | "vitamin b-3" | "vitamin b3" | "niacinamide" => Some(1167),
         "vitamin b-6" | "vitamin b6" | "pyridoxine" => Some(1175),
-        "folate" | "folic acid" | "vitamin b-9" | "vitamin b9" => Some(1177),
+        "folate" | "vitamin b-9" | "vitamin b9" => Some(TOTAL_FOLATE),
+        "folic acid" => Some(FOLIC_ACID),
         "vitamin b-12" | "vitamin b12" | "cobalamin" | "cyanocobalamin" => Some(1178),
         "biotin" | "vitamin b-7" | "vitamin b7" | "vitamin h" => Some(1176),
         "pantothenic acid" | "vitamin b-5" | "vitamin b5" => Some(1170),
@@ -59,31 +61,40 @@ fn ingredient_group_to_nutrient_id(group: &str) -> Option<i64> {
     }
 }
 
-/// Normalize the label amount into the unit defined by the catalog.
-fn convert_quantity(amount: f64, unit: &str, nutrient_id: i64, target: &str) -> Result<f64> {
-    fn micrograms(unit: &str) -> Result<f64> {
+/// A missing conversion is local to this nutrient. Invalid numeric data
+/// still fails the transaction, as do catalog read and write errors.
+fn convert_quantity(
+    amount: f64,
+    unit: &str,
+    nutrient_id: i64,
+    target: &str,
+) -> Result<Option<f64>> {
+    fn micrograms(unit: &str) -> Option<f64> {
         match unit.trim().to_lowercase().as_str() {
-            "g" => Ok(1_000_000.0),
-            "mg" => Ok(1_000.0),
-            "mcg" | "ug" | "µg" | "μg" | "mcg rae" => Ok(1.0),
-            _ => anyhow::bail!("Unsupported nutrient unit {unit:?}"),
+            "g" | "gram" | "grams" | "gram(s)" => Some(1_000_000.0),
+            "mg" | "milligram" | "milligrams" | "milligram(s)" => Some(1_000.0),
+            "mcg" | "ug" | "µg" | "μg" | "microgram" | "micrograms" | "microgram(s)" => Some(1.0),
+            _ => None,
         }
     }
-    let converted = if unit.trim().eq_ignore_ascii_case("iu") {
-        match nutrient_id {
-            1106 => amount * 0.3,   // Vitamin A, mcg RAE
-            1114 => amount * 0.025, // Vitamin D, mcg
-            1109 => amount * 0.67,  // Vitamin E, mg AT
-            _ => anyhow::bail!("Unsupported IU conversion for nutrient {nutrient_id}"),
+    let factor = match (unit, nutrient_id) {
+        ("iu", 1106) => 0.3,   // Vitamin A, mcg RAE
+        ("iu", 1114) => 0.025, // Vitamin D, mcg
+        ("iu", 1109) => 0.67,  // Vitamin E, mg AT
+        ("mcg rae", 1106) => 1.0,
+        _ => {
+            let (Some(from), Some(to)) = (micrograms(unit), micrograms(target)) else {
+                return Ok(None);
+            };
+            from / to
         }
-    } else {
-        amount * (micrograms(unit)? / micrograms(target)?)
     };
+    let converted = amount * factor;
     anyhow::ensure!(
         converted.is_finite() && converted >= 0.0,
         "Invalid nutrient amount"
     );
-    Ok(converted)
+    Ok(Some(converted))
 }
 
 /// Parse a JSON string into a `serde_json::Value`.
@@ -389,8 +400,14 @@ pub fn download_to_cache(cache_path: &Path) -> Result<()> {
     Ok(())
 }
 
+pub struct ImportReport {
+    pub imported: u64,
+    pub skipped_labels: u64,
+    pub skipped_nutrients: u64,
+}
+
 /// Import DSLD supplements from a JSON cache file into the database.
-pub fn import_from_cache(conn: &Connection, cache_path: &Path) -> Result<()> {
+pub fn import_from_cache(conn: &Connection, cache_path: &Path) -> Result<ImportReport> {
     eprintln!(
         "Importing DSLD supplements from {}...",
         cache_path.display()
@@ -429,6 +446,7 @@ pub fn import_from_cache(conn: &Connection, cache_path: &Path) -> Result<()> {
 
     let mut count: u64 = 0;
     let mut skipped: u64 = 0;
+    let mut skipped_nutrients = 0;
 
     let mut units = tx.prepare("SELECT unit FROM nutrients WHERE id = ?1")?;
     for (index, label) in labels.iter().enumerate() {
@@ -471,27 +489,39 @@ pub fn import_from_cache(conn: &Connection, cache_path: &Path) -> Result<()> {
         if let Some(rows) = label["ingredientRows"].as_array() {
             for row in rows {
                 let group = row["ingredientGroup"].as_str().unwrap_or("");
-                if let Some(nutrient_id) = ingredient_group_to_nutrient_id(group) {
-                    // The quantity field is an array; take the first entry
-                    if let Some(qty_arr) = row["quantity"].as_array() {
-                        if let Some(qty) = qty_arr.first() {
-                            if let Some(amount) = qty["quantity"].as_f64() {
-                                let unit = qty["unit"].as_str().unwrap_or("");
-                                let target: String =
-                                    units.query_row([nutrient_id], |r| r.get(0))?;
-                                let converted =
-                                    convert_quantity(amount, unit, nutrient_id, &target)
-                                        .with_context(|| {
-                                            format!(
-                                                "{} label {} ({dsld_id}), {group}",
-                                                cache_path.display(),
-                                                index + 1
-                                            )
-                                        })?;
-                                nutrients.push((nutrient_id, converted));
-                            }
-                        }
+                let Some(id) = ingredient_group_to_nutrient_id(group) else {
+                    continue;
+                };
+                let qty = &row["quantity"][0];
+                let Some(amount) = qty["quantity"].as_f64() else {
+                    skipped_nutrients += 1;
+                    continue;
+                };
+                let unit = qty["unit"].as_str().unwrap_or("").trim().to_lowercase();
+                // DFE has its own catalog ID. Never fall back to total folate
+                // or folic acid when that ID is unavailable.
+                let (id, unit) = match (id, unit.as_str()) {
+                    (TOTAL_FOLATE | FOLIC_ACID, "mcg dfe" | "ug dfe" | "µg dfe" | "μg dfe") => {
+                        (FOLATE, "mcg")
                     }
+                    other => other,
+                };
+                let target: Option<String> = units.query_row([id], |r| r.get(0)).optional()?;
+                let Some(target) = target else {
+                    skipped_nutrients += 1;
+                    continue;
+                };
+                let converted = convert_quantity(amount, unit, id, &target).with_context(|| {
+                    format!(
+                        "{} label {} ({dsld_id}), {group}",
+                        cache_path.display(),
+                        index + 1
+                    )
+                })?;
+                if let Some(value) = converted {
+                    nutrients.push((id, value));
+                } else {
+                    skipped_nutrients += 1;
                 }
             }
         }
@@ -527,18 +557,18 @@ pub fn import_from_cache(conn: &Connection, cache_path: &Path) -> Result<()> {
     rebuild_fts(&tx)?;
     tx.commit()?;
 
-    eprintln!(
-        "\r  Done! Imported {} supplements ({} skipped).    ",
-        count, skipped
-    );
-    Ok(())
+    Ok(ImportReport {
+        imported: count,
+        skipped_labels: skipped,
+        skipped_nutrients,
+    })
 }
 
 /// Download DSLD data from the NIH API and import into the database.
 ///
 /// Uses a local cache file to avoid re-downloading on subsequent runs.
 /// Delete the cache file to force a fresh download.
-pub fn download_and_import(conn: &Connection) -> Result<()> {
+pub fn download_and_import(conn: &Connection) -> Result<ImportReport> {
     let cache_dir = dirs::cache_dir()
         .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
         .join("nutriterm");

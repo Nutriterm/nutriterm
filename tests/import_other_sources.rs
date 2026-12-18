@@ -459,6 +459,7 @@ fn dsld_json_cache_imports_supplements_with_iu_conversion() {
             "id": 100001,
             "ingredientRows": [
                 {"ingredientGroup": "Vitamin C", "quantity": [{"quantity": 60.0, "unit": "mg"}]},
+                {"ingredientGroup": "Folate", "quantity": [{"quantity": 40.0, "unit": "mcg DFE"}]},
                 {"ingredientGroup": "Vitamin A", "quantity": [{"quantity": 700.0, "unit": "mcg"}]}
             ]
         },
@@ -481,7 +482,10 @@ fn dsld_json_cache_imports_supplements_with_iu_conversion() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("dsld.json");
     std::fs::write(&path, json).unwrap();
-    nutriterm::import::dsld::import_from_cache(&conn, &path).expect("dsld import should succeed");
+    let report = nutriterm::import::dsld::import_from_cache(&conn, &path)
+        .expect("dsld import should succeed");
+    // This small catalog has no DFE definition. The other nutrients survive.
+    assert_eq!(report.skipped_nutrients, 1);
 
     // Empty-ingredients label is skipped → only 2 foods land.
     let n: i64 = conn

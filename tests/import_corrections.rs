@@ -441,24 +441,43 @@ fn loseit_reorder_and_non_iso_dates() {
 }
 
 #[test]
-fn supplement_units_convert_or_roll_back() {
+fn supplement_units_preserve_valid_rows_and_reject_invalid_amounts() {
     let db = Database::open_in_memory().unwrap();
     nutriterm::import::ensure_bundled(db.conn(), true).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("test.json");
     let data = r#"[{"fullName":"Unit Example","id":123,"ingredientRows":[
-        {"ingredientGroup":"Vitamin C","quantity":[{"quantity":1,"unit":"g"}]},
+        {"ingredientGroup":"Vitamin C","quantity":[{"quantity":1,"unit":"Gram(s)"}]},
+        {"ingredientGroup":"Folate","quantity":[{"quantity":400,"unit":"mcg DFE"}]},
+        {"ingredientGroup":"Folic Acid","quantity":[{"quantity":240,"unit":"mcg"}]},
+        {"ingredientGroup":"Zinc","quantity":[{"quantity":1,"unit":"NP"}]},
+        {"ingredientGroup":"Protein","quantity":[{"quantity":5,"unit":"g"}]},
         {"ingredientGroup":"Vitamin B12","quantity":[{"quantity":1,"unit":"mg"}]},
         {"ingredientGroup":"Vitamin D","quantity":[{"quantity":400,"unit":"IU"}]}
+    ]},{"fullName":"Unsupported Example","id":124,"ingredientRows":[
+        {"ingredientGroup":"Vitamin C","quantity":[{"quantity":1,"unit":"IU"}]}
     ]}]"#;
-    std::fs::write(&path, data.replace("\"IU\"", "\"units\"")).unwrap();
+    std::fs::write(&path, data.replace(":400,", ":-400,")).unwrap();
     assert!(nutriterm::import::dsld::import_from_cache(db.conn(), &path).is_err());
     assert!(!db.has_source("dsld"));
     std::fs::write(&path, data).unwrap();
-    nutriterm::import::dsld::import_from_cache(db.conn(), &path).unwrap();
+    let report = nutriterm::import::dsld::import_from_cache(db.conn(), &path).unwrap();
+    assert_eq!(report.imported, 1);
+    assert_eq!(report.skipped_labels, 1);
+    assert_eq!(report.skipped_nutrients, 2);
     let id = db.search_foods("Unit Example", 1)[0].0;
     let nutrients = db.get_food_nutrients(id).unwrap();
-    for (id, expected) in [(1162, 1000.0), (1178, 1000.0), (1114, 10.0)] {
+    assert!(!nutrients
+        .iter()
+        .any(|n| matches!(n.nutrient_id, 1177 | 1095)));
+    for (id, expected) in [
+        (1162, 1000.0),
+        (1178, 1000.0),
+        (1114, 10.0),
+        (1190, 400.0),
+        (1186, 240.0),
+        (1003, 5.0),
+    ] {
         assert!(
             (nutrients
                 .iter()
@@ -470,6 +489,37 @@ fn supplement_units_convert_or_roll_back() {
                 < 1e-8
         );
     }
+}
+
+#[test]
+fn dsld_cli_reports_skipped_units_and_labels() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("labels.json");
+    std::fs::write(
+        &path,
+        r#"[{"fullName":"Test","id":1,"ingredientRows":[
+        {"ingredientGroup":"Folate","quantity":[{"quantity":400,"unit":"mcg DFE"}]},
+        {"ingredientGroup":"Zinc","quantity":[{"quantity":1,"unit":"NP"}]}
+    ]},{"fullName":"No nutrients","id":2,"ingredientRows":[]}]"#,
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_nutriterm"))
+        .env("NUTRITERM_DATA_DIR", dir.path().join("data"))
+        .arg("--config")
+        .arg(dir.path().join("config.toml"))
+        .args(["--json", "import", "--source", "dsld"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["imported"], 1);
+    assert_eq!(report["skipped_labels"], 1);
+    assert_eq!(report["skipped_nutrients"], 1);
 }
 
 #[test]

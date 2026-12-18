@@ -561,8 +561,8 @@ fn dispatch(cli: Cli) -> Result<()> {
         }
 
         // Food DB management
-        Some(Command::Import { path, source }) => cmd_import(&config, &path, &source),
-        Some(Command::Download { source }) => cmd_download(&config, &source),
+        Some(Command::Import { path, source }) => cmd_import(&config, &path, &source, cli.json),
+        Some(Command::Download { source }) => cmd_download(&config, &source, cli.json),
         Some(Command::Sources) => cmd_sources(&config, cli.json),
 
         // Richer reporting
@@ -2014,7 +2014,23 @@ fn cmd_export(
 // Food DB management
 // ─────────────────────────────────────────────────────────────────────
 
-fn cmd_import(config: &Config, path: &std::path::Path, source: &str) -> Result<()> {
+fn report_dsld(report: import::dsld::ImportReport, json: bool) -> Result<()> {
+    if json {
+        return print_json(serde_json::json!({
+            "source": "dsld",
+            "imported": report.imported,
+            "skipped_labels": report.skipped_labels,
+            "skipped_nutrients": report.skipped_nutrients,
+        }));
+    }
+    eprintln!(
+        "Imported {} supplements. Skipped {} labels and {} nutrient rows with missing quantities, unsupported units or unavailable catalog entries.",
+        report.imported, report.skipped_labels, report.skipped_nutrients
+    );
+    Ok(())
+}
+
+fn cmd_import(config: &Config, path: &std::path::Path, source: &str, json: bool) -> Result<()> {
     let db = Database::open(config.data_dir.as_ref())?;
     if matches!(source, "branded" | "fndds" | "off" | "dsld") && path.exists() {
         import::ensure_bundled(db.conn(), true)?;
@@ -2049,7 +2065,7 @@ fn cmd_import(config: &Config, path: &std::path::Path, source: &str) -> Result<(
             }
         }
         "off" => import::off::import_from_file(db.conn(), path)?,
-        "dsld" => import::dsld::import_from_cache(db.conn(), path)?,
+        "dsld" => report_dsld(import::dsld::import_from_cache(db.conn(), path)?, json)?,
         other => bail!(
             "Unknown source: {}. Available: sr-legacy, branded, fndds, off, dsld",
             other
@@ -2058,7 +2074,7 @@ fn cmd_import(config: &Config, path: &std::path::Path, source: &str) -> Result<(
     Ok(())
 }
 
-fn cmd_download(config: &Config, source: &str) -> Result<()> {
+fn cmd_download(config: &Config, source: &str, json: bool) -> Result<()> {
     let db = Database::open(config.data_dir.as_ref())?;
     if matches!(source, "branded" | "fndds" | "dsld" | "supplements") {
         import::ensure_bundled(db.conn(), true)?;
@@ -2076,7 +2092,7 @@ fn cmd_download(config: &Config, source: &str) -> Result<()> {
             eprintln!("Then import with:");
             eprintln!("  nutriterm import --source off <path-to-csv>");
         }
-        "dsld" => import::dsld::download_and_import(db.conn())?,
+        "dsld" => report_dsld(import::dsld::download_and_import(db.conn())?, json)?,
         "supplements" => import::supplements::import_builtin(db.conn())?,
         other => bail!(
             "Unknown source: {}. Available: sr-legacy, branded, fndds, supplements, off, dsld",
