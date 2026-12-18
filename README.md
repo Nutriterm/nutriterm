@@ -32,13 +32,13 @@ If you have a release archive, keep its matching `.sha256` file in the same dire
 
 | Platform | Archive |
 | --- | --- |
-| Linux x86-64 | `nutriterm-0.3.1-x86_64-unknown-linux-gnu.tar.gz` |
-| Apple silicon | `nutriterm-0.3.1-aarch64-apple-darwin.tar.gz` |
+| Linux x86-64 | `nutriterm-0.4.0-x86_64-unknown-linux-gnu.tar.gz` |
+| Apple silicon | `nutriterm-0.4.0-aarch64-apple-darwin.tar.gz` |
 
 For example, in a fresh directory on Linux, run the following commands. On macOS, set `archive` to the Apple silicon filename and replace `sha256sum -c` with `shasum -a 256 -c`.
 
 ```sh
-archive=nutriterm-0.3.1-x86_64-unknown-linux-gnu.tar.gz
+archive=nutriterm-0.4.0-x86_64-unknown-linux-gnu.tar.gz
 sha256sum -c "$archive.sha256" &&
   tar -xzf "$archive" &&
   "./${archive%.tar.gz}/nutriterm"
