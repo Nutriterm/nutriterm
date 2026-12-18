@@ -9,6 +9,7 @@
 Search 13,324 foods and supplements. Log a meal with the keyboard or from a script.</p>
 
 <p align="center">
+  <a href="https://nutriterm.com/">Website</a> &nbsp;·&nbsp;
   <a href="https://github.com/Nutriterm/nutriterm/releases/latest">Download</a> &nbsp;·&nbsp;
   <a href="#install">Install</a> &nbsp;·&nbsp;
   <a href="#log-breakfast">First meal</a> &nbsp;·&nbsp;
