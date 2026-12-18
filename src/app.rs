@@ -7682,6 +7682,16 @@ impl IdleDiary {
     }
 }
 
+// On macOS a closed PTY can still pass isatty() and report readable EOF.
+// Check for a hangup without consuming any input or waiting on a live terminal.
+#[cfg(target_os = "macos")]
+fn terminal_hung_up(input: &io::Stdin) -> bool {
+    use rustix::event::{poll, PollFd, PollFlags, Timespec};
+
+    let mut fds = [PollFd::new(input, PollFlags::IN)];
+    poll(&mut fds, Some(&Timespec::default())).is_ok() && fds[0].revents().contains(PollFlags::HUP)
+}
+
 pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) -> Result<()> {
     use std::io::IsTerminal;
 
@@ -7691,6 +7701,10 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App)
     loop {
         // A detached PTY can lose its master without receiving SIGHUP.
         if interactive && !input.is_terminal() {
+            return Ok(());
+        }
+        #[cfg(target_os = "macos")]
+        if interactive && terminal_hung_up(&input) {
             return Ok(());
         }
         let current = IdleDiary::capture(app);

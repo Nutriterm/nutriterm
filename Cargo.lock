@@ -1088,6 +1088,7 @@ dependencies = [
  "dirs",
  "ratatui",
  "rusqlite",
+ "rustix",
  "sad-chrono",
  "serde",
  "serde_json",
