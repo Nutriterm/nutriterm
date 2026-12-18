@@ -2230,12 +2230,9 @@ fn cmd_import_user_data(
     let parsed = parse_import(resolved_source, files);
     if parsed.files_processed.is_empty()
         && parsed.errors.is_empty()
-        && parsed
-            .files_skipped
-            .iter()
-            .all(|s| s.reason == "computed_locally")
+        && parsed.files_skipped.iter().all(|s| s.is_expected())
     {
-        bail!("No importable files. Daily summaries are calculated from individual records.");
+        bail!("No importable files. Include diary or measurement records in this directory.");
     }
     let result = run_import(db, resolved_source, resolved_mode, &parsed, dry_run)?;
 

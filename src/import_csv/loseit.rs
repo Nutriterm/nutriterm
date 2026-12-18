@@ -266,6 +266,13 @@ pub fn parse(files: HashMap<String, String>) -> ParsedImport {
         "exercise-logs.csv" => Some("loseit:exercise_logs"),
         "notes.csv" => Some("loseit:notes"),
         "daily-calorie-summary.csv" => Some("computed_locally"),
+        // Extra Lose It! exports with no diary equivalent. Keep this list
+        // explicit so a misspelled food or weight file still stops import.
+        "achievements.csv"
+        | "fasting-logs.csv"
+        | "fasting.csv"
+        | "course-progress.csv"
+        | "meds.csv" => Some("unsupported_category"),
         _ => None,
     });
     if let Some(food) = rows.remove("loseit:food_logs") {

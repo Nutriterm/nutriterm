@@ -17,6 +17,15 @@ pub struct SkippedFile {
     pub reason: String,
 }
 
+impl SkippedFile {
+    pub fn is_expected(&self) -> bool {
+        matches!(
+            self.reason.as_str(),
+            "computed_locally" | "unsupported_category"
+        )
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Warning {
     pub file: String,

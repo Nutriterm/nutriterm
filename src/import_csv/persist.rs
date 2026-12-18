@@ -136,11 +136,7 @@ pub fn run_import(
             w.message
         );
     }
-    if let Some(s) = parsed
-        .files_skipped
-        .iter()
-        .find(|s| s.reason != "computed_locally")
-    {
+    if let Some(s) = parsed.files_skipped.iter().find(|s| !s.is_expected()) {
         anyhow::bail!(
             "{}: {}. Put only supported export files in this directory.",
             s.file,

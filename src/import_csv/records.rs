@@ -81,16 +81,19 @@ fn validate_row(
                         | "Exercise Minutes"
                         | "Calories"
                 )
-                || (key == "Amount" && spec == "cronometer:biometric"))
+                || (key == "Amount" && spec == "cronometer:biometric")
+                || (loseit && key == "Quantity" && raw.contains(',')))
         {
             continue;
         }
         if loseit && raw.contains(',') {
-            let whole = raw.split('.').next().unwrap_or_default();
-            if !whole
-                .split(',')
-                .skip(1)
-                .all(|s| s.len() == 3 && s.chars().all(|c| c.is_ascii_digit()))
+            let (whole, fraction) = raw.split_once('.').unwrap_or((raw, ""));
+            let mut groups = whole.trim_start_matches(['-', '+']).split(',');
+            let first = groups.next().unwrap_or_default();
+            if !(1..=3).contains(&first.len())
+                || !first.chars().all(|c| c.is_ascii_digit())
+                || fraction.contains(',')
+                || !groups.all(|s| s.len() == 3 && s.chars().all(|c| c.is_ascii_digit()))
             {
                 return Err(format!("Ambiguous number in {key}"));
             }
@@ -137,7 +140,7 @@ pub(super) fn read(
             });
             continue;
         };
-        if spec == "computed_locally" {
+        if matches!(spec, "computed_locally" | "unsupported_category") {
             result.files_skipped.push(SkippedFile {
                 file: name,
                 reason: spec.into(),
@@ -202,17 +205,27 @@ pub(super) fn read(
             {
                 continue;
             }
-            if let Err(message) = validate_row(&mut row, spec, &required, &numeric) {
-                result.errors.push(error(line, message));
-                continue;
-            }
+            // Blood pressure and other unsupported observations may have
+            // non-numeric values or no unit. Don't apply weight rules.
             if spec == "cronometer:biometric"
+                && !row["Metric"].is_empty()
                 && !matches!(row["Metric"].as_str(), "Weight" | "Body Fat")
             {
                 result.warnings.push(error(
                     line,
                     format!("Skipped unsupported metric: {}", row["Metric"]),
                 ));
+                continue;
+            }
+            // A waist-only measurement isn't a request to replace a weight.
+            if spec == "mfp:measurement" && row["Weight"].is_empty() {
+                result
+                    .warnings
+                    .push(error(line, "Skipped measurement without weight".into()));
+                continue;
+            }
+            if let Err(message) = validate_row(&mut row, spec, &required, &numeric) {
+                result.errors.push(error(line, message));
                 continue;
             }
             rows.push(row);
