@@ -1660,6 +1660,38 @@ fn test_custom_food_create_returns_negative_id() {
 }
 
 #[test]
+fn custom_food_grams_without_a_name_get_an_accurate_label() {
+    let (dir, config) = make_test_env();
+    let (ok, out, err) = run_nutriterm(
+        &config,
+        &[
+            "--json",
+            "custom-food",
+            "create",
+            "Trail mix",
+            "--serving-grams",
+            "30.5",
+            "--kcal",
+            "400",
+            "--protein",
+            "10",
+            "--carbs",
+            "45",
+            "--fat",
+            "20",
+        ],
+    );
+    assert!(ok, "{err}");
+    let id = parse_json(&out)["id"].as_i64().unwrap();
+    let db = nutriterm::db::Database::open(Some(&dir)).unwrap();
+    let portions = db.get_food_portions(id).unwrap();
+    assert_eq!(portions[0].gram_weight, 30.5);
+    assert_eq!(portions[0].description.as_deref(), Some("30.5g"));
+    drop(db);
+    cleanup(&dir);
+}
+
+#[test]
 fn cli_custom_zeroes_survive_a_named_serving_and_search() {
     let (dir, config) = make_test_env();
     let json = |args: &[&str]| {

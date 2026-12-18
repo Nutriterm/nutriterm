@@ -3000,14 +3000,12 @@ fn cmd_custom_food(db: &Database, action: CustomFoodAction, json: bool) -> Resul
             serving_name,
             serving_grams,
         } => {
-            let serving = if serving_name.is_some() || serving_grams.is_some() {
-                Some((
-                    serving_name.as_deref().unwrap_or("100g"),
-                    serving_grams.unwrap_or(100.0),
-                ))
-            } else {
-                None
-            };
+            let serving_name = serving_name
+                .filter(|name| !name.trim().is_empty())
+                .or_else(|| serving_grams.map(|grams| format!("{grams}g")));
+            let serving = serving_name
+                .as_deref()
+                .map(|name| (name, serving_grams.unwrap_or(100.0)));
             let nutrients = [
                 Some(kcal),
                 Some(protein),
