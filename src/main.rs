@@ -2248,6 +2248,7 @@ fn cmd_import_user_data(
             "parsed": result.parsed,
             "replaced": result.replaced,
             "legacy_batches": result.legacy,
+            "differing_skipped": result.differing_skipped,
             "unknown_headers": parsed.unknown_headers,
             "files_processed": parsed.files_processed,
             "files_skipped": parsed.files_skipped,
@@ -2310,6 +2311,9 @@ fn cmd_import_user_data(
     }
     for s in &parsed.files_skipped {
         println!("  ! {} — {}", s.file, s.reason);
+    }
+    if result.differing_skipped > 0 {
+        println!("  ! {} previously imported entries differ. Skip mode keeps the saved values. Back up and preview --mode replace before changing them.", result.differing_skipped);
     }
     for b in &result.legacy {
         println!("  ! Earlier batch {} — {} matched foods, {} with differing grams or nutrients, {} invalid dates.",b.id,b.matching_entries,b.differing_entries,b.malformed_dates);

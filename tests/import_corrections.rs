@@ -177,6 +177,125 @@ fn earlier_batches_are_compared_without_rewriting_old_values() {
 }
 
 #[test]
+fn changed_exports_are_reported_instead_of_doubling_the_day() {
+    let mfp = |csv: &str| parse(ImportSource::Mfp, &[("Nutrition-Summary.csv", csv)]);
+    let first = "Date,Meal,Calories\n2026-02-03,Lunch,400\n";
+    let revised = "Date,Meal,Calories\n2026-02-03,Lunch,600\n";
+    let fiber = "Date,Meal,Calories,Fiber\n2026-02-03,Lunch,400,3\n";
+    let mut db = Database::open_in_memory().unwrap();
+    persist_import(&mut db, ImportSource::Mfp, ImportMode::Skip, &mfp(first)).unwrap();
+    for csv in [revised, fiber] {
+        for preview in [true, false] {
+            let r = run_import(
+                &mut db,
+                ImportSource::Mfp,
+                ImportMode::Skip,
+                &mfp(csv),
+                preview,
+            )
+            .unwrap();
+            assert_eq!(r.counts.diary_entries, 0);
+            assert_eq!(r.counts.custom_foods, 0);
+            assert_eq!(r.differing_skipped, 1);
+            assert_eq!(diary(&db).len(), 1);
+            assert_eq!(diary(&db)[0].calories, Some(400.));
+        }
+    }
+    persist_import(
+        &mut db,
+        ImportSource::Mfp,
+        ImportMode::Replace,
+        &mfp(revised),
+    )
+    .unwrap();
+    assert_eq!(diary(&db).len(), 1);
+    assert_eq!(diary(&db)[0].calories, Some(600.));
+
+    let mut db = Database::open_in_memory().unwrap();
+    let rows = format!("{MILK}{BREAD}");
+    persist_import(
+        &mut db,
+        ImportSource::Cronometer,
+        ImportMode::Skip,
+        &cron(&rows),
+    )
+    .unwrap();
+    let iron = format!(
+        "{}{}",
+        HEADER.replace("Group", "Iron (mg),Group"),
+        rows.replace(",Lunch", ",4,Lunch")
+            .replace(",Breakfast", ",3,Breakfast")
+    );
+    let more = parse(ImportSource::Cronometer, &[(CRON, &iron)]);
+    let r = persist_import(&mut db, ImportSource::Cronometer, ImportMode::Skip, &more).unwrap();
+    assert_eq!(r.differing_skipped, 2);
+    assert_eq!(
+        diary(&db).iter().filter_map(|e| e.calories).sum::<f64>(),
+        170.
+    );
+}
+
+#[test]
+fn legacy_import_keys_preserve_edits_to_meals_and_exercise() {
+    let mfp = parse(
+        ImportSource::Mfp,
+        &[(
+            "Nutrition-Summary.csv",
+            "Date,Meal,Calories\n2026-02-03,Lunch,400\n",
+        )],
+    );
+    let lose = parse(
+        ImportSource::Loseit,
+        &[
+            (
+                "food-logs.csv",
+                "Date,Name,Meal,Quantity,Units,Calories\n02/03/2026,Milk,Lunch,250,g,100\n",
+            ),
+            (
+                "exercise-logs.csv",
+                "Date,Name,Type,Quantity,Units,Calories\n02/03/2026,Walk,Exercise,60,Minutes,300\n",
+            ),
+        ],
+    );
+    let day = "2026-02-03".parse().unwrap();
+    for (src, input, key) in [
+        (ImportSource::Mfp, mfp, "2026-02-03|Lunch"),
+        (ImportSource::Loseit, lose, "2026-02-03|0"),
+    ] {
+        let mut db = Database::open_in_memory().unwrap();
+        let r = persist_import(&mut db, src, ImportMode::Skip, &input).unwrap();
+        db.conn()
+            .execute(
+                "UPDATE import_batches SET file_summary='{}' WHERE id=?1",
+                [&r.batch_id],
+            )
+            .unwrap();
+        db.conn()
+            .execute(
+                "UPDATE diary_entries SET import_external_id=?1 WHERE import_batch_id=?2",
+                [key, &r.batch_id],
+            )
+            .unwrap();
+        assert!(db.rename_daily_meal(day, "Lunch", "Supper").unwrap());
+        if src == ImportSource::Loseit {
+            db.conn().execute("UPDATE activity_entries SET import_external_id='2026-02-03|0' WHERE import_batch_id=?1", [&r.batch_id]).unwrap();
+            let id = db.daily_activities(day)[0].id;
+            db.update_activity(id, "Walk", 250, true).unwrap();
+        }
+        let again = persist_import(&mut db, src, ImportMode::Skip, &input).unwrap();
+        assert_eq!(again.counts.diary_entries, 0);
+        assert_eq!(again.counts.activity_entries, 0);
+        assert_eq!(diary(&db).len(), 1);
+        assert_eq!(diary(&db)[0].meal, "Supper");
+        if src == ImportSource::Loseit {
+            let activities = db.daily_activities(day);
+            assert_eq!(activities.len(), 1);
+            assert_eq!(activities[0].kcal, 250);
+        }
+    }
+}
+
+#[test]
 fn replace_is_per_category_and_date_and_rejects_bad_components() {
     let mut db = Database::open_in_memory().unwrap();
     let mfp = ImportSource::Mfp;

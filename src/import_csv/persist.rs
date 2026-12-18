@@ -42,6 +42,7 @@ pub struct PersistResult {
     pub parsed: PersistCounts,
     pub replaced: PersistCounts,
     pub legacy: Vec<LegacyBatch>,
+    pub differing_skipped: usize,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -151,7 +152,7 @@ pub fn run_import(
     let tx = conn.transaction().context("begin import transaction")?;
     crate::import::sr_legacy::ensure_nutrient_definitions(&tx)?;
     let input = PersistCounts::input(parsed);
-    let (prepared, legacy) = prepare(&tx, parsed, mode)?;
+    let (prepared, legacy, differing_skipped) = prepare(&tx, parsed, mode)?;
     let parsed = &prepared;
 
     let batch_id = Uuid::new_v4().to_string();
@@ -235,6 +236,7 @@ pub fn run_import(
         parsed: input,
         replaced,
         legacy,
+        differing_skipped,
     })
 }
 
@@ -244,8 +246,9 @@ fn prepare(
     tx: &Transaction,
     parsed: &ParsedImport,
     mode: ImportMode,
-) -> Result<(ParsedImport, Vec<LegacyBatch>)> {
+) -> Result<(ParsedImport, Vec<LegacyBatch>, usize)> {
     let mut out = parsed.clone();
+    let mut differing_skipped = 0;
     let src = source_str(parsed.source);
     let mut batches = std::collections::BTreeMap::new();
     let mut stmt = tx.prepare(
@@ -309,12 +312,22 @@ fn prepare(
         }
     }
 
-    // Match v1 rows by date and food, never by their old row number.
+    // A MyFitnessPal summary has a durable date|meal key, even when a
+    // user later moves the row or renames its meal. Other v1 exports only
+    // had row numbers, so match by date, food and portion, preferring the
+    // original meal when the same food occurs more than once.
+    let legacy_key = |date: &str, name: &str, portion: &str, key: &str| {
+        if parsed.source == ImportSource::Mfp {
+            (date.to_owned(), key.to_owned(), String::new())
+        } else {
+            (date.to_owned(), name.to_owned(), portion.to_owned())
+        }
+    };
     // Preserve manually deleted entries. An undone batch can be reimported.
     let mut old = HashMap::<_, Vec<_>>::new();
     if !batches.is_empty() {
         let mut stmt = tx.prepare(
-            "SELECT d.date, f.description, p.description, d.import_batch_id, d.food_id, d.gram_weight, d.meal
+            "SELECT d.date, f.description, p.description, d.import_batch_id, d.food_id, d.gram_weight, d.meal, d.import_external_id
             FROM diary_entries d JOIN foods f ON f.id=d.food_id
             JOIN food_portions p ON p.food_id=f.id
             WHERE d.import_source=?1 AND d.import_external_id IS NOT NULL AND d.import_external_id NOT LIKE 'v2:%'
@@ -329,13 +342,14 @@ fn prepare(
                 r.get::<_, i64>(4)?,
                 r.get::<_, f64>(5)?,
                 r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
             ))
         })? {
-            let (date, name, portion, batch, id, g, meal) = row?;
+            let (date, name, portion, batch, id, g, meal, key) = row?;
             if batches.contains_key(&batch) {
-                old.entry((date, name, portion, legacy_meal(parsed.source, &meal)))
+                old.entry(legacy_key(&date, &name, &portion, &key))
                     .or_default()
-                    .push((batch, id, g));
+                    .push((batch, id, g, meal));
             }
         }
     }
@@ -350,19 +364,30 @@ fn prepare(
     let mut entries = Vec::new();
     let mut read_nutrients =
         tx.prepare("SELECT nutrient_id,amount FROM food_nutrients WHERE food_id=?1")?;
+    let mut existing = tx.prepare(
+        "SELECT f.import_external_id FROM diary_entries d JOIN foods f ON f.id=d.food_id
+         JOIN import_batches b ON b.id=d.import_batch_id
+         WHERE d.import_source=?1 AND d.import_external_id=?2 AND b.deleted_at IS NULL",
+    )?;
     for mut e in out.diary_entries.drain(..) {
         let f = foods
             .get(&e.food_external_id)
             .context("Missing diary food")?;
         let (id, grams) = &snapshots[&e.food_external_id];
-        if let Some((batch, food_id, g)) = old
-            .get_mut(&(
-                e.date.clone(),
-                f.name.clone(),
-                f.serving_description.clone(),
-                legacy_meal(parsed.source, &e.meal),
+        if let Some((batch, food_id, g, _)) = old
+            .get_mut(&legacy_key(
+                &e.date,
+                &f.name,
+                &f.serving_description,
+                &e.external_id,
             ))
-            .and_then(Vec::pop)
+            .and_then(|rows| {
+                if let Some(i) = rows.iter().rposition(|r| r.3 == e.meal) {
+                    Some(rows.swap_remove(i))
+                } else {
+                    rows.pop()
+                }
+            })
         {
             let b = batches.get_mut(&batch).unwrap();
             b.matching_entries += 1;
@@ -381,6 +406,7 @@ fn prepare(
                     .any(|(k, v)| values.get(k).is_none_or(|stored| (stored - v).abs() > 1e-8))
             {
                 b.differing_entries += 1;
+                differing_skipped += usize::from(mode == ImportMode::Skip);
             }
             if mode == ImportMode::Skip {
                 unused.insert(id.clone());
@@ -389,10 +415,24 @@ fn prepare(
         }
         e.food_external_id = id.clone();
         e.gram_weight = *grams;
-        e.external_id = occurrence(
-            &mut occurrences,
-            serde_json::to_string(&(&e.date, &e.meal, id))?,
-        );
+        // Diary identity must survive a changed measurement or added column.
+        // Only the food snapshot includes the nutrient values.
+        let key = if parsed.source == ImportSource::Mfp {
+            serde_json::to_string(&(&e.date, &e.meal))?
+        } else {
+            serde_json::to_string(&(&e.date, &e.meal, &f.name, &f.serving_description))?
+        };
+        e.external_id = occurrence(&mut occurrences, key);
+        if mode == ImportMode::Skip {
+            let snapshot = existing
+                .query_row(params![src, e.external_id], |row| row.get::<_, String>(0))
+                .optional()?;
+            if let Some(previous) = snapshot {
+                differing_skipped += usize::from(previous != *id);
+                unused.insert(id.clone());
+                continue;
+            }
+        }
         used.insert(id.clone());
         entries.push(e);
     }
@@ -424,33 +464,28 @@ fn prepare(
         })? {
             let (date, name, kcal, batch) = row?;
             if batches.contains_key(&batch) {
-                *activities.entry((date, name, kcal)).or_insert(0usize) += 1;
+                activities
+                    .entry((date, name))
+                    .or_insert_with(Vec::new)
+                    .push(kcal);
             }
         }
     }
     out.activity_entries.retain_mut(|a| {
         let old = activities
-            .entry((a.date.clone(), a.name.clone(), a.kcal))
+            .entry((a.date.clone(), a.name.clone()))
             .or_default();
-        if *old > 0 {
-            *old -= 1;
+        if let Some(kcal) = old.pop() {
+            differing_skipped += usize::from(kcal != a.kcal);
             return false;
         }
         a.external_id = occurrence(
             &mut occurrences,
-            serde_json::json!([a.date, a.name, a.kcal, a.duration_min]).to_string(),
+            serde_json::json!(["activity", a.date, a.name]).to_string(),
         );
         true
     });
-    Ok((out, batches.into_values().collect()))
-}
-
-fn legacy_meal(source: ImportSource, meal: &str) -> String {
-    if source == ImportSource::Cronometer {
-        String::new()
-    } else {
-        meal.to_owned()
-    }
+    Ok((out, batches.into_values().collect(), differing_skipped))
 }
 
 fn valid_date(date: &str) -> bool {
