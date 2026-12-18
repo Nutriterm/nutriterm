@@ -1963,12 +1963,16 @@ impl Database {
                     let prot_per100: Option<f64> = row.get(10)?;
                     let carb_per100: Option<f64> = row.get(11)?;
                     let fat_per100: Option<f64> = row.get(12)?;
+                    let id: i64 = row.get(0)?;
+                    let date = row.get::<_, String>(1)?.parse().map_err(|_| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            1, rusqlite::types::Type::Text,
+                            format!("Diary entry #{id} has an invalid date. Back up the diary and compare the original export with import-data --dry-run before deleting and re-entering this entry.").into()
+                        )
+                    })?;
                     Ok(DiaryEntry {
-                        id: row.get(0)?,
-                        date: row
-                            .get::<_, String>(1)?
-                            .parse()
-                            .map_err(|_| rusqlite::Error::InvalidQuery)?,
+                        id,
+                        date,
                         meal: row.get(2)?,
                         food_id: row.get(3)?,
                         food_name: row.get(4)?,

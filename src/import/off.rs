@@ -194,31 +194,35 @@ pub fn import_from_file(conn: &Connection, path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Try to extract gram weight from a serving size string like "30g", "100 g", "1 cup (240ml)"
-fn parse_serving_grams(s: &str) -> Option<f64> {
+/// Scan for a numeric gram token, not the first letter g in a label.
+pub(crate) fn parse_serving_grams(s: &str) -> Option<f64> {
     let s = s.trim().to_lowercase();
-
-    // Try "Ng" or "N g" pattern
-    if let Some(pos) = s.find('g') {
-        let before = s[..pos].trim();
-        // Make sure the 'g' is not part of a longer unit
-        let after = &s[pos + 1..];
-        if after.is_empty() || after.starts_with(' ') || after.starts_with(')') {
-            if let Ok(val) = before.parse::<f64>() {
-                return Some(val);
-            }
-            // Try last number before 'g': "1 cup (30g)" → find "30"
-            if let Some((i, c)) = before
-                .char_indices()
-                .rfind(|&(_, c)| !c.is_ascii_digit() && c != '.')
-            {
-                if let Ok(val) = before[i + c.len_utf8()..].parse::<f64>() {
-                    return Some(val);
-                }
+    for (i, _) in s.match_indices('g') {
+        let suffix = &s[i..];
+        if !["grams", "gram", "g"].iter().any(|unit| {
+            suffix
+                .strip_prefix(unit)
+                .is_some_and(|rest| !rest.starts_with(char::is_alphanumeric))
+        }) {
+            continue;
+        }
+        let before = s[..i].trim_end();
+        let start = before
+            .char_indices()
+            .rev()
+            .find_map(|(index, c)| {
+                (!c.is_ascii_digit() && c != '.' && c != ',').then_some(index + c.len_utf8())
+            })
+            .unwrap_or(0);
+        if before[..start].ends_with(['-', '/']) {
+            continue;
+        }
+        if let Ok(grams) = before[start..].replace(',', ".").parse::<f64>() {
+            if grams.is_finite() && grams > 0.0 {
+                return Some(grams);
             }
         }
     }
-
     None
 }
 
@@ -232,6 +236,10 @@ mod tests {
         assert_eq!(parse_serving_grams("100 g"), Some(100.0));
         assert_eq!(parse_serving_grams("1 cup (30g)"), Some(30.0));
         assert_eq!(parse_serving_grams("1 cup (240ml)"), None);
+        assert_eq!(parse_serving_grams("1 granola bar (40 g)"), Some(40.0));
+        assert_eq!(parse_serving_grams("1 bag (30 g)"), Some(30.0));
+        assert_eq!(parse_serving_grams("12,5 g"), Some(12.5));
+        assert_eq!(parse_serving_grams("25 mg"), None);
     }
 
     #[test]

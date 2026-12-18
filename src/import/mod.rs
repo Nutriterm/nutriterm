@@ -68,7 +68,7 @@ fn catalog_names(conn: &Connection) -> Result<HashSet<String>> {
 pub(crate) fn build_dedup_index(conn: &Connection) -> HashMap<(String, String), i64> {
     let mut map = HashMap::new();
     let mut stmt = conn
-        .prepare("SELECT id, LOWER(description), LOWER(COALESCE(brand, '')) FROM foods")
+        .prepare("SELECT id, LOWER(description), LOWER(COALESCE(brand, '')) FROM foods WHERE deleted_at IS NULL AND is_custom = 0")
         .unwrap();
     let rows = stmt
         .query_map([], |row| {

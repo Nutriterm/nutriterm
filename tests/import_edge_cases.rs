@@ -74,16 +74,15 @@ not-a-date,\"BadDate\",X,Lunch,1.0,Each,100,0,0,0,0,0,0,0,0,0
 13/45/2026,\"BadComponents\",X,Lunch,1.0,Each,100,0,0,0,0,0,0,0,0,0
 ";
     let parsed = loseit::parse(one("food-logs.csv", csv));
-    // Tombstoned rows skipped; bad dates skipped; only 'Good' + the
-    // out-of-range '13/45/2026' (which our parser still formats as
-    // "2026-13-45") survive — that's a real-world choice: we trust
-    // the source date format and let downstream catch absurdities.
+    // Invalid dates stay out of the preview and prevent writing this batch.
+    assert_eq!(parsed.errors.len(), 2);
     let names: Vec<&str> = parsed
         .custom_foods
         .iter()
         .map(|f| f.name.as_str())
         .collect();
     assert!(names.contains(&"Good"));
+    assert!(!names.contains(&"BadComponents"));
     assert!(!names.contains(&"Tombstoned"));
     assert!(!names.contains(&"AlsoDeleted"));
     assert!(!names.contains(&"BadDate")); // 'not-a-date' has no '/' → None

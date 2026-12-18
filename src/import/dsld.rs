@@ -59,20 +59,31 @@ fn ingredient_group_to_nutrient_id(group: &str) -> Option<i64> {
     }
 }
 
-/// Convert IU amounts to the base unit expected by each USDA nutrient.
-/// For non-IU units (mg, mcg, g) we pass through as-is, since DSLD
-/// supplement labels generally use the same unit USDA stores.
-fn convert_iu(amount: f64, unit: &str, nutrient_id: i64) -> f64 {
-    if unit.eq_ignore_ascii_case("iu") {
+/// Normalize the label amount into the unit defined by the catalog.
+fn convert_quantity(amount: f64, unit: &str, nutrient_id: i64, target: &str) -> Result<f64> {
+    fn micrograms(unit: &str) -> Result<f64> {
+        match unit.trim().to_lowercase().as_str() {
+            "g" => Ok(1_000_000.0),
+            "mg" => Ok(1_000.0),
+            "mcg" | "ug" | "µg" | "μg" | "mcg rae" => Ok(1.0),
+            _ => anyhow::bail!("Unsupported nutrient unit {unit:?}"),
+        }
+    }
+    let converted = if unit.trim().eq_ignore_ascii_case("iu") {
         match nutrient_id {
-            1106 => amount * 0.3,   // Vitamin A: 1 IU retinol = 0.3 mcg RAE
-            1114 => amount * 0.025, // Vitamin D: 1 IU = 0.025 mcg
-            1109 => amount * 0.67,  // Vitamin E: 1 IU d-alpha-tocopherol = 0.67 mg AT
-            _ => amount,
+            1106 => amount * 0.3,   // Vitamin A, mcg RAE
+            1114 => amount * 0.025, // Vitamin D, mcg
+            1109 => amount * 0.67,  // Vitamin E, mg AT
+            _ => anyhow::bail!("Unsupported IU conversion for nutrient {nutrient_id}"),
         }
     } else {
-        amount
-    }
+        amount * (micrograms(unit)? / micrograms(target)?)
+    };
+    anyhow::ensure!(
+        converted.is_finite() && converted >= 0.0,
+        "Invalid nutrient amount"
+    );
+    Ok(converted)
 }
 
 /// Parse a JSON string into a `serde_json::Value`.
@@ -395,13 +406,16 @@ pub fn import_from_cache(conn: &Connection, cache_path: &Path) -> Result<()> {
     let now = chrono::Local::now().to_rfc3339();
     tx.execute(
         "INSERT OR IGNORE INTO food_sources (code, name, version, imported_at) VALUES (?1, ?2, ?3, ?4)",
-        params!["dsld", "NIH DSLD Supplements", "2024", now],
+        params!["dsld", "NIH DSLD Supplements", "2024-units-v2", now],
     )?;
-    let source_id: i64 = tx.query_row(
-        "SELECT id FROM food_sources WHERE code = 'dsld'",
+    let (source_id, version): (i64, String) = tx.query_row(
+        "SELECT id, version FROM food_sources WHERE code = 'dsld'",
         [],
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
+    if version == "2024" {
+        eprintln!("Earlier DSLD imports may have incorrect nutrient units. Compare each original label before using a previously imported supplement. Existing values have been preserved.");
+    }
 
     let mut dedup = build_dedup_index(&tx);
 
@@ -416,7 +430,8 @@ pub fn import_from_cache(conn: &Connection, cache_path: &Path) -> Result<()> {
     let mut count: u64 = 0;
     let mut skipped: u64 = 0;
 
-    for label in &labels {
+    let mut units = tx.prepare("SELECT unit FROM nutrients WHERE id = ?1")?;
+    for (index, label) in labels.iter().enumerate() {
         let name = label["fullName"].as_str().unwrap_or("").trim();
         if name.is_empty() {
             skipped += 1;
@@ -461,8 +476,18 @@ pub fn import_from_cache(conn: &Connection, cache_path: &Path) -> Result<()> {
                     if let Some(qty_arr) = row["quantity"].as_array() {
                         if let Some(qty) = qty_arr.first() {
                             if let Some(amount) = qty["quantity"].as_f64() {
-                                let unit = qty["unit"].as_str().unwrap_or("mg");
-                                let converted = convert_iu(amount, unit, nutrient_id);
+                                let unit = qty["unit"].as_str().unwrap_or("");
+                                let target: String =
+                                    units.query_row([nutrient_id], |r| r.get(0))?;
+                                let converted =
+                                    convert_quantity(amount, unit, nutrient_id, &target)
+                                        .with_context(|| {
+                                            format!(
+                                                "{} label {} ({dsld_id}), {group}",
+                                                cache_path.display(),
+                                                index + 1
+                                            )
+                                        })?;
                                 nutrients.push((nutrient_id, converted));
                             }
                         }
@@ -498,6 +523,7 @@ pub fn import_from_cache(conn: &Connection, cache_path: &Path) -> Result<()> {
 
     drop(food_stmt);
     drop(nutrient_stmt);
+    drop(units);
     rebuild_fts(&tx)?;
     tx.commit()?;
 

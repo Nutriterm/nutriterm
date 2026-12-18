@@ -747,7 +747,15 @@ fn imported_custom_foods_keep_their_nutrients() {
     );
     persist_import(&mut db, ImportSource::Cronometer, ImportMode::Skip, &parsed).unwrap();
 
-    let id = imported_food_ids(&db)["diary|Chicken Breast, Cooked|100.00 g"];
+    let id: i64 = db
+        .conn()
+        .query_row(
+            "SELECT id FROM foods
+             WHERE description = 'Chicken Breast, Cooked' AND import_source = 'cronometer'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
     let amount = |nid: i64| -> Option<f64> {
         db.conn()
             .query_row(

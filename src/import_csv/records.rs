@@ -1,0 +1,231 @@
+//! Decode each file once. Header validation and value lookup must use
+//! the same trimmed names. Preserve file and physical line for errors.
+use super::{headers, ImportSource, ParsedImport, SkippedFile, Warning};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+pub(super) type Row = HashMap<String, String>;
+pub(super) type Rows = Vec<Row>;
+
+/// Two products can share a display name and serving description.
+/// Preserve both sets of measurements while matching rows to foods.
+pub(super) fn intern_food(
+    foods: &mut HashMap<String, super::ParsedCustomFood>,
+    mut food: super::ParsedCustomFood,
+) -> String {
+    if foods.get(&food.external_id).is_some_and(|old| {
+        old.nutrients != food.nutrients
+            || old.name != food.name
+            || old.serving_description != food.serving_description
+    }) {
+        food.external_id =
+            serde_json::json!([food.name, food.serving_description, food.nutrients]).to_string();
+    }
+    let key = food.external_id.clone();
+    foods.entry(key.clone()).or_insert(food);
+    key
+}
+
+fn date(value: &str, loseit: bool) -> Option<String> {
+    let iso = chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d").ok();
+    if let Some(day) = iso.filter(|day| day.to_string() == value) {
+        return Some(day.to_string());
+    }
+    // Lose It! explicitly uses month/day/year. Never guess this order
+    // for a slash-separated date from another exporter.
+    if loseit && value.rsplit('/').next().is_some_and(|y| y.len() == 4) {
+        return chrono::NaiveDate::parse_from_str(value, "%m/%d/%Y")
+            .ok()
+            .map(|day| day.to_string());
+    }
+    None
+}
+
+fn validate_row(
+    row: &mut Row,
+    spec: &str,
+    required: &[&str],
+    numeric: &HashSet<&str>,
+) -> Result<(), String> {
+    for &key in required {
+        if row.get(key).is_none_or(|v| v.is_empty()) {
+            return Err(format!("Missing {key}"));
+        }
+    }
+    let loseit = spec.starts_with("loseit:");
+    for col in ["Date", "Day"] {
+        if let Some(raw) = row.get_mut(col) {
+            *raw = date(raw, loseit).ok_or_else(|| {
+                format!("Invalid {col}. Use a real calendar date in YYYY-MM-DD format.")
+            })?;
+        }
+    }
+    if spec == "cronometer:biometric" {
+        let unit = row["Unit"].to_lowercase();
+        match row["Metric"].as_str() {
+            "Weight" if !matches!(unit.as_str(), "kg" | "lb" | "lbs") => {
+                return Err("Unknown weight unit".into())
+            }
+            "Body Fat" if unit != "%" => return Err("Expected body fat in percent".into()),
+            _ => {}
+        }
+    }
+    for (key, raw) in row.iter_mut() {
+        if raw.is_empty()
+            || !(numeric.contains(key.as_str())
+                || matches!(
+                    key.as_str(),
+                    "Weight"
+                        | "Minutes"
+                        | "Calories Burned"
+                        | "Exercise Calories"
+                        | "Exercise Minutes"
+                        | "Calories"
+                )
+                || (key == "Amount" && spec == "cronometer:biometric"))
+        {
+            continue;
+        }
+        if loseit && raw.contains(',') {
+            let whole = raw.split('.').next().unwrap_or_default();
+            if !whole
+                .split(',')
+                .skip(1)
+                .all(|s| s.len() == 3 && s.chars().all(|c| c.is_ascii_digit()))
+            {
+                return Err(format!("Ambiguous number in {key}"));
+            }
+            *raw = raw.replace(',', "");
+        }
+        if !raw.parse::<f64>().is_ok_and(f64::is_finite) {
+            return Err(format!("Invalid number in {key}"));
+        }
+    }
+    if spec == "loseit:food_logs"
+        && matches!(row["Units"].to_lowercase().as_str(), "g" | "gram" | "grams")
+        && !row["Quantity"]
+            .parse::<f64>()
+            .is_ok_and(|v| v.is_finite() && v > 0.0)
+    {
+        return Err("Invalid gram quantity".into());
+    }
+    if spec == "cronometer:food_recipe" {
+        let amount = row["Amount"].to_lowercase();
+        if amount.ends_with(" g") && crate::import::off::parse_serving_grams(&amount).is_none() {
+            return Err("Invalid gram quantity".into());
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn read(
+    result: &mut ParsedImport,
+    files: HashMap<String, String>,
+    classify: impl Fn(&str) -> Option<&'static str>,
+) -> HashMap<&'static str, Rows> {
+    let mut groups = HashMap::<_, Rows>::new();
+    let nutrients = match result.source {
+        ImportSource::Cronometer => super::nutrients::cronometer_column_to_nid(),
+        ImportSource::Mfp => super::nutrients::mfp_column_to_nid(),
+        ImportSource::Loseit => super::loseit::loseit_column_to_nid(),
+    };
+    let numeric: HashSet<_> = nutrients.into_keys().collect();
+    for (name, csv) in BTreeMap::from_iter(files) {
+        let Some(spec) = classify(&name.to_lowercase()) else {
+            result.files_skipped.push(SkippedFile {
+                file: name,
+                reason: "unknown_file".into(),
+            });
+            continue;
+        };
+        if spec == "computed_locally" {
+            result.files_skipped.push(SkippedFile {
+                file: name,
+                reason: spec.into(),
+            });
+            continue;
+        }
+        let mut rdr = csv::ReaderBuilder::new()
+            .trim(csv::Trim::All)
+            .from_reader(csv.as_bytes());
+        let error = |row, message| Warning {
+            file: name.clone(),
+            row,
+            message,
+        };
+        let names: Vec<_> = match rdr.headers() {
+            Ok(h) => h.iter().map(str::to_owned).collect(),
+            Err(e) => {
+                result.errors.push(error(1, e.to_string()));
+                continue;
+            }
+        };
+        if !headers::validate_columns(result, &name, &names, spec) {
+            continue;
+        }
+        if names.iter().collect::<HashSet<_>>().len() != names.len() {
+            result.errors.push(error(1, "Duplicate columns".into()));
+            continue;
+        }
+        if result.source == ImportSource::Cronometer {
+            let vitamin_d: Vec<_> = names
+                .iter()
+                .filter(|n| n.starts_with("Vitamin D ("))
+                .collect();
+            if vitamin_d.len() > 1 || vitamin_d.iter().any(|n| !numeric.contains(n.as_str())) {
+                result
+                    .errors
+                    .push(error(1, "Ambiguous or unsupported vitamin D units".into()));
+                continue;
+            }
+        }
+        let (required, _) = headers::header_spec(spec).expect("known import format");
+        let rows = groups.entry(spec).or_default();
+        for record in rdr.records() {
+            let record = match record {
+                Err(e) => {
+                    let line = e.position().map_or(0, |p| p.line() as usize);
+                    result.errors.push(error(line, e.to_string()));
+                    continue;
+                }
+                Ok(r) => r,
+            };
+            let line = record.position().map_or(0, |p| p.line() as usize);
+            let mut row: Row = names
+                .iter()
+                .cloned()
+                .zip(record.iter().map(str::to_owned))
+                .collect();
+            if result.source == ImportSource::Loseit
+                && row
+                    .get("Deleted")
+                    .is_some_and(|s| s.eq_ignore_ascii_case("true") || s == "1")
+            {
+                continue;
+            }
+            if let Err(message) = validate_row(&mut row, spec, &required, &numeric) {
+                result.errors.push(error(line, message));
+                continue;
+            }
+            if spec == "cronometer:biometric"
+                && !matches!(row["Metric"].as_str(), "Weight" | "Body Fat")
+            {
+                result.warnings.push(error(
+                    line,
+                    format!("Skipped unsupported metric: {}", row["Metric"]),
+                ));
+                continue;
+            }
+            rows.push(row);
+        }
+        result.files_processed.push(name);
+    }
+    groups
+}
+
+pub(super) fn append_note(notes: &mut BTreeMap<String, String>, date: String, note: String) {
+    let text = notes.entry(date).or_default();
+    if !text.is_empty() {
+        text.push('\n');
+    }
+    text.push_str(&note);
+}

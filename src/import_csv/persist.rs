@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use chrono::Utc;
 use rusqlite::{params, OptionalExtension, Transaction};
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 use super::types::{ImportSource, ParsedCustomFood, ParsedImport};
@@ -23,7 +24,7 @@ impl ImportMode {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct PersistCounts {
     pub custom_foods: usize,
     pub diary_entries: usize,
@@ -38,6 +39,31 @@ pub struct PersistCounts {
 pub struct PersistResult {
     pub batch_id: String,
     pub counts: PersistCounts,
+    pub parsed: PersistCounts,
+    pub replaced: PersistCounts,
+    pub legacy: Vec<LegacyBatch>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct LegacyBatch {
+    pub id: String,
+    pub malformed_dates: usize,
+    pub matching_entries: usize,
+    pub differing_entries: usize,
+}
+
+impl PersistCounts {
+    fn input(p: &ParsedImport) -> Self {
+        Self {
+            custom_foods: p.custom_foods.len(),
+            diary_entries: p.diary_entries.len(),
+            daily_meals: p.daily_meals.len(),
+            weight_log: p.weight_log.len(),
+            body_fat_log: p.body_fat_log.len(),
+            activity_entries: p.activity_entries.len(),
+            daily_notes: p.daily_notes.len(),
+        }
+    }
 }
 
 pub fn imported_food_id(source: &str, external_id: &str) -> i64 {
@@ -87,11 +113,46 @@ pub fn persist_import(
     mode: ImportMode,
     parsed: &ParsedImport,
 ) -> Result<PersistResult> {
-    // Imported foods carry their macros even in a database that never
-    // loaded the USDA nutrient definitions.
-    db.ensure_core_macro_nutrients()?;
+    run_import(db, source, mode, parsed, false)
+}
+
+pub fn run_import(
+    db: &mut Database,
+    source: ImportSource,
+    mode: ImportMode,
+    parsed: &ParsedImport,
+    dry_run: bool,
+) -> Result<PersistResult> {
+    if let Some(w) = parsed
+        .errors
+        .first()
+        .or_else(|| parsed.warnings.iter().find(|w| w.row == 0))
+    {
+        anyhow::bail!(
+            "{}:{} — {} No records imported.",
+            w.file,
+            w.row.max(1),
+            w.message
+        );
+    }
+    if let Some(s) = parsed
+        .files_skipped
+        .iter()
+        .find(|s| s.reason != "computed_locally")
+    {
+        anyhow::bail!(
+            "{}: {}. Put only supported export files in this directory.",
+            s.file,
+            s.reason
+        );
+    }
+    anyhow::ensure!(parsed.source == source, "Unexpected import source");
     let conn = db.conn_mut();
     let tx = conn.transaction().context("begin import transaction")?;
+    crate::import::sr_legacy::ensure_nutrient_definitions(&tx)?;
+    let input = PersistCounts::input(parsed);
+    let (prepared, legacy) = prepare(&tx, parsed, mode)?;
+    let parsed = &prepared;
 
     let batch_id = Uuid::new_v4().to_string();
     let now = Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
@@ -103,13 +164,18 @@ pub fn persist_import(
     )
     .context("open import_batches row")?;
 
-    if mode == ImportMode::Replace {
-        delete_existing_imports(&tx, source, parsed)?;
-    }
+    let replaced = if mode == ImportMode::Replace {
+        delete_existing_imports(&tx, source, parsed)?
+    } else {
+        PersistCounts::default()
+    };
 
     let counts = match write_all(&tx, &batch_id, source, mode, parsed) {
         Ok(c) => c,
         Err(e) => {
+            if dry_run {
+                return Err(e);
+            }
             // Mark the batch failed before bubbling up. The rollback
             // below would normally undo the batch row too — write the
             // failure status outside the transaction so it persists.
@@ -127,6 +193,10 @@ pub fn persist_import(
     };
 
     let summary_json = serde_json::json!({
+        "format_version": 2,
+        "parsed": input,
+        "replaced": replaced,
+        "unknown_headers": parsed.unknown_headers,
         "counts": {
             "custom_foods":     counts.custom_foods,
             "diary_entries":    counts.diary_entries,
@@ -154,87 +224,312 @@ pub fn persist_import(
         ],
     )?;
 
-    tx.commit().context("commit import transaction")?;
-    Ok(PersistResult { batch_id, counts })
+    if dry_run {
+        tx.rollback()?;
+    } else {
+        tx.commit().context("commit import transaction")?;
+    }
+    Ok(PersistResult {
+        batch_id,
+        counts,
+        parsed: input,
+        replaced,
+        legacy,
+    })
+}
+
+/// Old batches lack source-unit metadata. Compare only what can be
+/// inferred from the original export, never rescale stored values.
+fn prepare(
+    tx: &Transaction,
+    parsed: &ParsedImport,
+    mode: ImportMode,
+) -> Result<(ParsedImport, Vec<LegacyBatch>)> {
+    let mut out = parsed.clone();
+    let src = source_str(parsed.source);
+    let mut batches = std::collections::BTreeMap::new();
+    let mut stmt = tx.prepare(
+        "SELECT id FROM import_batches WHERE source=?1 AND status='success'
+        AND deleted_at IS NULL AND json_extract(file_summary,'$.format_version') IS NULL",
+    )?;
+    for row in stmt.query_map([src], |r| r.get::<_, String>(0))? {
+        let id = row?;
+        batches.insert(
+            id.clone(),
+            LegacyBatch {
+                id,
+                malformed_dates: 0,
+                matching_entries: 0,
+                differing_entries: 0,
+            },
+        );
+    }
+    if !batches.is_empty() {
+        for table in [
+            "diary_entries",
+            "activity_entries",
+            "weight_log",
+            "body_fat_log",
+            "daily_notes",
+            "daily_meals",
+        ] {
+            let mut stmt = tx.prepare(&format!("SELECT import_batch_id,date FROM {table} WHERE import_source=?1 AND deleted_at IS NULL"))?;
+            for row in stmt.query_map([src], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })? {
+                let (batch, date) = row?;
+                if let Some(b) = batches.get_mut(&batch) {
+                    if !valid_date(&date) {
+                        b.malformed_dates += 1;
+                    }
+                }
+            }
+        }
+    }
+    // A diary label records the measurements at the time of logging.
+    // A custom-food or recipe export already has a stable source ID.
+    let mut snapshots = HashMap::new();
+    for f in &mut out.custom_foods {
+        let grams = serving_grams(f);
+        let id =
+            if f.external_id.starts_with("food_export|") || f.external_id.starts_with("recipe|") {
+                f.external_id.clone()
+            } else {
+                format!(
+                    "v2:{}",
+                    serde_json::to_string(&(&f.name, &f.serving_description, &f.nutrients))?
+                )
+            };
+        let old = std::mem::replace(&mut f.external_id, id.clone());
+        if let Some(existing) = snapshots.insert(old, (id, grams)) {
+            anyhow::ensure!(
+                existing.0 == f.external_id,
+                "Conflicting versions of the same custom food in this export"
+            );
+        }
+    }
+
+    // Match v1 rows by date and food, never by their old row number.
+    // Preserve manually deleted entries. An undone batch can be reimported.
+    let mut old = HashMap::<_, Vec<_>>::new();
+    if !batches.is_empty() {
+        let mut stmt = tx.prepare(
+            "SELECT d.date, f.description, p.description, d.import_batch_id, d.food_id, d.gram_weight, d.meal
+            FROM diary_entries d JOIN foods f ON f.id=d.food_id
+            JOIN food_portions p ON p.food_id=f.id
+            WHERE d.import_source=?1 AND d.import_external_id IS NOT NULL AND d.import_external_id NOT LIKE 'v2:%'
+            ORDER BY d.id DESC",
+        )?;
+        for row in stmt.query_map([src], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, f64>(5)?,
+                r.get::<_, String>(6)?,
+            ))
+        })? {
+            let (date, name, portion, batch, id, g, meal) = row?;
+            if batches.contains_key(&batch) {
+                old.entry((date, name, portion, legacy_meal(parsed.source, &meal)))
+                    .or_default()
+                    .push((batch, id, g));
+            }
+        }
+    }
+    let foods: HashMap<_, _> = parsed
+        .custom_foods
+        .iter()
+        .map(|f| (&f.external_id, f))
+        .collect();
+    let mut occurrences = HashMap::new();
+    let mut unused = HashSet::new();
+    let mut used = HashSet::new();
+    let mut entries = Vec::new();
+    let mut read_nutrients =
+        tx.prepare("SELECT nutrient_id,amount FROM food_nutrients WHERE food_id=?1")?;
+    for mut e in out.diary_entries.drain(..) {
+        let f = foods
+            .get(&e.food_external_id)
+            .context("Missing diary food")?;
+        let (id, grams) = &snapshots[&e.food_external_id];
+        if let Some((batch, food_id, g)) = old
+            .get_mut(&(
+                e.date.clone(),
+                f.name.clone(),
+                f.serving_description.clone(),
+                legacy_meal(parsed.source, &e.meal),
+            ))
+            .and_then(Vec::pop)
+        {
+            let b = batches.get_mut(&batch).unwrap();
+            b.matching_entries += 1;
+            let values = read_nutrients
+                .query_map([food_id], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?.to_string(),
+                        r.get::<_, f64>(1)? * g / 100.0,
+                    ))
+                })?
+                .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+            if (g - grams).abs() > 1e-8
+                || values.len() != f.nutrients.len()
+                || f.nutrients
+                    .iter()
+                    .any(|(k, v)| values.get(k).is_none_or(|stored| (stored - v).abs() > 1e-8))
+            {
+                b.differing_entries += 1;
+            }
+            if mode == ImportMode::Skip {
+                unused.insert(id.clone());
+                continue;
+            }
+        }
+        e.food_external_id = id.clone();
+        e.gram_weight = *grams;
+        e.external_id = occurrence(
+            &mut occurrences,
+            serde_json::to_string(&(&e.date, &e.meal, id))?,
+        );
+        used.insert(id.clone());
+        entries.push(e);
+    }
+    out.diary_entries = entries;
+    out.custom_foods
+        .retain(|f| !unused.contains(&f.external_id) || used.contains(&f.external_id));
+    if !unused.is_empty() {
+        let active: HashSet<_> = out
+            .diary_entries
+            .iter()
+            .map(|e| (&e.date, &e.meal))
+            .collect();
+        out.daily_meals
+            .retain(|m| active.contains(&(&m.date, &m.meal_name)));
+    }
+    let mut activities = HashMap::new();
+    if mode == ImportMode::Skip && !batches.is_empty() {
+        let mut stmt = tx.prepare(
+            "SELECT date,name,kcal,import_batch_id FROM activity_entries WHERE import_source=?1
+            AND import_external_id IS NOT NULL AND import_external_id NOT LIKE 'v2:%'",
+        )?;
+        for row in stmt.query_map([src], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })? {
+            let (date, name, kcal, batch) = row?;
+            if batches.contains_key(&batch) {
+                *activities.entry((date, name, kcal)).or_insert(0usize) += 1;
+            }
+        }
+    }
+    out.activity_entries.retain_mut(|a| {
+        let old = activities
+            .entry((a.date.clone(), a.name.clone(), a.kcal))
+            .or_default();
+        if *old > 0 {
+            *old -= 1;
+            return false;
+        }
+        a.external_id = occurrence(
+            &mut occurrences,
+            serde_json::json!([a.date, a.name, a.kcal, a.duration_min]).to_string(),
+        );
+        true
+    });
+    Ok((out, batches.into_values().collect()))
+}
+
+fn legacy_meal(source: ImportSource, meal: &str) -> String {
+    if source == ImportSource::Cronometer {
+        String::new()
+    } else {
+        meal.to_owned()
+    }
+}
+
+fn valid_date(date: &str) -> bool {
+    date.parse::<chrono::NaiveDate>()
+        .is_ok_and(|d| d.to_string() == date)
+}
+
+fn occurrence(counters: &mut HashMap<String, usize>, key: String) -> String {
+    let n = counters.entry(key.clone()).or_default();
+    *n += 1;
+    format!("v2:{key}:{n}")
+}
+
+fn serving_grams(food: &ParsedCustomFood) -> f64 {
+    crate::import::off::parse_serving_grams(&food.serving_description).unwrap_or(100.0)
 }
 
 fn delete_existing_imports(
     tx: &Transaction,
     source: ImportSource,
     parsed: &ParsedImport,
-) -> Result<()> {
+) -> Result<PersistCounts> {
     let src = source_str(source);
-    let mut dates: Vec<&str> = Vec::new();
-    for r in &parsed.diary_entries {
-        dates.push(&r.date);
-    }
-    for r in &parsed.weight_log {
-        dates.push(&r.date);
-    }
-    for r in &parsed.body_fat_log {
-        dates.push(&r.date);
-    }
-    for r in &parsed.activity_entries {
-        dates.push(&r.date);
-    }
-    for r in &parsed.daily_notes {
-        dates.push(&r.date);
-    }
-    for r in &parsed.daily_meals {
-        dates.push(&r.date);
-    }
-
-    dates.sort();
-    let (Some(start), Some(end)) = (dates.first().copied(), dates.last().copied()) else {
-        return Ok(());
-    };
-    // The foods the displaced diary rows use, read before they go.
+    let mut counts = PersistCounts::default();
+    // Only replace categories and dates explicitly present. A gap in
+    // two separate exports is not a request to remove intervening days.
+    let dates = |dates: Vec<&String>| serde_json::to_string(&dates);
+    let diary = dates(parsed.diary_entries.iter().map(|v| &v.date).collect())?;
     let swept_foods: Vec<i64> = {
         let mut stmt = tx.prepare(
             "SELECT DISTINCT food_id FROM diary_entries
-              WHERE import_source = ?1 AND date BETWEEN ?2 AND ?3
+              WHERE import_source = ?1 AND date IN (SELECT value FROM json_each(?2))
                 AND deleted_at IS NULL",
         )?;
         let ids = stmt
-            .query_map(params![src, start, end], |row| row.get(0))?
+            .query_map(params![src, diary], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         ids
     };
-    for table in [
-        "diary_entries",
-        "weight_log",
-        "body_fat_log",
-        "activity_entries",
-        "daily_notes",
-    ] {
+    let retire = |table: &str, dates: &str| {
         tx.execute(
             &format!(
-                "UPDATE {t} SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-                  WHERE import_source = ?1
-                    AND date BETWEEN ?2 AND ?3
-                    AND deleted_at IS NULL",
-                t = table
+                "UPDATE {table} SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                  WHERE import_source = ?1 AND date IN (SELECT value FROM json_each(?2))
+                    AND deleted_at IS NULL"
             ),
-            params![src, start, end],
-        )?;
-    }
-    // A meal slot someone still logs into (by hand, or from another
-    // source) stays.
-    tx.execute(
+            params![src, dates],
+        )
+    };
+    counts.diary_entries = retire("diary_entries", &diary)?;
+    counts.weight_log = retire(
+        "weight_log",
+        &dates(parsed.weight_log.iter().map(|v| &v.date).collect())?,
+    )?;
+    counts.body_fat_log = retire(
+        "body_fat_log",
+        &dates(parsed.body_fat_log.iter().map(|v| &v.date).collect())?,
+    )?;
+    counts.activity_entries = retire(
+        "activity_entries",
+        &dates(parsed.activity_entries.iter().map(|v| &v.date).collect())?,
+    )?;
+    counts.daily_notes = retire(
+        "daily_notes",
+        &dates(parsed.daily_notes.iter().map(|v| &v.date).collect())?,
+    )?;
+    counts.daily_meals = tx.execute(
         "UPDATE daily_meals SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-          WHERE import_source = ?1
-            AND date BETWEEN ?2 AND ?3
+          WHERE import_source = ?1 AND date IN (SELECT value FROM json_each(?2))
             AND deleted_at IS NULL
             AND NOT EXISTS (
               SELECT 1 FROM diary_entries d
                WHERE d.date = daily_meals.date AND d.meal = daily_meals.meal_name
                  AND d.deleted_at IS NULL
             )",
-        params![src, start, end],
+        params![src, diary],
     )?;
-
     for food_id in swept_foods {
-        tx.execute(
+        counts.custom_foods += tx.execute(
             "UPDATE foods SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
               WHERE id = ?1 AND import_source = ?2 AND deleted_at IS NULL
                 AND NOT EXISTS (
@@ -244,26 +539,25 @@ fn delete_existing_imports(
             params![food_id, src],
         )?;
     }
-    Ok(())
+    Ok(counts)
 }
 
 fn write_food_details(tx: &Transaction, food_id: i64, food: &ParsedCustomFood) -> Result<()> {
+    let grams = serving_grams(food);
     tx.execute(
         "DELETE FROM food_nutrients WHERE food_id = ?1",
         params![food_id],
     )?;
     for (nid, amount) in &food.nutrients {
-        let Ok(nid) = nid.parse::<i64>() else {
-            continue;
-        };
-        // Only nutrients this database defines: the foreign key on
-        // food_nutrients.nutrient_id refuses the rest, as in the
-        // catalog cache. The core macros are always defined.
+        let nid = nid.parse::<i64>().context("Invalid nutrient ID")?;
+        let per_100g = amount * (100.0 / grams);
+        anyhow::ensure!(per_100g.is_finite(), "Invalid nutrient amount");
         tx.execute(
             "INSERT OR REPLACE INTO food_nutrients (food_id, nutrient_id, amount)
-             SELECT ?1, id, ?3 FROM nutrients WHERE id = ?2",
-            params![food_id, nid, amount],
-        )?;
+             VALUES (?1, ?2, ?3)",
+            params![food_id, nid, per_100g],
+        )
+        .with_context(|| format!("Could not store nutrient {nid}"))?;
     }
 
     let serving = match food.serving_description.trim() {
@@ -276,8 +570,8 @@ fn write_food_details(tx: &Transaction, food_id: i64, food: &ParsedCustomFood) -
     )?;
     tx.execute(
         "INSERT INTO food_portions (food_id, amount, unit, gram_weight, description)
-         VALUES (?1, 1, ?2, 100, ?2)",
-        params![food_id, serving],
+         VALUES (?1, 1, ?2, ?3, ?2)",
+        params![food_id, serving, grams],
     )?;
 
     let _ = tx.execute("DELETE FROM foods_fts WHERE rowid = ?1", params![food_id]);

@@ -353,7 +353,7 @@ enum Command {
     },
 
     // ── Bulk import (Cronometer / MFP) ───────────────────────────────
-    /// Import a Cronometer or MyFitnessPal CSV export from a directory
+    /// Import a Cronometer, MyFitnessPal or Lose It! CSV export from a directory
     #[command(name = "import-data")]
     ImportData {
         /// Directory containing the source CSVs. Source (Cronometer
@@ -364,9 +364,13 @@ enum Command {
         /// Defaults to auto-detect.
         #[arg(long)]
         source: Option<String>,
-        /// Dedupe behaviour: skip (default) / replace / append.
+        /// Skip existing rows (default), replace prior imports for supplied
+        /// categories and dates only, or append. Back up before replacing.
         #[arg(long, default_value = "skip")]
         mode: String,
+        /// Preview counts and compare earlier imports without saving any rows
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -654,9 +658,14 @@ fn dispatch(cli: Cli) -> Result<()> {
             cmd_targets(&db, action, cli.json)
         }
 
-        Some(Command::ImportData { path, source, mode }) => {
+        Some(Command::ImportData {
+            path,
+            source,
+            mode,
+            dry_run,
+        }) => {
             let mut db = Database::open(config.data_dir.as_ref())?;
-            cmd_import_user_data(&mut db, &path, source.as_deref(), &mode, cli.json)?;
+            cmd_import_user_data(&mut db, &path, source.as_deref(), &mode, dry_run, cli.json)?;
             Ok(())
         }
     }
@@ -2159,10 +2168,11 @@ fn cmd_import_user_data(
     path: &PathBuf,
     source: Option<&str>,
     mode: &str,
+    dry_run: bool,
     json: bool,
 ) -> Result<()> {
     use import_csv::{
-        detect_source, parse_import, persist::persist_import, persist::ImportMode, ImportSource,
+        detect_source, parse_import, persist::run_import, persist::ImportMode, ImportSource,
     };
 
     let mut files = std::collections::HashMap::new();
@@ -2171,7 +2181,11 @@ fn cmd_import_user_data(
     {
         let entry = entry?;
         let p = entry.path();
-        if p.extension().and_then(|s| s.to_str()) != Some("csv") {
+        if !p
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("csv"))
+        {
             continue;
         }
         let name = p.file_name().unwrap().to_string_lossy().to_string();
@@ -2195,7 +2209,7 @@ fn cmd_import_user_data(
             let names: Vec<String> = files.keys().cloned().collect();
             detect_source(&names).ok_or_else(|| {
                 anyhow!(
-                    "Could not detect source from filenames. Pass --source cronometer or --source mfp."
+                    "Could not detect a supported CSV export. Check filenames or specify --source cronometer, mfp or loseit."
                 )
             })?
         }
@@ -2214,39 +2228,95 @@ fn cmd_import_user_data(
     };
 
     let parsed = parse_import(resolved_source, files);
-    let result = persist_import(db, resolved_source, resolved_mode, &parsed)?;
+    if parsed.files_processed.is_empty()
+        && parsed.errors.is_empty()
+        && parsed
+            .files_skipped
+            .iter()
+            .all(|s| s.reason == "computed_locally")
+    {
+        bail!("No importable files. Daily summaries are calculated from individual records.");
+    }
+    let result = run_import(db, resolved_source, resolved_mode, &parsed, dry_run)?;
 
     if json {
         let out = serde_json::json!({
             "schema_version": SCHEMA_VERSION,
-            "batch_id": result.batch_id,
-            "counts": {
-                "custom_foods": result.counts.custom_foods,
-                "diary_entries": result.counts.diary_entries,
-                "daily_meals": result.counts.daily_meals,
-                "weight_log": result.counts.weight_log,
-                "body_fat_log": result.counts.body_fat_log,
-                "activity_entries": result.counts.activity_entries,
-                "daily_notes": result.counts.daily_notes,
-            },
+            "batch_id": (!dry_run).then_some(result.batch_id),
+            "dry_run": dry_run,
+            "counts": result.counts,
+            "parsed": result.parsed,
+            "replaced": result.replaced,
+            "legacy_batches": result.legacy,
+            "unknown_headers": parsed.unknown_headers,
+            "files_processed": parsed.files_processed,
+            "files_skipped": parsed.files_skipped,
             "warnings": parsed.warnings,
         });
         print_json(out)?;
         return Ok(());
     }
 
+    if dry_run {
+        println!("Preview only. No rows saved.");
+    } else {
+        println!(
+            "Imported from {} (batch {})",
+            path.display(),
+            result.batch_id
+        );
+    }
+    let (p, w, r) = (&result.parsed, &result.counts, &result.replaced);
     println!(
-        "Imported from {} (batch {})",
-        path.display(),
-        result.batch_id
+        "{:<20} {:>8} {:>8} {:>8} {:>8}",
+        "Category", "Parsed", "Written", "Skipped", "Replaced"
     );
-    println!("  custom foods:     {}", result.counts.custom_foods);
-    println!("  diary entries:    {}", result.counts.diary_entries);
-    println!("  daily meals:      {}", result.counts.daily_meals);
-    println!("  weight entries:   {}", result.counts.weight_log);
-    println!("  body fat entries: {}", result.counts.body_fat_log);
-    println!("  activities:       {}", result.counts.activity_entries);
-    println!("  daily notes:      {}", result.counts.daily_notes);
+    for (category, parsed, written, replaced) in [
+        (
+            "Custom foods",
+            p.custom_foods,
+            w.custom_foods,
+            r.custom_foods,
+        ),
+        (
+            "Diary entries",
+            p.diary_entries,
+            w.diary_entries,
+            r.diary_entries,
+        ),
+        ("Daily meals", p.daily_meals, w.daily_meals, r.daily_meals),
+        ("Weight entries", p.weight_log, w.weight_log, r.weight_log),
+        (
+            "Body fat entries",
+            p.body_fat_log,
+            w.body_fat_log,
+            r.body_fat_log,
+        ),
+        (
+            "Activities",
+            p.activity_entries,
+            w.activity_entries,
+            r.activity_entries,
+        ),
+        ("Daily notes", p.daily_notes, w.daily_notes, r.daily_notes),
+    ] {
+        println!(
+            "{category:<20} {parsed:>8} {written:>8} {:>8} {replaced:>8}",
+            parsed.saturating_sub(written)
+        );
+    }
+    for h in &parsed.unknown_headers {
+        println!("  ! {} — ignored columns: {}", h.file, h.headers.join(", "));
+    }
+    for s in &parsed.files_skipped {
+        println!("  ! {} — {}", s.file, s.reason);
+    }
+    for b in &result.legacy {
+        println!("  ! Earlier batch {} — {} matched foods, {} with differing grams or nutrients, {} invalid dates.",b.id,b.matching_entries,b.differing_entries,b.malformed_dates);
+    }
+    if !result.legacy.is_empty() {
+        println!("Earlier imports may have missing nutrients or incorrect units. Back up your diary and compare against the original files in a separate data directory before repairing it.");
+    }
     if !parsed.warnings.is_empty() {
         println!("\n{} warning(s):", parsed.warnings.len());
         for w in &parsed.warnings {

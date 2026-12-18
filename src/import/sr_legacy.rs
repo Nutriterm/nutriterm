@@ -22,6 +22,15 @@ pub(super) fn insert_embedded(tx: &rusqlite::Transaction<'_>) -> Result<()> {
     insert_zip(tx, std::io::Cursor::new(SR_LEGACY_ZIP))
 }
 
+/// Diary imports may precede installation of the food catalog.
+pub(crate) fn ensure_nutrient_definitions(conn: &Connection) -> Result<()> {
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(SR_LEGACY_ZIP))?;
+    let prefix = find_csv_prefix(&archive)?;
+    let csv = read_zip_file(&mut archive, &format!("{prefix}nutrient.csv"))?;
+    import_nutrients(conn, &csv)?;
+    Ok(())
+}
+
 /// Download the USDA SR Legacy CSV zip and import into the database.
 pub fn download_and_import(conn: &Connection) -> Result<()> {
     eprintln!("Downloading USDA SR Legacy food database (5.8 MB)...");

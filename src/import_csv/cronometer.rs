@@ -1,67 +1,13 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use super::headers::validate_and_track;
 use super::nutrients::{cronometer_column_to_nid, lbs_to_kg};
+use super::records::{self, Rows};
 use super::types::{
     ImportSource, ParsedActivity, ParsedBodyFat, ParsedCustomFood, ParsedDailyMeal,
-    ParsedDiaryEntry, ParsedImport, ParsedNote, ParsedWeight, SkippedFile, Warning,
+    ParsedDiaryEntry, ParsedImport, ParsedNote, ParsedWeight,
 };
 
 pub const CRONOMETER_IMPORT_MEAL: &str = "Cronometer Import";
-
-#[derive(Default)]
-struct Buckets {
-    food_recipe: Option<String>,
-    food_export: Option<String>,
-    recipe: Option<String>,
-    biometric: Option<String>,
-    exercise: Option<String>,
-    notes: Option<String>,
-    daily_nutrition: Option<String>,
-    food_recipe_name: Option<String>,
-    food_export_name: Option<String>,
-    recipe_name: Option<String>,
-    biometric_name: Option<String>,
-    exercise_name: Option<String>,
-    notes_name: Option<String>,
-    daily_nutrition_name: Option<String>,
-    unknown: Vec<String>,
-}
-
-fn lower_contains(s: &str, needle: &str) -> bool {
-    s.to_lowercase().contains(&needle.to_lowercase())
-}
-
-fn bucket_files(files: HashMap<String, String>) -> Buckets {
-    let mut b = Buckets::default();
-    for (name, content) in files {
-        if lower_contains(&name, "Food_Recipe_Export") {
-            b.food_recipe = Some(content);
-            b.food_recipe_name = Some(name);
-        } else if lower_contains(&name, "Food_Export") {
-            b.food_export = Some(content);
-            b.food_export_name = Some(name);
-        } else if lower_contains(&name, "Recipe_Export") {
-            b.recipe = Some(content);
-            b.recipe_name = Some(name);
-        } else if lower_contains(&name, "Biometric") {
-            b.biometric = Some(content);
-            b.biometric_name = Some(name);
-        } else if lower_contains(&name, "Exercise") {
-            b.exercise = Some(content);
-            b.exercise_name = Some(name);
-        } else if lower_contains(&name, "Notes") {
-            b.notes = Some(content);
-            b.notes_name = Some(name);
-        } else if lower_contains(&name, "Daily_Nutrition") {
-            b.daily_nutrition = Some(content);
-            b.daily_nutrition_name = Some(name);
-        } else {
-            b.unknown.push(name);
-        }
-    }
-    b
-}
 
 fn parse_num(s: &str) -> Option<f64> {
     let trimmed = s.trim();
@@ -78,47 +24,28 @@ fn nutrients_from_row(
     let mut out = BTreeMap::new();
     for (col, nid) in map {
         if let Some(v) = row.get(*col).and_then(|s| parse_num(s)) {
-            out.insert(nid.to_string(), v);
+            let amount = if *col == "Vitamin D (IU)" {
+                v / 40.0
+            } else {
+                v
+            };
+            out.insert(nid.to_string(), amount);
         }
-    }
-    out
-}
-
-/// Read a CSV string into Vec<HashMap<header, value>>. Blank cells
-/// become empty strings.
-fn read_records(csv: &str) -> Vec<HashMap<String, String>> {
-    let mut rdr = csv::ReaderBuilder::new()
-        .has_headers(true)
-        .flexible(true)
-        .from_reader(csv.as_bytes());
-    let headers = match rdr.headers() {
-        Ok(h) => h.clone(),
-        Err(_) => return Vec::new(),
-    };
-    let mut out: Vec<HashMap<String, String>> = Vec::new();
-    for record in rdr.records().flatten() {
-        let mut map = HashMap::new();
-        for (i, header) in headers.iter().enumerate() {
-            let v = record.get(i).unwrap_or("").to_string();
-            map.insert(header.to_string(), v);
-        }
-        out.push(map);
     }
     out
 }
 
 fn parse_food_recipe(
-    csv: &str,
+    rows: Rows,
 ) -> (
     Vec<ParsedCustomFood>,
     Vec<ParsedDiaryEntry>,
     Vec<ParsedDailyMeal>,
 ) {
-    let rows = read_records(csv);
     let nutrient_map = cronometer_column_to_nid();
     let mut foods: HashMap<String, ParsedCustomFood> = HashMap::new();
     let mut entries: Vec<ParsedDiaryEntry> = Vec::new();
-    let mut meal_dates: HashSet<String> = HashSet::new();
+    let mut meal_dates = HashSet::new();
     let mut day_counters: HashMap<String, usize> = HashMap::new();
 
     for row in rows {
@@ -136,51 +63,48 @@ fn parse_food_recipe(
         if date.is_empty() || name.is_empty() || amount.is_empty() {
             continue;
         }
-        let external_id = format!("diary|{}|{}", name, amount);
-        if !foods.contains_key(&external_id) {
-            let category = row
-                .get("Category")
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
-            foods.insert(
-                external_id.clone(),
-                ParsedCustomFood {
-                    external_id: external_id.clone(),
-                    name: name.clone(),
-                    serving_description: amount.clone(),
-                    comments: None,
-                    category,
-                    nutrients: nutrients_from_row(&row, &nutrient_map),
-                },
-            );
-        }
+        let meal = ["Group", "Meal Group", "Meal"]
+            .iter()
+            .find_map(|col| row.get(*col).filter(|name| !name.is_empty()))
+            .cloned()
+            .unwrap_or_else(|| CRONOMETER_IMPORT_MEAL.into());
+        let external_id = records::intern_food(
+            &mut foods,
+            ParsedCustomFood {
+                external_id: format!("diary|{name}|{amount}"),
+                name,
+                serving_description: amount,
+                comments: None,
+                category: row.get("Category").filter(|s| !s.is_empty()).cloned(),
+                nutrients: nutrients_from_row(&row, &nutrient_map),
+            },
+        );
         let idx = *day_counters.get(&date).unwrap_or(&0);
         day_counters.insert(date.clone(), idx + 1);
         entries.push(ParsedDiaryEntry {
             external_id: format!("{}|{}", date, idx),
             date: date.clone(),
-            meal: CRONOMETER_IMPORT_MEAL.to_string(),
+            meal: meal.clone(),
             food_external_id: external_id,
             qty: 1.0,
             gram_weight: 100.0,
         });
-        meal_dates.insert(date);
+        meal_dates.insert((date, meal));
     }
 
     let meals = meal_dates
         .into_iter()
-        .map(|d| ParsedDailyMeal {
-            external_id: format!("{}|{}", d, CRONOMETER_IMPORT_MEAL),
-            date: d,
-            meal_name: CRONOMETER_IMPORT_MEAL.to_string(),
+        .map(|(date, meal_name)| ParsedDailyMeal {
+            external_id: format!("{date}|{meal_name}"),
+            date,
+            meal_name,
         })
         .collect();
 
     (foods.into_values().collect(), entries, meals)
 }
 
-fn parse_food_export(csv: &str) -> Vec<ParsedCustomFood> {
-    let rows = read_records(csv);
+fn parse_food_export(rows: Rows) -> Vec<ParsedCustomFood> {
     let nutrient_map = cronometer_column_to_nid();
     let mut out = Vec::new();
     for row in rows {
@@ -219,8 +143,7 @@ fn parse_food_export(csv: &str) -> Vec<ParsedCustomFood> {
     out
 }
 
-fn parse_recipe(csv: &str) -> Vec<ParsedCustomFood> {
-    let rows = read_records(csv);
+fn parse_recipe(rows: Rows) -> Vec<ParsedCustomFood> {
     let nutrient_map = cronometer_column_to_nid();
     let mut out = Vec::new();
     for row in rows {
@@ -259,12 +182,10 @@ fn parse_recipe(csv: &str) -> Vec<ParsedCustomFood> {
     out
 }
 
-fn parse_biometric(csv: &str) -> (Vec<ParsedWeight>, Vec<ParsedBodyFat>, Vec<(usize, String)>) {
-    let rows = read_records(csv);
+fn parse_biometric(rows: Rows) -> (Vec<ParsedWeight>, Vec<ParsedBodyFat>) {
     let mut weights = Vec::new();
     let mut body_fat = Vec::new();
-    let mut warnings = Vec::new();
-    for (i, row) in rows.iter().enumerate() {
+    for row in rows {
         let date = row.get("Day").map(|s| s.trim()).unwrap_or("").to_string();
         let metric = row
             .get("Metric")
@@ -300,17 +221,13 @@ fn parse_biometric(csv: &str) -> (Vec<ParsedWeight>, Vec<ParsedBodyFat>, Vec<(us
                     body_fat_pct: amount,
                 });
             }
-            other => {
-                // Row index is 1-based + header → i + 2.
-                warnings.push((i + 2, format!("Skipped unsupported metric: {}", other)));
-            }
+            _ => continue,
         }
     }
-    (weights, body_fat, warnings)
+    (weights, body_fat)
 }
 
-fn parse_exercise(csv: &str) -> Vec<ParsedActivity> {
-    let rows = read_records(csv);
+fn parse_exercise(rows: Rows) -> Vec<ParsedActivity> {
     let mut out = Vec::new();
     let mut day_counters: HashMap<String, usize> = HashMap::new();
     for row in rows {
@@ -339,8 +256,7 @@ fn parse_exercise(csv: &str) -> Vec<ParsedActivity> {
     out
 }
 
-fn parse_notes(csv: &str) -> Vec<ParsedNote> {
-    let rows = read_records(csv);
+fn parse_notes(rows: Rows) -> Vec<ParsedNote> {
     let mut by_date: BTreeMap<String, String> = BTreeMap::new();
     for row in rows {
         let date = row.get("Day").map(|s| s.trim()).unwrap_or("").to_string();
@@ -348,7 +264,7 @@ fn parse_notes(csv: &str) -> Vec<ParsedNote> {
         if date.is_empty() || note.is_empty() {
             continue;
         }
-        by_date.insert(date, note);
+        records::append_note(&mut by_date, date, note);
     }
     by_date
         .into_iter()
@@ -361,72 +277,38 @@ fn parse_notes(csv: &str) -> Vec<ParsedNote> {
 }
 
 pub fn parse(files: HashMap<String, String>) -> ParsedImport {
-    let buckets = bucket_files(files);
-    let mut result = ParsedImport::empty(ImportSource::Cronometer);
-
-    if let (Some(csv), Some(name)) = (&buckets.food_recipe, &buckets.food_recipe_name) {
-        if validate_and_track(&mut result, name, csv, "cronometer:food_recipe") {
-            let (foods, entries, meals) = parse_food_recipe(csv);
-            result.custom_foods.extend(foods);
-            result.diary_entries.extend(entries);
-            result.daily_meals.extend(meals);
-            result.files_processed.push(name.clone());
-        }
+    let mut out = ParsedImport::empty(ImportSource::Cronometer);
+    let mut rows = records::read(&mut out, files, |name| {
+        [
+            ("food_recipe_export", "cronometer:food_recipe"),
+            ("food_export", "cronometer:food_export"),
+            ("recipe_export", "cronometer:recipe"),
+            ("biometric", "cronometer:biometric"),
+            ("exercise", "cronometer:exercise"),
+            ("notes", "cronometer:notes"),
+            ("daily_nutrition", "computed_locally"),
+        ]
+        .into_iter()
+        .find_map(|(part, spec)| name.contains(part).then_some(spec))
+    });
+    if let Some(food) = rows.remove("cronometer:food_recipe") {
+        (out.custom_foods, out.diary_entries, out.daily_meals) = parse_food_recipe(food);
     }
-    if let (Some(csv), Some(name)) = (&buckets.food_export, &buckets.food_export_name) {
-        if validate_and_track(&mut result, name, csv, "cronometer:food_export") {
-            result.custom_foods.extend(parse_food_export(csv));
-            result.files_processed.push(name.clone());
-        }
+    if let Some(foods) = rows.remove("cronometer:food_export") {
+        out.custom_foods.extend(parse_food_export(foods));
     }
-    if let (Some(csv), Some(name)) = (&buckets.recipe, &buckets.recipe_name) {
-        if validate_and_track(&mut result, name, csv, "cronometer:recipe") {
-            result.custom_foods.extend(parse_recipe(csv));
-            result.files_processed.push(name.clone());
-        }
+    if let Some(recipes) = rows.remove("cronometer:recipe") {
+        out.custom_foods.extend(parse_recipe(recipes));
     }
-    if let (Some(csv), Some(name)) = (&buckets.biometric, &buckets.biometric_name) {
-        if validate_and_track(&mut result, name, csv, "cronometer:biometric") {
-            let (weights, body_fat, warnings) = parse_biometric(csv);
-            result.weight_log.extend(weights);
-            result.body_fat_log.extend(body_fat);
-            for (row, message) in warnings {
-                result.warnings.push(Warning {
-                    file: name.clone(),
-                    row,
-                    message,
-                });
-            }
-            result.files_processed.push(name.clone());
-        }
+    if let Some(metrics) = rows.remove("cronometer:biometric") {
+        (out.weight_log, out.body_fat_log) = parse_biometric(metrics);
     }
-    if let (Some(csv), Some(name)) = (&buckets.exercise, &buckets.exercise_name) {
-        if validate_and_track(&mut result, name, csv, "cronometer:exercise") {
-            result.activity_entries.extend(parse_exercise(csv));
-            result.files_processed.push(name.clone());
-        }
+    if let Some(exercise) = rows.remove("cronometer:exercise") {
+        out.activity_entries = parse_exercise(exercise);
     }
-    if let (Some(csv), Some(name)) = (&buckets.notes, &buckets.notes_name) {
-        if validate_and_track(&mut result, name, csv, "cronometer:notes") {
-            result.daily_notes.extend(parse_notes(csv));
-            result.files_processed.push(name.clone());
-        }
+    if let Some(notes) = rows.remove("cronometer:notes") {
+        out.daily_notes = parse_notes(notes);
     }
-    if buckets.daily_nutrition.is_some() {
-        if let Some(name) = buckets.daily_nutrition_name {
-            result.files_skipped.push(SkippedFile {
-                file: name,
-                reason: "computed_locally".to_string(),
-            });
-        }
-    }
-    for u in buckets.unknown {
-        result.files_skipped.push(SkippedFile {
-            file: u,
-            reason: "unknown_file".to_string(),
-        });
-    }
-
-    result.canonicalise();
-    result
+    out.canonicalise();
+    out
 }

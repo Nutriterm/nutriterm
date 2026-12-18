@@ -27,7 +27,7 @@ const LOSEIT_NUTRIENT_HEADERS: &[&str] = &[
 /// Required + optional column sets keyed by `<source>:<file_kind>`.
 /// Returns `(required_columns, optional_columns)`. None on unknown
 /// keys — the validator treats unknown keys as "all unrecognised."
-fn header_spec(spec_key: &str) -> Option<(Vec<&'static str>, HashSet<&'static str>)> {
+pub(super) fn header_spec(spec_key: &str) -> Option<(Vec<&'static str>, HashSet<&'static str>)> {
     let cron_nutrients = cronometer_column_to_nid();
     let mfp_nutrients = mfp_column_to_nid();
     let with_data =
@@ -42,9 +42,11 @@ fn header_spec(spec_key: &str) -> Option<(Vec<&'static str>, HashSet<&'static st
     let mfp_data: Vec<&'static str> = mfp_nutrients.keys().copied().collect();
     Some(match spec_key {
         // Cronometer
-        "cronometer:food_recipe" => {
-            with_data(&["Day", "Food Name", "Amount"], &["Category"], &cron_data)
-        }
+        "cronometer:food_recipe" => with_data(
+            &["Day", "Food Name", "Amount"],
+            &["Category", "Group", "Meal", "Meal Group"],
+            &cron_data,
+        ),
         "cronometer:food_export" => with_data(
             &["Food ID", "Food Name"],
             &["Comments", "Amount"],
@@ -175,7 +177,16 @@ pub fn validate_and_track(
     spec_key: &str,
 ) -> bool {
     let headers = extract_headers(csv);
-    let v = validate_headers(spec_key, &headers);
+    validate_columns(result, filename, &headers, spec_key)
+}
+
+pub(super) fn validate_columns(
+    result: &mut ParsedImport,
+    filename: &str,
+    headers: &[String],
+    spec_key: &str,
+) -> bool {
+    let v = validate_headers(spec_key, headers);
     if !v.missing_required.is_empty() {
         result.files_skipped.push(SkippedFile {
             file: filename.to_string(),

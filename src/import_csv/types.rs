@@ -94,6 +94,9 @@ pub struct ParsedImport {
     pub files_processed: Vec<String>,
     pub files_skipped: Vec<SkippedFile>,
     pub warnings: Vec<Warning>,
+    /// Invalid input can be inspected by a preview, but must never be written.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<Warning>,
     pub unknown_headers: Vec<UnknownHeaders>,
     pub custom_foods: Vec<ParsedCustomFood>,
     pub diary_entries: Vec<ParsedDiaryEntry>,
@@ -111,6 +114,7 @@ impl ParsedImport {
             files_processed: Vec::new(),
             files_skipped: Vec::new(),
             warnings: Vec::new(),
+            errors: Vec::new(),
             unknown_headers: Vec::new(),
             custom_foods: Vec::new(),
             diary_entries: Vec::new(),

@@ -6,6 +6,7 @@ pub mod loseit;
 pub mod mfp;
 pub mod nutrients;
 pub mod persist;
+mod records;
 pub mod types;
 
 pub use types::{
@@ -48,7 +49,7 @@ pub fn detect_source(filenames: &[String]) -> Option<ImportSource> {
     let mfp_hits = filenames
         .iter()
         .filter(|n| {
-            let lower = n.to_lowercase();
+            let lower = n.to_lowercase().replace(['_', ' '], "-");
             lower.contains("nutrition-summary")
                 || lower.contains("exercise-summary")
                 || lower.contains("measurement-summary")

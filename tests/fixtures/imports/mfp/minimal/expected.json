@@ -155,5 +155,8 @@
       "duration_min": 30
     }
   ],
-  "daily_notes": []
+  "daily_notes": [
+    {"external_id": "2026-05-04", "date": "2026-05-04", "note": "Lunch: Big lunch"},
+    {"external_id": "2026-05-06", "date": "2026-05-06", "note": "Breakfast: Oatmeal day"}
+  ]
 }
