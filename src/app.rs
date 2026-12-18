@@ -4,7 +4,8 @@ use std::time::Instant;
 use anyhow::Result;
 use chrono::{Datelike, Local, NaiveDate};
 use crossterm::event::{
-    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind,
+    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+    MouseEventKind,
 };
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::Rect;
@@ -18,6 +19,14 @@ use crate::nutrition;
 use crate::search::{FoodSearch, SearchResult};
 use crate::theme::{Theme, PRESET_NAMES};
 use crate::ui;
+
+#[derive(Default)]
+struct GoalEdit {
+    original_unit_kg: bool,
+    // Keep the exact value when the buffer is a rounded conversion.
+    exact_kg: Option<f64>,
+    selected: bool,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
@@ -703,6 +712,9 @@ pub struct App {
 
     // Profile editor
     pub profile_cursor: usize,
+    pub(crate) profile_panel: std::cell::Cell<Option<crate::ui::profile::ProfilePanel>>,
+    pub(crate) goal_table: bool,
+    goal_edit: GoalEdit,
     pub profile_editing: bool,
     profile_dirty: bool,
     // Preserve full precision while switching units. Typing invalidates the cache.
@@ -917,6 +929,9 @@ impl App {
             recipe_amount_selected: false,
             recipe_field: RecipeField::Name,
             profile_cursor: 0,
+            profile_panel: std::cell::Cell::new(None),
+            goal_table: false,
+            goal_edit: GoalEdit::default(),
             profile_editing: false,
             profile_dirty: false,
             height_input_cm: None,
@@ -1522,6 +1537,9 @@ impl App {
                         }
                     } else if self.input_mode == InputMode::FirstRunDisclaimer {
                         self.should_quit = true;
+                    } else if self.input_mode == InputMode::EditProfile && self.profile_cursor == 10
+                    {
+                        self.cancel_goal_edit();
                     } else if self.input_mode != InputMode::Normal {
                         // In other modes, Ctrl+C acts as Esc/cancel
                         self.input_mode = InputMode::Normal;
@@ -1658,7 +1676,10 @@ impl App {
                 self.show_help = true;
             }
             KeyCode::Esc => {
-                if self.selection_anchor.is_some() {
+                if self.view == View::Profile && self.profile_chart_focus.is_some() {
+                    self.profile_chart_focus = None;
+                    self.profile_chart_hover = None;
+                } else if self.selection_anchor.is_some() {
                     self.selection_anchor = None;
                     self.set_status("Selection cleared");
                 } else if self.has_clipboard() {
@@ -5049,56 +5070,32 @@ impl App {
                         }
                     }
 
-                    use crate::ui::profile::{
-                        preset_max_per_row, profile_arrow_hit, profile_line_cursors,
-                        weight_goal_preset_first_line, weight_goal_presets, PRESET_BTN_W,
-                        PRESET_CELL_W, PRESET_INDENT,
-                    };
-
-                    let half_w = term_w / 2;
-                    let first_content_row = 4u16;
-                    if mouse.column < half_w && mouse.row >= first_content_row {
-                        // Left panel block: Borders::ALL → inner.x = 1.
-                        let panel_left_border = 1u16;
-                        let inner_w = half_w.saturating_sub(2) as usize;
-                        let max_per_row = preset_max_per_row(inner_w);
-                        let line_idx = (mouse.row - first_content_row) as usize;
-
-                        // Weight-goal preset button hit-test — only on the
-                        // preset row lines. Maps the clicked column to a
-                        // specific button slot and applies that preset.
-                        let preset_first = weight_goal_preset_first_line(self);
-                        let presets = weight_goal_presets(self);
-                        let n_rows = presets.len().div_ceil(max_per_row.max(1));
-                        if line_idx >= preset_first && line_idx < preset_first + n_rows {
-                            // Column within the left panel's inner content.
-                            if mouse.column >= panel_left_border + PRESET_INDENT as u16 {
-                                let col_in_content =
-                                    (mouse.column - panel_left_border - PRESET_INDENT as u16)
-                                        as usize;
-                                let btn_slot = col_in_content / PRESET_CELL_W;
-                                let btn_inner = col_in_content % PRESET_CELL_W;
-                                let row_in_section = line_idx - preset_first;
-                                let preset_idx = row_in_section * max_per_row + btn_slot;
-                                if btn_inner < PRESET_BTN_W
-                                    && btn_slot < max_per_row
-                                    && preset_idx < presets.len()
-                                {
-                                    if self.profile_editing {
-                                        self.profile_editing = false;
-                                        self.input_buffer.clear();
-                                        self.profile_unit_open = false;
-                                        self.profile_unit_focus = false;
-                                    }
-                                    self.apply_weight_goal_preset(preset_idx);
-                                    self.profile_cursor = 10;
-                                    return;
+                    use crate::ui::profile::{profile_arrow_hit, profile_line_cursors, GoalTarget};
+                    if let Some(panel) = self.profile_panel.get() {
+                        let Some((inner_col, line_idx)) = panel.content_at(mouse.column, mouse.row)
+                        else {
+                            return;
+                        };
+                        self.profile_chart_focus = None;
+                        self.profile_chart_hover = None;
+                        if let Some(target) = panel.goal_at(inner_col, line_idx) {
+                            if !matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+                                return;
+                            }
+                            self.profile_cursor = 10;
+                            match target {
+                                GoalTarget::Step(dir) => self.step_weight_goal_preset(dir),
+                                GoalTarget::Preset(i) => self.apply_weight_goal_preset(i),
+                                GoalTarget::Custom => {
+                                    self.start_profile_edit(ProfileField::WeightGoal)
                                 }
                             }
+                            return;
                         }
 
-                        // Generic row click → move cursor.
-                        let layout = profile_line_cursors(self, max_per_row);
+                        // Use the same scrolled coordinates as the rendered profile.
+                        let profile = self.db.get_profile().unwrap_or_default();
+                        let layout = profile_line_cursors(&profile);
                         if let Some(&Some(cursor)) = layout.get(line_idx) {
                             if cursor != self.profile_cursor && self.profile_editing {
                                 self.profile_editing = false;
@@ -5110,7 +5107,6 @@ impl App {
 
                             // Arrow click on Sex / Activity / Mode rows →
                             // cycle in the clicked direction.
-                            let inner_col = mouse.column.saturating_sub(panel_left_border) as usize;
                             if let Some(dir) = profile_arrow_hit(self, cursor, inner_col) {
                                 match cursor {
                                     0 => self.toggle_sex(),
@@ -6641,6 +6637,10 @@ impl App {
         }
         if let Some(idx) = self.profile_chart_focus {
             match key.code {
+                KeyCode::Up | KeyCode::Down | KeyCode::Enter => {
+                    self.profile_chart_focus = None;
+                    self.profile_chart_hover = None;
+                }
                 KeyCode::Esc => {
                     self.profile_chart_focus = None;
                     self.profile_chart_hover = None;
@@ -6735,6 +6735,13 @@ impl App {
             KeyCode::Right if matches!(field, ProfileField::Activity) => {
                 self.cycle_activity_level(1);
             }
+            KeyCode::Char('v')
+                if matches!(field, ProfileField::WeightGoal)
+                    && key.modifiers.is_empty()
+                    && self.profile_chart_focus.is_none() =>
+            {
+                self.goal_table = !self.goal_table;
+            }
             // Left/right on WeightGoal steps through quick-select presets
             KeyCode::Left if matches!(field, ProfileField::WeightGoal) => {
                 self.step_weight_goal_preset(-1);
@@ -6803,16 +6810,14 @@ impl App {
                 .map(|v| format!("{:.0}", v))
                 .unwrap_or_default(),
             ProfileField::WeightGoal => {
-                // Display in the user's preferred weight unit.
+                self.goal_edit = GoalEdit {
+                    original_unit_kg: self.weight_unit_kg,
+                    exact_kg: profile.weight_goal_kg_per_week,
+                    selected: true,
+                };
                 profile
                     .weight_goal_kg_per_week
-                    .map(|kg| {
-                        if self.weight_unit_kg {
-                            format!("{:.2}", kg)
-                        } else {
-                            format!("{:.2}", kg * 2.20462)
-                        }
-                    })
+                    .map(|kg| self.goal_edit_text(kg))
                     .unwrap_or_default()
             }
             ProfileField::ProteinPct => profile.protein_pct.to_string(),
@@ -7109,78 +7114,121 @@ impl App {
         self.check_write(self.db.save_profile(&profile));
     }
 
-    /// Step the weight-loss goal to the next/previous quick-select preset.
-    /// Direction is `+1` for the next higher rate, `-1` for the next lower.
-    /// Uses the lbs preset list when `weight_unit_kg == false`, kg list otherwise.
-    /// Saves immediately.
-    /// Set the weight goal directly to a specific preset by index.
-    /// Used by click-to-select on the preset button row. `preset_idx`
-    /// is into the active unit's preset slice (kg or lbs).
-    pub fn apply_weight_goal_preset(&mut self, preset_idx: usize) {
-        use crate::nutrition::{WEIGHT_GOAL_PRESETS_KG, WEIGHT_GOAL_PRESETS_LBS};
-        let presets: &[f64] = if self.weight_unit_kg {
-            WEIGHT_GOAL_PRESETS_KG
+    pub(crate) fn goal_factor(&self) -> f64 {
+        if self.weight_unit_kg {
+            1.0
         } else {
-            WEIGHT_GOAL_PRESETS_LBS
-        };
-        let Some(&val_in_unit) = presets.get(preset_idx) else {
+            2.20462
+        }
+    }
+
+    // A unit conversion can make a distinct custom rate look like a preset
+    // (e.g. 0.68 kg/wk is 1.499 lb/wk). Keep them distinguishable.
+    pub(crate) fn goal_precision(&self, rate: f64) -> usize {
+        let near = ui::profile::weight_goal_presets(self).iter().any(|&p| {
+            let d = (p - rate).abs();
+            (1e-6..0.005).contains(&d)
+        });
+        if near {
+            3
+        } else {
+            2
+        }
+    }
+
+    fn goal_edit_text(&self, kg: f64) -> String {
+        let rate = kg * self.goal_factor();
+        format!("{rate:.prec$}", prec = self.goal_precision(rate))
+    }
+
+    pub(crate) fn goal_selected(&self) -> bool {
+        self.goal_edit.selected && !self.input_buffer.is_empty()
+    }
+
+    fn cancel_goal_edit(&mut self) {
+        self.weight_unit_kg = self.goal_edit.original_unit_kg;
+        self.input_mode = InputMode::Normal;
+        self.profile_editing = false;
+        self.profile_unit_focus = false;
+        self.profile_unit_open = false;
+        self.input_buffer.clear();
+    }
+
+    // Parse only ordinary decimals. Reject partial input, exponents and non-finite
+    // values rather than accepting an invisible change to the calorie estimate.
+    fn parse_goal_kg(&self) -> Result<f64, &'static str> {
+        if let Some(kg) = self.goal_edit.exact_kg {
+            return Ok(kg);
+        }
+        let text = self.input_buffer.as_str();
+        if text.is_empty() {
+            return Ok(0.0);
+        }
+        let invalid = "Enter a rate such as -0.35";
+        if text.len() > 7 {
+            return Err("Rate too long. Del clears it.");
+        }
+        let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
+        if !unsigned.bytes().all(|c| c.is_ascii_digit() || c == b'.') {
+            return Err(invalid);
+        }
+        if unsigned
+            .split_once('.')
+            .is_some_and(|(_, fraction)| fraction.len() > 2)
+        {
+            return Err("Use up to two decimal places");
+        }
+        let value = text.parse::<f64>().map_err(|_| invalid)?;
+        if !value.is_finite() {
+            return Err(invalid);
+        }
+        // 2.00 kg converts to 4.40924 lb, displayed as 4.41.
+        if !self.weight_unit_kg && value.abs() == 4.41 {
+            return Ok(2.0 * value.signum());
+        }
+        Ok(value / self.goal_factor())
+    }
+
+    pub(crate) fn goal_draft_kg(&self) -> Result<f64, &'static str> {
+        let kg = self.parse_goal_kg()?;
+        if kg.abs() <= 2.0 {
+            Ok(kg)
+        } else if self.weight_unit_kg {
+            Err("Enter -2.00 to +2.00 kg/wk")
+        } else {
+            Err("Enter -4.41 to +4.41 lb/wk")
+        }
+    }
+
+    pub fn apply_weight_goal_preset(&mut self, preset_idx: usize) {
+        let Some(&rate) = ui::profile::weight_goal_presets(self).get(preset_idx) else {
             return;
         };
-        let kg = if self.weight_unit_kg {
-            val_in_unit
-        } else {
-            val_in_unit / 2.20462
+        let Some(mut profile) = self.check_write(self.db.get_profile()) else {
+            return;
         };
-        let mut profile = self.db.get_profile().unwrap_or_default();
-        profile.weight_goal_kg_per_week = if kg == 0.0 { None } else { Some(kg) };
+        profile.weight_goal_kg_per_week = (rate != 0.0).then_some(rate / self.goal_factor());
         self.check_write(self.db.save_profile(&profile));
     }
 
+    // A custom value lies between stops. Move to the first stop in the
+    // requested direction. At or beyond the last stop, never jump backwards.
     pub fn step_weight_goal_preset(&mut self, dir: i32) {
-        use crate::nutrition::{WEIGHT_GOAL_PRESETS_KG, WEIGHT_GOAL_PRESETS_LBS};
-        let presets: &[f64] = if self.weight_unit_kg {
-            WEIGHT_GOAL_PRESETS_KG
+        let Some(profile) = self.check_write(self.db.get_profile()) else {
+            return;
+        };
+        let rate = profile.weight_goal_kg_per_week.unwrap_or_default() * self.goal_factor();
+        let presets = ui::profile::weight_goal_presets(self);
+        let next = if dir < 0 {
+            presets.iter().rposition(|&p| p < rate - 1e-6)
+        } else if dir > 0 {
+            presets.iter().position(|&p| p > rate + 1e-6)
         } else {
-            WEIGHT_GOAL_PRESETS_LBS
+            None
         };
-        let mut profile = self.db.get_profile().unwrap_or_default();
-        // Convert the stored kg/week to the active unit so we can match a preset.
-        let cur_in_unit = profile.weight_goal_kg_per_week.map(|kg| {
-            if self.weight_unit_kg {
-                kg
-            } else {
-                kg * 2.20462
-            }
-        });
-        // Find the preset closest to the current value (within 0.01).
-        let cur_idx = match cur_in_unit {
-            Some(v) => presets
-                .iter()
-                .position(|p| (p - v).abs() < 0.01)
-                .unwrap_or_else(|| {
-                    // Snap to the nearest preset if the user typed a custom value.
-                    let mut best = 0usize;
-                    let mut best_d = f64::MAX;
-                    for (i, p) in presets.iter().enumerate() {
-                        let d = (p - v).abs();
-                        if d < best_d {
-                            best_d = d;
-                            best = i;
-                        }
-                    }
-                    best
-                }),
-            None => presets.len() / 2, // start at "0" (Maintain)
-        };
-        let new_idx = (cur_idx as i32 + dir).clamp(0, presets.len() as i32 - 1) as usize;
-        let new_val_in_unit = presets[new_idx];
-        let kg = if self.weight_unit_kg {
-            new_val_in_unit
-        } else {
-            new_val_in_unit / 2.20462
-        };
-        profile.weight_goal_kg_per_week = if kg == 0.0 { None } else { Some(kg) };
-        self.check_write(self.db.save_profile(&profile));
+        if let Some(i) = next {
+            self.apply_weight_goal_preset(i);
+        }
     }
 
     /// Cycle the activity level forward (`dir = 1`) or backward (`dir = -1`).
@@ -7265,19 +7313,12 @@ impl App {
                 }
             }
             ProfileField::WeightGoal => {
-                if let Ok(v) = self.input_buffer.parse::<f64>() {
-                    let converted = if self.weight_unit_kg {
-                        v * 2.20462 // kg → lbs
-                    } else {
-                        v / 2.20462 // lbs → kg
-                    };
-                    self.input_buffer = format!("{:.2}", converted);
-                }
+                let Ok(kg) = self.goal_draft_kg() else { return };
+                self.profile_dirty = true;
                 self.weight_unit_kg = !self.weight_unit_kg;
-                self.check_write(
-                    self.db
-                        .set_setting_bool("weight_unit_kg", self.weight_unit_kg),
-                );
+                self.goal_edit.exact_kg = Some(kg);
+                self.goal_edit.selected = true;
+                self.input_buffer = self.goal_edit_text(kg);
             }
             _ => {}
         }
@@ -7304,6 +7345,11 @@ impl App {
     }
 
     fn handle_edit_profile_key(&mut self, key: KeyEvent) {
+        let goal = self.profile_cursor == 10;
+        if goal && key.code == KeyCode::Esc && !self.profile_unit_open {
+            self.cancel_goal_edit();
+            return;
+        }
         // State 3: dropdown is open
         if self.profile_unit_open {
             match key.code {
@@ -7351,6 +7397,9 @@ impl App {
         }
 
         if key.code == KeyCode::Enter {
+            if goal && self.goal_draft_kg().is_err() {
+                return;
+            }
             if !self.profile_dirty || self.save_profile_field() {
                 self.input_mode = InputMode::Normal;
                 self.profile_editing = false;
@@ -7409,6 +7458,32 @@ impl App {
         }
 
         // State 1: text input (generic)
+        if goal {
+            match key.code {
+                KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Delete => {
+                    if self.goal_edit.selected || key.code == KeyCode::Delete {
+                        self.input_buffer.clear();
+                    }
+                    self.profile_dirty = true;
+                    self.goal_edit.selected = false;
+                    self.goal_edit.exact_kg = None;
+                    match key.code {
+                        KeyCode::Char(c) => self.input_buffer.push(match c {
+                            '−' => '-',
+                            ',' => '.',
+                            _ => c,
+                        }),
+                        KeyCode::Backspace => {
+                            self.input_buffer.pop();
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
+                KeyCode::Right | KeyCode::Tab if self.goal_draft_kg().is_err() => return,
+                _ => {}
+            }
+        }
         match key.code {
             KeyCode::Esc => {
                 self.input_mode = InputMode::Normal;
@@ -7503,12 +7578,18 @@ impl App {
                 )?;
             }
             ProfileField::WeightGoal => {
-                profile.weight_goal_kg_per_week =
-                    optional_number(&val, |v: &f64| v.is_finite(), "Enter a valid weekly goal")?
-                        .map(|v| {
-                            let kg = if self.weight_unit_kg { v } else { v / 2.20462 };
-                            kg.clamp(-2.0, 2.0)
-                        });
+                let kg = self.parse_goal_kg().map_err(anyhow::Error::msg)?;
+                profile.weight_goal_kg_per_week = (kg != 0.0).then_some(kg.clamp(-2.0, 2.0));
+                // Commit the unit and rate together. A failed write leaves both unchanged.
+                let tx = self.db.conn().unchecked_transaction()?;
+                self.db.save_profile(&profile)?;
+                // Leave the config file in control until the user chooses a unit.
+                if self.weight_unit_kg != self.goal_edit.original_unit_kg {
+                    self.db
+                        .set_setting_bool("weight_unit_kg", self.weight_unit_kg)?;
+                }
+                tx.commit()?;
+                return Ok(());
             }
             ProfileField::NutritionMode => {} // handled via cycle, not text edit
             ProfileField::ProteinPct | ProfileField::CarbsPct | ProfileField::FatPct => {

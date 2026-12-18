@@ -65,15 +65,36 @@ pub fn format_zoom_badge(days: u32) -> String {
     }
 }
 
-pub const PRESET_MAX_PER_ROW: usize = 5;
-/// Width of a single rendered preset button including its brackets
-/// (`"[ +0.50 ]"` = 9 chars). The hit-tester assumes a 1-column
-/// separator between buttons, so each button's cell is 10 cols wide.
-pub const PRESET_BTN_W: usize = 9;
-pub const PRESET_CELL_W: usize = PRESET_BTN_W + 1; // button + separator
-/// Column (relative to the left panel's inner origin) where the first
-/// preset button's `[` is rendered: 2 spaces of line indent.
-pub const PRESET_INDENT: usize = 2;
+mod weight_goal;
+pub(crate) use weight_goal::GoalTarget;
+
+/// Geometry of the last painted frame, including the scroll needed for short terminals.
+#[derive(Clone, Copy)]
+pub(crate) struct ProfilePanel {
+    inner: Rect,
+    scroll: usize,
+    goal_scroll: usize,
+    goal: weight_goal::GoalLayout,
+}
+
+impl ProfilePanel {
+    pub(crate) fn content_at(self, x: u16, y: u16) -> Option<(usize, usize)> {
+        if !self.inner.contains((x, y).into()) {
+            return None;
+        }
+        let row = (y - self.inner.y) as usize;
+        let scroll = if row + self.goal_scroll >= self.goal.rate_line - 2 {
+            self.goal_scroll
+        } else {
+            self.scroll
+        };
+        Some(((x - self.inner.x) as usize, scroll + row))
+    }
+
+    pub(crate) fn goal_at(self, col: usize, line: usize) -> Option<GoalTarget> {
+        self.goal.hit(self.inner.width as usize, col, line)
+    }
+}
 
 pub fn render(f: &mut Frame, app: &App, area: Rect) {
     // On narrow terminals, give the editable left panel the full width
@@ -94,6 +115,8 @@ pub fn render(f: &mut Frame, app: &App, area: Rect) {
     render_left_panel(f, app, cols[0]);
     if !single_col {
         render_right_panel(f, app, cols[1]);
+    } else {
+        *app.profile_chart_layouts.borrow_mut() = [None, None, None];
     }
 
     // Unit dropdown overlay (rendered on top)
@@ -153,6 +176,45 @@ pub fn render(f: &mut Frame, app: &App, area: Rect) {
 }
 
 // ── Left Panel: Editable Fields ──
+
+/// Return the field and the two arrow columns as painted, before any trailing hint.
+fn selector(
+    app: &App,
+    idx: usize,
+    label: &str,
+    value: String,
+    unit: &str,
+) -> (Line<'static>, (usize, usize)) {
+    let focused = app.profile_cursor == idx;
+    let mut field = Style::default().fg(app.theme.fg);
+    if focused {
+        field = field.add_modifier(Modifier::BOLD);
+    }
+    let arrows = Style::default().fg(if focused {
+        app.theme.fg_dim
+    } else {
+        app.theme.border
+    });
+    let accent = Style::default()
+        .fg(app.theme.accent)
+        .add_modifier(Modifier::BOLD);
+    let mut line = Line::from(vec![
+        Span::styled(if focused { "▸ " } else { "  " }, field),
+        Span::styled(format!("{label:<17}"), field),
+    ]);
+    let left = line.width();
+    line.push_span(Span::styled("◀ ", arrows));
+    line.push_span(Span::styled(value, accent));
+    if !unit.is_empty() {
+        line.push_span(Span::styled(
+            format!(" {unit}"),
+            Style::default().fg(app.theme.fg_dim),
+        ));
+    }
+    line.push_span(Span::styled(" ▶", arrows));
+    let right = line.width() - 1;
+    (line, (left, right))
+}
 
 fn render_left_panel(f: &mut Frame, app: &App, area: Rect) {
     let block = Block::default()
@@ -329,21 +391,6 @@ fn render_left_panel(f: &mut Frame, app: &App, area: Rect) {
     // Field 3: Activity Level (toggle with arrows + optional custom multiplier)
     {
         use crate::nutrition;
-        let act_selected = app.profile_cursor == 3;
-        let cursor = if act_selected { "▸ " } else { "  " };
-        let style = if act_selected {
-            Style::default()
-                .fg(app.theme.fg)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(app.theme.fg)
-        };
-        let arrow_style = if act_selected {
-            Style::default().fg(app.theme.fg_dim)
-        } else {
-            Style::default().fg(app.theme.border)
-        };
-
         let level = profile.activity_level.as_deref().unwrap_or("moderate");
         let is_custom = level == "custom";
 
@@ -354,10 +401,6 @@ fn render_left_panel(f: &mut Frame, app: &App, area: Rect) {
             let mult = nutrition::activity_multiplier(level).unwrap_or(1.55);
             format!("{} ({:.2}×)", label, mult)
         };
-
-        let val_style = Style::default()
-            .fg(app.theme.accent)
-            .add_modifier(Modifier::BOLD);
 
         // Description shown to the right of the value
         let desc = if is_custom {
@@ -370,14 +413,12 @@ fn render_left_panel(f: &mut Frame, app: &App, area: Rect) {
                 .unwrap_or("")
         };
 
-        lines.push(Line::from(vec![
-            Span::styled(cursor, style),
-            Span::styled("Activity         ", style),
-            Span::styled("◀ ", arrow_style),
-            Span::styled(value_text, val_style),
-            Span::styled(" ▶  ", arrow_style),
-            Span::styled(desc, Style::default().fg(app.theme.fg_dim)),
-        ]));
+        let (mut line, _) = selector(app, 3, "Activity", value_text, "");
+        line.push_span(Span::styled(
+            format!("  {desc}"),
+            Style::default().fg(app.theme.fg_dim),
+        ));
+        lines.push(line);
     }
 
     // Field 4: Calorie Target — only editable when activity is "custom".
@@ -638,175 +679,63 @@ fn render_left_panel(f: &mut Frame, app: &App, area: Rect) {
         _ => {} // "recommended" — nothing extra to show
     }
 
-    // ── separator + WEIGHT GOAL section ──
     lines.push(Line::from(Span::styled(
-        sep.clone(),
+        sep,
         Style::default().fg(app.theme.border),
     )));
-    lines.push(Line::from(Span::styled(
-        "  WEIGHT GOAL",
-        Style::default()
-            .fg(app.theme.fg_dim)
-            .add_modifier(Modifier::BOLD),
-    )));
+    let (unit_col, goal) = weight_goal::append(
+        &mut lines,
+        app,
+        iw,
+        inner.height as usize,
+        profile.weight_goal_kg_per_week,
+    );
 
-    let goal_selected = app.profile_cursor == 10;
-    let editing_goal = goal_selected && is_editing;
-    // Track the line index of the Rate row so the dropdown overlay can
-    // align below the unit button.
-    let goal_row_line_idx = lines.len();
-    let goal_input_len = app.input_buffer.len();
-    {
-        let cursor = if goal_selected { "▸ " } else { "  " };
-        let label_style = if goal_selected {
-            Style::default()
-                .fg(app.theme.fg)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(app.theme.fg)
-        };
-        let val_style = Style::default()
-            .fg(app.theme.accent)
-            .add_modifier(Modifier::BOLD);
-        let dim = Style::default().fg(app.theme.fg_dim);
-
-        let unit = if app.weight_unit_kg { "kg/wk" } else { "lb/wk" };
-        let cursor_char = if editing_goal && !app.profile_unit_focus {
-            "_"
-        } else {
-            ""
-        };
-
-        let value_str = if editing_goal {
-            format!("{}{}", app.input_buffer, cursor_char)
-        } else {
-            let kg = profile.weight_goal_kg_per_week.unwrap_or(0.0);
-            let display = if app.weight_unit_kg { kg } else { kg * 2.20462 };
-            if display == 0.0 {
-                "0.00".to_string()
-            } else {
-                format!("{:+.2}", display)
-            }
-        };
-
-        // Compute the kcal delta suffix shown inline next to the rate
-        let delta_suffix = profile
-            .weight_goal_kg_per_week
-            .filter(|kg| *kg != 0.0)
-            .map(|kg| {
-                let delta = crate::nutrition::kcal_delta_per_day(kg);
-                let label = if delta < 0.0 { "deficit" } else { "surplus" };
-                format!("   ({:+.0} kcal/day {})", delta, label)
-            })
-            .unwrap_or_default();
-
-        if editing_goal {
-            // Show the unit button (focused or not) for the dropdown
-            let btn_style = if app.profile_unit_focus {
-                app.theme.selected().add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(app.theme.fg_dim)
-            };
-            lines.push(Line::from(vec![
-                Span::styled(cursor, label_style),
-                Span::styled(format!("{:<16} ", "Rate"), label_style),
-                Span::styled(value_str, val_style),
-                Span::styled("  ", Style::default()),
-                Span::styled(format!(" {} ▾ ", unit), btn_style),
-                Span::styled(delta_suffix, dim),
-            ]));
-        } else {
-            lines.push(Line::from(vec![
-                Span::styled(cursor, label_style),
-                Span::styled(format!("{:<16} ", "Rate"), label_style),
-                Span::styled(value_str, val_style),
-                Span::styled(format!(" {}", unit), dim),
-                Span::styled(delta_suffix, dim),
-            ]));
+    // Keep the scale and its separator together at the bottom of a short
+    // panel. The taller budget table scrolls normally with the rest of Profile.
+    let height = inner.height as usize;
+    let last = lines.len().saturating_sub(height);
+    let goal_start = goal.rate_line - 2;
+    let body_height = if app.goal_table {
+        height
+    } else {
+        height.saturating_sub(lines.len() - goal_start)
+    };
+    let scroll = match app.profile_cursor {
+        10 => last,
+        // The body heading takes one row above the first three fields.
+        0..=2 => (app.profile_cursor + 2).saturating_sub(body_height),
+        cursor => {
+            let row = profile_line_cursors(&profile)
+                .iter()
+                .position(|&c| c == Some(cursor))
+                .unwrap_or_default();
+            let previous = app.profile_panel.get().map_or(0, |p| p.scroll);
+            previous
+                .min(row)
+                .max((row + 1).saturating_sub(body_height))
+                .min(last)
         }
-
-        // ── Quick-select preset buttons ──
-        use crate::nutrition::{WEIGHT_GOAL_PRESETS_KG, WEIGHT_GOAL_PRESETS_LBS};
-        let presets: &[f64] = if app.weight_unit_kg {
-            WEIGHT_GOAL_PRESETS_KG
-        } else {
-            WEIGHT_GOAL_PRESETS_LBS
-        };
-        let cur_in_unit =
-            profile.weight_goal_kg_per_week.map(
-                |kg| {
-                    if app.weight_unit_kg {
-                        kg
-                    } else {
-                        kg * 2.20462
-                    }
-                },
-            );
-
-        // Bracketed buttons: "[ +0.50 ]" = 9 chars each, 1-space separator.
-        // max_per_row adapts to the panel width but caps at PRESET_MAX_PER_ROW
-        // so the layout wraps to at most two balanced rows for the 9 presets.
-        let max_per_row =
-            ((iw.saturating_sub(PRESET_INDENT)) / PRESET_CELL_W).clamp(1, PRESET_MAX_PER_ROW);
-
-        let label_normal = Style::default().fg(app.theme.fg_dim);
-        let label_active = app.theme.selected().add_modifier(Modifier::BOLD);
-        let border_normal = Style::default().fg(app.theme.border);
-        let border_active = Style::default()
-            .fg(app.theme.accent)
-            .add_modifier(Modifier::BOLD);
-
-        // Top padding + dim "Quick select:" header.
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            "  Quick select:",
-            Style::default().fg(app.theme.fg_dim),
-        )));
-
-        for chunk in presets.chunks(max_per_row) {
-            let mut spans: Vec<Span> = vec![Span::raw("  ")];
-            for (i, &p) in chunk.iter().enumerate() {
-                if i > 0 {
-                    spans.push(Span::raw(" "));
-                }
-                let is_current = matches!(cur_in_unit, Some(v) if (v - p).abs() < 0.01)
-                    || (cur_in_unit.is_none() && p == 0.0);
-                // 5-char label: "+0.50", "-0.50", or " 0.00"
-                let label = if p.abs() < 1e-6 {
-                    " 0.00".to_string()
-                } else {
-                    format!("{:+.2}", p)
-                };
-                let (b_style, l_style) = if is_current {
-                    (border_active, label_active)
-                } else {
-                    (border_normal, label_normal)
-                };
-                spans.push(Span::styled("[", b_style));
-                spans.push(Span::styled(format!(" {} ", label), l_style));
-                spans.push(Span::styled("]", b_style));
-            }
-            lines.push(Line::from(spans));
-        }
+    };
+    let goal_scroll = if app.goal_table { scroll } else { last };
+    if goal_scroll > scroll {
+        lines.drain(scroll + body_height..goal_start);
     }
+    app.profile_panel.set(Some(ProfilePanel {
+        inner,
+        scroll,
+        goal_scroll,
+        goal,
+    }));
+    f.render_widget(Paragraph::new(lines).scroll((scroll as u16, 0)), inner);
 
-    lines.push(Line::from(""));
-
-    f.render_widget(Paragraph::new(lines), inner);
-
-    // Inline unit-dropdown overlay for the Weight Goal field. The shared
-    // render_unit_dropdown helper is hard-coded for Height's row position,
-    // so we render this one ourselves at the actual Rate-row coordinates.
-    if app.profile_unit_open && app.profile_cursor == 10 && editing_goal {
+    if app.profile_unit_open && app.profile_cursor == 10 && is_editing {
         let opts = ["kg/wk", "lb/wk"];
-        // "▸ " (2) + "Rate            " (16) + " " (1) + value + "  " (2)
-        let value_w = goal_input_len as u16; // input buffer width (no cursor in focus)
-        let btn_x = inner.x + 2 + 16 + 1 + value_w + 2;
-        let btn_y = inner.y + goal_row_line_idx as u16;
         let dd_w = 9u16;
         let dd_h = 4u16;
-        // Open upwards if there's no room below
-        let dd_y = if btn_y + dd_h <= inner.y + inner.height {
+        let btn_x = (inner.x + unit_col as u16).min(inner.right().saturating_sub(dd_w));
+        let btn_y = inner.y + goal.rate_line.saturating_sub(goal_scroll) as u16;
+        let dd_y = if btn_y + dd_h < inner.bottom() {
             btn_y + 1
         } else {
             btn_y.saturating_sub(dd_h)
@@ -911,9 +840,9 @@ fn render_right_panel(f: &mut Frame, app: &App, area: Rect) {
                 if kg == 0.0 {
                     return None;
                 }
-                let display = if app.weight_unit_kg { kg } else { kg * 2.20462 };
+                let display = weight_goal::display_rate(app, Some(kg));
                 let unit = if app.weight_unit_kg { "kg/wk" } else { "lb/wk" };
-                Some(format!("{:+.2} {}", display, unit))
+                Some(format!("{display} {unit}"))
             });
 
             let stat_style = Style::default().fg(app.theme.fg);
@@ -1699,41 +1628,6 @@ fn record_layout(app: &App, idx: usize, layout: ProfileChartLayout) {
     app.profile_chart_layouts.borrow_mut()[idx] = Some(layout);
 }
 
-pub fn preset_max_per_row(inner_w: usize) -> usize {
-    ((inner_w.saturating_sub(PRESET_INDENT)) / PRESET_CELL_W).clamp(1, PRESET_MAX_PER_ROW)
-}
-
-/// Returns the 0-based line index of the **first** weight-goal preset
-/// button row within the left panel. The row count itself depends on
-/// how many buttons fit per row (and therefore on the panel width),
-/// but the starting index only depends on everything above it.
-pub fn weight_goal_preset_first_line(app: &App) -> usize {
-    let profile = app.db.get_profile().unwrap_or_default();
-    let mut n = 0usize;
-    // BODY: header + Sex + Age + Height + Weight + Body fat + separator
-    n += 7;
-    // ACTIVITY & GOALS: header + Activity + Calorie Target + Activity Offset + separator
-    n += 5;
-    // NUTRITION MODE: header + mode + tooltip
-    n += 3;
-    match profile.nutrition_mode.as_str() {
-        "targets" => n += 5, // blank + table header + 3 data rows
-        "macros" => {
-            n += 4; // blank + P/C/F rows
-            let total_pct = profile.protein_pct + profile.carbs_pct + profile.fat_pct;
-            if total_pct > 0 {
-                n += 3; // blank + bar + legend
-                if total_pct != 100 {
-                    n += 1; // total warning
-                }
-            }
-        }
-        _ => {} // "recommended" — no extra rows
-    }
-    // WEIGHT GOAL: separator + header + Rate + blank + "Quick select:"
-    n + 5
-}
-
 /// Returns the preset slice used for the active weight unit.
 pub fn weight_goal_presets(app: &App) -> &'static [f64] {
     if app.weight_unit_kg {
@@ -1813,8 +1707,7 @@ pub fn profile_arrow_hit(app: &App, cursor: usize, inner_col: usize) -> Option<i
     clippy::vec_init_then_push,
     reason = "one push per rendered line, mirroring the render code"
 )]
-pub fn profile_line_cursors(app: &App, max_per_row: usize) -> Vec<Option<usize>> {
-    let profile = app.db.get_profile().unwrap_or_default();
+pub(crate) fn profile_line_cursors(profile: &crate::db::UserProfile) -> Vec<Option<usize>> {
     let mut layout: Vec<Option<usize>> = Vec::new();
 
     // ── BODY section ──
@@ -1868,17 +1761,6 @@ pub fn profile_line_cursors(app: &App, max_per_row: usize) -> Vec<Option<usize>>
     layout.push(None); // separator
     layout.push(None); // "  WEIGHT GOAL" header
     layout.push(Some(10)); // Rate row
-    layout.push(None); // blank padding
-    layout.push(None); // "  Quick select:"
-
-    // Preset button rows — clicking a preset row stays on the Rate cursor.
-    let n_presets = weight_goal_presets(app).len();
-    let n_rows = n_presets.div_ceil(max_per_row.max(1));
-    for _ in 0..n_rows {
-        layout.push(Some(10));
-    }
-    layout.push(None); // trailing blank
-
     layout
 }
 
@@ -2112,7 +1994,8 @@ fn render_unit_dropdown(f: &mut Frame, app: &App, panel_area: Rect) {
         let inner = Block::default().borders(Borders::ALL).inner(panel_area);
         // Row: section header(1) + cursor index + 1 (below the field)
         // Body section starts at line 0 (header), fields at 1,2,3
-        let row_y = inner.y + 1 + app.profile_cursor as u16 + 1;
+        let scroll = app.profile_panel.get().map_or(0, |p| p.scroll);
+        let row_y = inner.y + (app.profile_cursor + 2).saturating_sub(scroll) as u16;
         let btn_x = inner.x + 2 + 16 + 1 + app.input_buffer.len() as u16 + 1 + 2;
 
         let max_label = opts.iter().map(|o| o.len()).max().unwrap_or(3);
@@ -2389,7 +2272,7 @@ mod arrow_hit_tests {
     fn line_cursors_maps_each_cursor_after_body_fat_row() {
         use super::profile_line_cursors;
         let app = test_app();
-        let layout = profile_line_cursors(&app, 5);
+        let layout = profile_line_cursors(&app.db.get_profile().unwrap_or_default());
         // Body section: BODY header, Sex, Age, Height, Weight, Body fat, sep
         assert_eq!(layout[0], None, "BODY header");
         assert_eq!(layout[1], Some(0), "Sex");
@@ -2421,7 +2304,7 @@ mod arrow_hit_tests {
         profile.nutrition_mode = "recommended".to_string();
         app.db.save_profile(&profile).unwrap();
 
-        let layout = profile_line_cursors(&app, 5);
+        let layout = profile_line_cursors(&app.db.get_profile().unwrap_or_default());
         // Recommended mode adds zero rows below the Mode selector +
         // tooltip. So the WEIGHT GOAL section starts at index 14.
         assert_eq!(layout[13], Some(5), "Mode selector");
@@ -2439,7 +2322,7 @@ mod arrow_hit_tests {
         profile.nutrition_mode = "targets".to_string();
         app.db.save_profile(&profile).unwrap();
 
-        let layout = profile_line_cursors(&app, 5);
+        let layout = profile_line_cursors(&app.db.get_profile().unwrap_or_default());
         // targets mode renders: blank, table header, then 3 macro rows
         // (cursors 6, 7, 8).
         assert_eq!(layout[13], Some(5), "Mode selector");
@@ -2465,7 +2348,7 @@ mod arrow_hit_tests {
         profile.fat_pct = 0;
         app.db.save_profile(&profile).unwrap();
 
-        let layout = profile_line_cursors(&app, 5);
+        let layout = profile_line_cursors(&app.db.get_profile().unwrap_or_default());
         // macros mode renders: blank, then 3 macro rows (cursors 6/7/8).
         // No bar, no legend, no warning — those only appear when total>0.
         assert_eq!(layout[13], Some(5), "Mode selector");

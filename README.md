@@ -32,13 +32,13 @@ If you have a release archive, keep its matching `.sha256` file in the same dire
 
 | Platform | Archive |
 | --- | --- |
-| Linux x86-64 | `nutriterm-0.4.0-x86_64-unknown-linux-gnu.tar.gz` |
-| Apple silicon | `nutriterm-0.4.0-aarch64-apple-darwin.tar.gz` |
+| Linux x86-64 | `nutriterm-0.5.0-x86_64-unknown-linux-gnu.tar.gz` |
+| Apple silicon | `nutriterm-0.5.0-aarch64-apple-darwin.tar.gz` |
 
 For example, in a fresh directory on Linux, run the following commands. On macOS, set `archive` to the Apple silicon filename and replace `sha256sum -c` with `shasum -a 256 -c`.
 
 ```sh
-archive=nutriterm-0.4.0-x86_64-unknown-linux-gnu.tar.gz
+archive=nutriterm-0.5.0-x86_64-unknown-linux-gnu.tar.gz
 sha256sum -c "$archive.sha256" &&
   tar -xzf "$archive" &&
   "./${archive%.tar.gz}/nutriterm"
@@ -80,6 +80,8 @@ Press `/` and type `strawberries`. Pick **Strawberries, raw** and press Enter. U
 | `Ctrl+Z` | Undo a supported change from the diary with all dialogs closed |
 | `1` / `2` / `3` / `4` | Diary, nutrients, trends or profile |
 | `o` / `?` / `q` | Options, help or quit |
+
+In **Profile** (`4`), go to **Weight Goal**. Use `←` and `→` for presets, or click the rate or press `Enter` to type a custom weekly change. Press `Enter` to save or `Esc` to cancel. A blank rate or zero means maintenance. Press `v` on the rate to switch between the scale and a table showing the daily calorie adjustment for each rate.
 
 You can also log activities, create recipes, save meal templates and track water, weight and sleep.
 

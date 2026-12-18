@@ -49,6 +49,7 @@ pub fn render(f: &mut Frame, app: &App) {
     // Guard: if terminal is too small, show a resize message instead
     // of rendering a broken layout.
     if size.width < MIN_COLS || size.height < MIN_ROWS {
+        app.profile_panel.set(None);
         let msg = format!(
             "Terminal too small ({}×{}). Need at least {}×{}.",
             size.width, size.height, MIN_COLS, MIN_ROWS,
@@ -581,8 +582,12 @@ fn render_status_bar(f: &mut Frame, app: &App, area: Rect) {
                         },
                         crate::app::ProfileField::AdditionalActivity =>
                             format!("Enter:edit (±)  ↑/↓:nav  o:options  ?:help  q:quit{}", clipboard_hint),
-                        crate::app::ProfileField::WeightGoal =>
-                            format!("←/→:preset  Enter:custom  ↑/↓:nav  o:options  ?:help{}", clipboard_hint),
+                        crate::app::ProfileField::WeightGoal if app.profile_chart_focus.is_some() =>
+                            "Esc:back to Rate  ←/→:scroll  +/-:zoom".into(),
+                        crate::app::ProfileField::WeightGoal => {
+                            let next = if app.goal_table { "scale" } else { "budget table" };
+                            format!("v:{next}  Enter:custom  ←/→:preset  ↑/↓:nav  ?:help  q:quit{clipboard_hint}")
+                        }
                         _ =>
                             format!("↑/↓:nav  Enter:edit  o:options  ?:help  q:quit{}", clipboard_hint),
                     }
@@ -606,6 +611,8 @@ fn render_status_bar(f: &mut Frame, app: &App, area: Rect) {
         }
         InputMode::BodyFatInput => "Enter:save  Esc:cancel".into(),
         InputMode::CreateFood => "Tab/Enter:next  Esc:cancel".into(),
+        InputMode::EditProfile if app.profile_unit_open => "↑/↓:unit  Enter:select  Esc:back".into(),
+        InputMode::EditProfile if app.profile_unit_focus => "Enter:units  ←/Tab:value  Esc:cancel".into(),
         InputMode::EditProfile => "Enter:save  →/Tab:units  Esc:cancel".into(),
         InputMode::RenameMeal => "Enter:save  Esc:cancel".into(),
         InputMode::AddMealInput => "Enter:add  Esc:cancel".into(),

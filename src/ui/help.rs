@@ -30,7 +30,7 @@ pub fn view_help_line_count(view: View) -> usize {
         View::Diary => 21, // 1 blank + 1 group + 4 + 1 + 1 + 6 + 1 + 1 + 5
         View::Dashboard => 8,
         View::Trends => 17,
-        View::Profile => 18, // 1 + 1 + 3 + 1 + 1 + 6 + 1 + 1 + 3
+        View::Profile => 19, // 1 + 1 + 4 + 1 + 1 + 6 + 1 + 1 + 3
     };
     let global_tail = 7; // 1 blank + 1 group + 5 entries
     view_specific + global_tail
@@ -237,6 +237,7 @@ fn profile_lines(key: Style, body: Style, dim: Style) -> Vec<Line<'static>> {
         kv("↑/↓", "Move between fields", key, body),
         kv("←/→", "Toggle / cycle selection", key, body),
         kv("Enter", "Edit current field", key, body),
+        kv("v on Rate", "Switch scale / budget table", key, body),
         blank(),
         group("Inline trend charts", dim),
         kv("5", "Focus weight chart", key, body),
