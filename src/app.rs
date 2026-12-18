@@ -364,13 +364,20 @@ pub enum UndoAction {
         old_sort_order: i32,
     },
     /// A meal was renamed.
-    RenameMeal { old_name: String, new_name: String },
+    RenameMeal {
+        date: NaiveDate,
+        old_name: String,
+        new_name: String,
+    },
     /// A meal was added.
-    AddMeal { name: String },
+    AddMeal { date: NaiveDate, name: String },
     /// Meal order was changed — store the previous order.
-    ReorderMeals { old_order: Vec<String> },
+    ReorderMeals {
+        date: NaiveDate,
+        old_order: Vec<String>,
+    },
     /// Water was logged.
-    LogWater { date: NaiveDate },
+    Water(crate::db::WaterChange),
     CutMeal {
         date: NaiveDate,
         meal_name: String,
@@ -390,14 +397,16 @@ pub enum UndoAction {
 /// Stored on `App.pending_delete`.
 #[derive(Debug, Clone)]
 pub enum PendingDelete {
-    /// A food entry at `entry_idx` in `diary_entries`. The label is
-    /// cached for the popup because the index can shift after a refresh.
     FoodEntry {
-        entry_idx: usize,
+        id: i64,
+        date: NaiveDate,
         description: String,
     },
-    /// An activity at `entry_idx` in `daily_activities`.
-    Activity { entry_idx: usize, name: String },
+    Activity {
+        id: i64,
+        date: NaiveDate,
+        name: String,
+    },
 }
 
 /// A row in the diary view that the cursor can land on.
@@ -546,6 +555,7 @@ pub struct App {
     /// Pending food/activity delete awaiting user confirmation.
     /// Populated when `confirm_before_delete` is on.
     pub pending_delete: Option<PendingDelete>,
+    pub pending_clear: Option<crate::db::DayCounts>,
     pub moving_item: Option<MovingItem>, // what's being moved in Moving mode
     pub moving_origin_cursor: usize,     // cursor position when move started
     pub undo_stack: Vec<UndoAction>,     // undo history
@@ -795,6 +805,7 @@ impl App {
             renaming_meal_old: String::new(),
             deleting_meal_name: String::new(),
             pending_delete: None,
+            pending_clear: None,
             moving_item: None,
             moving_origin_cursor: 0,
             undo_stack: Vec::new(),
@@ -895,6 +906,7 @@ impl App {
         // Populate the template list once at startup so `day_actions()`
         // — which runs on every keypress while the menu is open — can
         // read a cached flag instead of querying.
+        app.db_data_version_seen = app.db.data_version();
         app.refresh_day_templates();
         app.refresh_diary();
         app
@@ -1321,28 +1333,42 @@ impl App {
                 self.refresh_diary();
                 self.set_status("Undo: entry moved back");
             }
-            UndoAction::RenameMeal { old_name, new_name } => {
-                self.check_write(self.db.rename_daily_meal(
-                    self.selected_date,
-                    &new_name,
-                    &old_name,
-                ));
+            UndoAction::RenameMeal {
+                date,
+                old_name,
+                new_name,
+            } => {
+                if self.check_write(self.db.rename_daily_meal(date, &new_name, &old_name))
+                    != Some(true)
+                {
+                    self.set_status("Meal changed. Cannot undo rename.");
+                    return;
+                }
                 self.refresh_diary();
-                self.set_status(&format!("Undo: meal renamed back to {}", old_name));
+                self.set_status(&format!("Undo: renamed meal back to {old_name} on {date}"));
             }
-            UndoAction::AddMeal { name } => {
-                self.check_write(self.db.remove_daily_meal(self.selected_date, &name));
+            UndoAction::AddMeal { date, name } => {
+                if self.check_write(self.db.remove_daily_meal(date, &name)) != Some(true) {
+                    self.set_status("Meal changed or in use. Cannot remove it.");
+                    return;
+                }
                 self.refresh_diary();
-                self.set_status(&format!("Undo: removed meal {}", name));
+                self.set_status(&format!("Undo: removed meal {name} on {date}"));
             }
-            UndoAction::LogWater { date, .. } => {
-                self.check_write(self.db.undo_last_water(date));
-                self.set_status("Undo: water removed");
+            UndoAction::Water(change) => {
+                if self
+                    .check_write(self.db.undo_water_change(&change))
+                    .is_none()
+                {
+                    self.push_undo(UndoAction::Water(change));
+                    return;
+                }
+                self.set_status("Undo: water restored");
             }
-            UndoAction::ReorderMeals { old_order } => {
-                self.check_write(self.db.set_daily_meal_order(self.selected_date, &old_order));
+            UndoAction::ReorderMeals { date, old_order } => {
+                self.check_write(self.db.set_daily_meal_order(date, &old_order));
                 self.refresh_diary();
-                self.set_status("Undo: meal order restored");
+                self.set_status(&format!("Undo: meal order restored on {date}"));
             }
             UndoAction::CutMeal {
                 date,
@@ -1372,6 +1398,13 @@ impl App {
                 self.set_status(&format!("Undo: restored {} entries", count));
             }
         }
+    }
+
+    /// A non-undoable diary change must never let Ctrl+Z skip back to an older edit.
+    fn diary_write<T, E: std::fmt::Display>(&mut self, result: Result<T, E>) -> Option<T> {
+        let saved = self.check_write(result)?;
+        self.undo_stack.clear();
+        Some(saved)
     }
 
     fn set_status(&mut self, msg: &str) {
@@ -1456,7 +1489,12 @@ impl App {
                     return;
                 }
                 KeyCode::Char('z') => {
-                    self.undo();
+                    if self.input_mode == InputMode::Normal
+                        && self.view == View::Diary
+                        && !self.show_help
+                    {
+                        self.undo();
+                    }
                     return;
                 }
                 _ => {}
@@ -1761,13 +1799,16 @@ impl App {
                         if self.confirm_before_delete {
                             if let Some(entry) = self.diary_entries.get(entry_idx) {
                                 self.pending_delete = Some(PendingDelete::FoodEntry {
-                                    entry_idx,
+                                    id: entry.id,
+                                    date: self.selected_date,
                                     description: entry.food_name.clone(),
                                 });
                                 self.input_mode = InputMode::ConfirmDeleteEntry;
                             }
                         } else {
-                            self.delete_food_entry_now(entry_idx);
+                            if let Some(entry) = self.diary_entries.get(entry_idx) {
+                                self.delete_food_entry_now(self.selected_date, entry.id);
+                            }
                         }
                     }
                     Some(DiaryRow::MealHeader { meal_name }) => {
@@ -1781,13 +1822,16 @@ impl App {
                         if self.confirm_before_delete {
                             if let Some(act) = self.daily_activities.get(entry_idx) {
                                 self.pending_delete = Some(PendingDelete::Activity {
-                                    entry_idx,
+                                    id: act.id,
+                                    date: self.selected_date,
                                     name: act.name.clone(),
                                 });
                                 self.input_mode = InputMode::ConfirmDeleteEntry;
                             }
                         } else {
-                            self.delete_activity_now(entry_idx);
+                            if let Some(act) = self.daily_activities.get(entry_idx) {
+                                self.delete_activity_now(self.selected_date, act.id);
+                            }
                         }
                     }
                     _ => {}
@@ -1899,6 +1943,7 @@ impl App {
                     ) {
                         Ok(true) => {
                             self.push_undo(UndoAction::RenameMeal {
+                                date: self.selected_date,
                                 old_name: self.renaming_meal_old.clone(),
                                 new_name: new_name.clone(),
                             });
@@ -1982,6 +2027,12 @@ impl App {
             return;
         }
 
+        if !self.diary_rows[..cur - 1]
+            .iter()
+            .any(|row| matches!(row, DiaryRow::MealHeader { .. }))
+        {
+            return;
+        }
         let row = self.diary_rows.remove(cur);
         let insert_at = cur - 1;
         self.diary_rows.insert(insert_at, row);
@@ -2126,6 +2177,7 @@ impl App {
             Some(MovingItem::Meal { .. }) => {
                 // Save old order for undo
                 self.push_undo(UndoAction::ReorderMeals {
+                    date: self.selected_date,
                     old_order: self.meals.clone(),
                 });
                 // Walk diary_rows and rebuild meal sort_order from the visual order
@@ -2178,24 +2230,12 @@ impl App {
     fn set_water_to(&mut self, target_ml: i32) {
         let before = self.db.daily_water(self.selected_date);
         let diff = target_ml - before;
-        if diff > 0 {
-            self.check_write(self.db.log_water(self.selected_date, diff));
-            self.push_undo(UndoAction::LogWater {
-                date: self.selected_date,
-            });
-        } else if diff < 0 {
-            let mut remaining = -diff;
-            while remaining > 0 {
-                if let Ok(Some(removed)) = self.db.undo_last_water(self.selected_date) {
-                    remaining -= removed;
-                } else {
-                    break;
-                }
-            }
-            let actual = self.db.daily_water(self.selected_date);
-            if actual < target_ml {
-                self.check_write(self.db.log_water(self.selected_date, target_ml - actual));
-            }
+        if diff != 0 {
+            let Some(change) = self.check_write(self.db.change_water(self.selected_date, diff))
+            else {
+                return;
+            };
+            self.push_undo(UndoAction::Water(change));
         }
         let after = self.db.daily_water(self.selected_date);
         // Show change from drag start if dragging, otherwise from before this action
@@ -2318,19 +2358,26 @@ impl App {
 
     /// Cut (copy + delete) the entry at the current cursor position.
     fn cut_current_entry(&mut self) {
-        self.copy_current_entry();
-        if !self.clipboard.is_empty() {
-            self.push_undo(UndoAction::CutEntries {
-                date: self.selected_date,
-                entry_ids: self.clipboard_source_ids.clone(),
-                meals: Vec::new(),
-            });
-            for id in self.clipboard_source_ids.clone() {
-                self.check_write(self.db.delete_diary_entry(id));
-            }
-            self.refresh_diary();
-            self.set_status("Cut entry (Ctrl+Z to undo)");
+        let Some(DiaryRow::FoodEntry { entry_idx }) = self.diary_rows.get(self.diary_cursor) else {
+            return;
+        };
+        let Some(id) = self.diary_entries.get(*entry_idx).map(|entry| entry.id) else {
+            return;
+        };
+        if self
+            .check_write(self.db.delete_confirmed(self.selected_date, id, false))
+            .is_none()
+        {
+            return;
         }
+        self.copy_current_entry();
+        self.push_undo(UndoAction::CutEntries {
+            date: self.selected_date,
+            entry_ids: vec![id],
+            meals: Vec::new(),
+        });
+        self.refresh_diary();
+        self.set_status("Cut entry (Ctrl+Z to undo)");
     }
 
     /// Cut (copy + delete) the meal at/near the current cursor position.
@@ -2372,6 +2419,10 @@ impl App {
             })
             .collect();
 
+        let deleted = self.db.soft_delete_meal(self.selected_date, &meal);
+        if self.check_write(deleted).is_none() {
+            return;
+        }
         // Set clipboard
         self.clipboard_source_ids = self
             .diary_entries
@@ -2392,10 +2443,6 @@ impl App {
         self.clipboard_mode = ClipboardMode::Meal;
         self.clipboard_source_meal = Some(meal.clone());
         self.clipboard_source_date = Some(self.selected_date);
-
-        let deleted = self.db.soft_delete_meal(self.selected_date, &meal);
-        self.check_write(deleted);
-
         self.refresh_diary();
         self.set_status(&format!("Cut \"{}\" (Ctrl+Z to undo)", meal));
     }
@@ -2651,37 +2698,37 @@ impl App {
     /// confirmation can be skipped in that case.
     fn clone_previous_day(&mut self, replace: bool) {
         let prev = self.selected_date.pred_opt().unwrap_or(self.selected_date);
-        match self.db.clone_day_checked(prev, self.selected_date, replace) {
-            Ok(0) => self.set_status("Previous day has no entries to clone"),
-            Ok(count) => {
-                self.refresh_diary();
-                self.set_status(&format!(
-                    "Cloned {} entries from {} to the selected date",
-                    count,
-                    prev.format("%b %-d")
-                ));
-            }
-            Err(e) => self.set_status(&format!("Error: {}", e)),
-        }
+        self.transfer_day(prev, self.selected_date, Some(replace));
     }
 
-    /// Append the previous day's entries onto the current day (overlay).
-    /// Existing entries / activities / meal slots on the current day are
-    /// preserved; only NEW slots from yesterday get added. No
-    /// confirmation needed because nothing is destroyed.
     fn copy_previous_day(&mut self) {
         let prev = self.selected_date.pred_opt().unwrap_or(self.selected_date);
-        match self.db.copy_day(prev, self.selected_date) {
-            Ok(0) => self.set_status("Previous day has no entries to copy"),
-            Ok(count) => {
+        self.transfer_day(prev, self.selected_date, None);
+    }
+
+    /// A clone can require confirmation. An overlay never removes existing rows.
+    fn transfer_day(&mut self, from: NaiveDate, to: NaiveDate, clone: Option<bool>) {
+        let (verb, result) = match clone {
+            Some(replace) => ("Cloned", self.db.clone_day_report(from, to, replace)),
+            None => ("Copied", self.db.copy_day_report(from, to)),
+        };
+        match result {
+            Ok(counts) if counts.foods + counts.activities == 0 => {
+                self.set_status("Source day has no entries to copy or clone");
+            }
+            Ok(counts) => {
+                self.undo_stack.clear();
+                self.selected_date = to;
+                self.diary_cursor = 0;
                 self.refresh_diary();
                 self.set_status(&format!(
-                    "Copied {} entries from {}",
-                    count,
-                    prev.format("%b %-d")
+                    "{verb} {} entries and {} activities from {}",
+                    counts.foods,
+                    counts.activities,
+                    from.format("%b %-d")
                 ));
             }
-            Err(e) => self.set_status(&format!("Error: {}", e)),
+            Err(e) => self.set_status(&format!("Error: {e}")),
         }
     }
 
@@ -2723,10 +2770,12 @@ impl App {
             KeyCode::Enter => {
                 if let Ok(ml) = self.input_buffer.parse::<i32>() {
                     if ml > 0 {
-                        self.check_write(self.db.log_water(self.selected_date, ml));
-                        self.push_undo(UndoAction::LogWater {
-                            date: self.selected_date,
-                        });
+                        let Some(change) =
+                            self.check_write(self.db.change_water(self.selected_date, ml))
+                        else {
+                            return;
+                        };
+                        self.push_undo(UndoAction::Water(change));
                         let total = self.db.daily_water(self.selected_date);
                         self.set_status(&format!(
                             "+{}ml water ({:.1}L today) Ctrl+Z to undo",
@@ -2760,10 +2809,10 @@ impl App {
                 if self.input_buffer.trim().is_empty() {
                     // Empty + Enter clears the day's entry, mirroring
                     // the diary note flow.
-                    self.check_write(self.db.delete_sleep(self.selected_date));
+                    self.diary_write(self.db.delete_sleep(self.selected_date));
                     self.set_status("😴 Sleep cleared");
                 } else if let Some(hours) = parse_sleep_input(&self.input_buffer) {
-                    self.check_write(self.db.log_sleep(self.selected_date, hours));
+                    self.diary_write(self.db.log_sleep(self.selected_date, hours));
                     self.set_status(&format!("😴 Sleep: {}", format_sleep_hm(hours)));
                 } else {
                     self.set_status("Enter sleep as 7.5 or 7:30 (up to 24h)");
@@ -2783,7 +2832,7 @@ impl App {
             }
             KeyCode::Enter => {
                 let note = self.input_buffer.clone();
-                self.check_write(self.db.save_note(self.selected_date, &note));
+                self.diary_write(self.db.save_note(self.selected_date, &note));
                 if note.trim().is_empty() {
                     self.set_status("📝 Note cleared");
                 } else {
@@ -2940,7 +2989,7 @@ impl App {
             }
             _ => {}
         }
-        actions.push(("y", "Copy entire day"));
+        actions.push(("y", "Copy food and meal layout"));
         actions.push(("c", "Copy previous day (overlay)"));
         actions.push(("r", "Clone previous day (replace)"));
         if !self.clipboard.is_empty() || self.clipboard_mode == ClipboardMode::Meal {
@@ -2950,7 +2999,10 @@ impl App {
             actions.push(("t", "Copy this day to today"));
             actions.push(("T", "Clone this day to today (replace)"));
         }
-        if !self.diary_entries.is_empty() {
+        if !self.diary_entries.is_empty()
+            || !self.daily_activities.is_empty()
+            || self.db.has_day_content(self.selected_date).unwrap_or(false)
+        {
             actions.push(("x", "Clear day"));
         }
         // Day templates. "Save" only makes sense with something to save;
@@ -2966,136 +3018,44 @@ impl App {
     }
 
     fn handle_day_actions_key(&mut self, key: KeyEvent) {
-        let action_count = self.day_actions().len();
-        match key.code {
-            KeyCode::Esc | KeyCode::Char('c') | KeyCode::Char('q') => {
+        let actions = self.day_actions();
+        let action = match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
                 self.input_mode = InputMode::Normal;
+                return;
             }
             KeyCode::Down => {
-                if action_count > 0 {
-                    self.day_actions_cursor = (self.day_actions_cursor + 1).min(action_count - 1);
-                }
+                self.day_actions_cursor =
+                    (self.day_actions_cursor + 1).min(actions.len().saturating_sub(1));
+                return;
             }
             KeyCode::Up => {
                 self.day_actions_cursor = self.day_actions_cursor.saturating_sub(1);
+                return;
             }
-            KeyCode::Enter => {
-                let actions = self.day_actions();
-                if let Some((key_str, _)) = actions.get(self.day_actions_cursor) {
-                    match *key_str {
-                        "e" => {
-                            self.input_mode = InputMode::Normal;
-                            self.copy_current_entry();
-                        }
-                        "d" => {
-                            self.input_mode = InputMode::Normal;
-                            self.cut_current_entry();
-                        }
-                        "m" => {
-                            self.input_mode = InputMode::Normal;
-                            self.copy_current_meal();
-                        }
-                        "n" => {
-                            self.input_mode = InputMode::Normal;
-                            self.cut_current_meal();
-                        }
-                        "r" => {
-                            self.input_mode = InputMode::Normal;
-                            self.clone_previous_day_with_confirm();
-                        }
-                        "c" => {
-                            self.input_mode = InputMode::Normal;
-                            self.copy_previous_day();
-                        }
-                        "y" => {
-                            self.input_mode = InputMode::Normal;
-                            self.copy_current_day();
-                        }
-                        "p" => {
-                            self.input_mode = InputMode::Normal;
-                            self.paste_day();
-                        }
-                        "t" => {
-                            self.input_mode = InputMode::Normal;
-                            self.copy_day_to_today();
-                        }
-                        "T" => {
-                            self.input_mode = InputMode::Normal;
-                            self.clone_day_to_today_with_confirm();
-                        }
-                        "x" => {
-                            self.input_mode = InputMode::ConfirmClearDay;
-                        }
-                        "s" => {
-                            self.open_save_day_template_prompt();
-                        }
-                        "a" => {
-                            self.open_apply_day_template_picker();
-                        }
-                        _ => {
-                            self.input_mode = InputMode::Normal;
-                        }
-                    }
-                }
-            }
-            KeyCode::Char('r') => {
-                self.input_mode = InputMode::Normal;
-                self.clone_previous_day_with_confirm();
-            }
-            KeyCode::Char('y') => {
-                self.input_mode = InputMode::Normal;
-                self.copy_current_day();
-            }
-            KeyCode::Char('p') => {
-                if !self.clipboard.is_empty() || self.clipboard_mode == ClipboardMode::Meal {
-                    self.input_mode = InputMode::Normal;
-                    self.paste_day();
-                }
-            }
-            KeyCode::Char('t') => {
-                let today = Local::now().date_naive();
-                if self.selected_date != today {
-                    self.input_mode = InputMode::Normal;
-                    self.copy_day_to_today();
-                }
-            }
-            KeyCode::Char('T') => {
-                let today = Local::now().date_naive();
-                if self.selected_date != today {
-                    self.input_mode = InputMode::Normal;
-                    self.clone_day_to_today_with_confirm();
-                }
-            }
-            // The menu prints "s" and "a" next to these, so the bare key
-            // has to work — every other row here has the same direct
-            // shortcut alongside the cursor+Enter path. Guarded exactly
-            // as day_actions() gates the rows themselves, so a key that
-            // isn't on screen does nothing.
-            KeyCode::Char('s') => {
-                if !self.diary_entries.is_empty() {
-                    self.open_save_day_template_prompt();
-                }
-            }
-            KeyCode::Char('a') => {
-                if self.has_day_templates {
-                    self.open_apply_day_template_picker();
-                }
-            }
-            KeyCode::Char('e') => {
-                self.input_mode = InputMode::Normal;
-                self.copy_current_entry();
-            }
-            KeyCode::Char('d') => {
-                self.input_mode = InputMode::Normal;
-                self.cut_current_entry();
-            }
-            KeyCode::Char('n') => {
-                self.input_mode = InputMode::Normal;
-                self.cut_current_meal();
-            }
-            KeyCode::Char('x') if !self.diary_entries.is_empty() => {
-                self.input_mode = InputMode::ConfirmClearDay;
-            }
+            KeyCode::Enter => actions.get(self.day_actions_cursor),
+            KeyCode::Char(c) => actions.iter().find(|(shortcut, _)| shortcut.starts_with(c)),
+            _ => None,
+        };
+        // Keyboard shortcuts and Enter must have exactly the same allowed actions.
+        let Some(&(shortcut, _)) = action else {
+            return;
+        };
+        self.input_mode = InputMode::Normal;
+        match shortcut {
+            "e" => self.copy_current_entry(),
+            "d" => self.cut_current_entry(),
+            "m" => self.copy_current_meal(),
+            "n" => self.cut_current_meal(),
+            "r" => self.clone_previous_day_with_confirm(),
+            "c" => self.copy_previous_day(),
+            "y" => self.copy_current_day(),
+            "p" => self.paste_day(),
+            "t" => self.copy_day_to_today(),
+            "T" => self.clone_day_to_today_with_confirm(),
+            "x" => self.confirm_clear_day(),
+            "s" => self.open_save_day_template_prompt(),
+            "a" => self.open_apply_day_template_picker(),
             _ => {}
         }
     }
@@ -3108,17 +3068,7 @@ impl App {
             self.set_status("Already viewing today");
             return;
         }
-        match self.db.copy_day(self.selected_date, today) {
-            Ok(0) => self.set_status("No entries to copy"),
-            Ok(count) => {
-                let from = self.selected_date.format("%b %-d").to_string();
-                self.selected_date = today;
-                self.diary_cursor = 0;
-                self.refresh_diary();
-                self.set_status(&format!("Copied {} entries from {} to today", count, from));
-            }
-            Err(e) => self.set_status(&format!("Error: {}", e)),
-        }
+        self.transfer_day(self.selected_date, today, None);
     }
 
     /// Replace today's diary entries + activities + custom meal slots
@@ -3133,21 +3083,7 @@ impl App {
             self.set_status("Already viewing today");
             return;
         }
-        let source = self.selected_date;
-        match self.db.clone_day_checked(source, today, replace) {
-            Ok(0) => self.set_status("Source day has no entries to clone"),
-            Ok(count) => {
-                let from = source.format("%b %-d").to_string();
-                self.selected_date = today;
-                self.diary_cursor = 0;
-                self.refresh_diary();
-                self.set_status(&format!(
-                    "Cloned {} entries from {} to today (today's prior entries cleared)",
-                    count, from,
-                ));
-            }
-            Err(e) => self.set_status(&format!("Error: {}", e)),
-        }
+        self.transfer_day(self.selected_date, today, Some(replace));
     }
 
     /// Entry point from the menu: if today already has entries,
@@ -3185,6 +3121,7 @@ impl App {
                 self.input_mode = InputMode::Normal;
             }
             _ => {
+                self.pending_clear = None;
                 self.input_mode = InputMode::Normal;
                 self.set_status("Clear cancelled");
             }
@@ -3258,24 +3195,20 @@ impl App {
 
     /// Delete a food entry immediately (no confirm popup). Pushes an
     /// undo action so Ctrl+Z still restores it.
-    fn delete_food_entry_now(&mut self, entry_idx: usize) {
-        let Some(entry) = self.diary_entries.get(entry_idx) else {
-            return;
-        };
-        let id = entry.id;
-        self.push_undo(UndoAction::DeleteEntry { entry_id: id });
-        self.check_write(self.db.delete_diary_entry(id));
+    fn delete_food_entry_now(&mut self, date: NaiveDate, id: i64) {
+        if self
+            .check_write(self.db.delete_confirmed(date, id, false))
+            .is_some()
+        {
+            self.push_undo(UndoAction::DeleteEntry { entry_id: id });
+            self.set_status("Entry deleted (Ctrl+Z to undo)");
+        }
         self.refresh_diary();
-        self.set_status("Entry deleted (Ctrl+Z to undo)");
     }
 
-    /// Delete an activity entry immediately (no confirm popup).
-    fn delete_activity_now(&mut self, entry_idx: usize) {
-        let Some(act) = self.daily_activities.get(entry_idx).cloned() else {
-            return;
-        };
-        self.check_write(self.db.delete_activity(act.id));
-        self.set_status(&format!("Activity '{}' deleted", act.name));
+    fn delete_activity_now(&mut self, date: NaiveDate, id: i64) {
+        self.diary_write(self.db.delete_confirmed(date, id, true));
+        self.set_status("Activity deleted");
         self.refresh_diary();
     }
 
@@ -3284,11 +3217,11 @@ impl App {
             KeyCode::Char('y') | KeyCode::Enter => {
                 if let Some(pd) = self.pending_delete.take() {
                     match pd {
-                        PendingDelete::FoodEntry { entry_idx, .. } => {
-                            self.delete_food_entry_now(entry_idx);
+                        PendingDelete::FoodEntry { date, id, .. } => {
+                            self.delete_food_entry_now(date, id)
                         }
-                        PendingDelete::Activity { entry_idx, .. } => {
-                            self.delete_activity_now(entry_idx);
+                        PendingDelete::Activity { date, id, .. } => {
+                            self.delete_activity_now(date, id)
                         }
                     }
                 }
@@ -3307,7 +3240,7 @@ impl App {
             KeyCode::Char('y') | KeyCode::Enter => {
                 let meal = self.deleting_meal_name.clone();
                 let deleted = self.db.soft_delete_meal(self.selected_date, &meal);
-                self.check_write(deleted);
+                self.diary_write(deleted);
 
                 self.input_mode = InputMode::Normal;
                 self.refresh_diary();
@@ -3922,39 +3855,26 @@ impl App {
         }
     }
 
-    fn clear_current_day(&mut self) {
-        let count = self.diary_entries.len();
-        if count == 0 {
-            self.set_status("Day is already empty");
-            return;
+    fn confirm_clear_day(&mut self) {
+        if let Some(counts) = self.check_write(self.db.day_counts(self.selected_date)) {
+            self.pending_clear = Some(counts);
+            self.input_mode = InputMode::ConfirmClearDay;
         }
-        let date_str = self.selected_date.format("%Y-%m-%d").to_string();
-        let ts_expr = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
-        let conn = self.db.conn();
-        let _ = conn.execute(
-            &format!(
-                "UPDATE diary_entries SET deleted_at = {ts_expr}
-                 WHERE date = ?1 AND deleted_at IS NULL"
-            ),
-            rusqlite::params![date_str],
-        );
-        let _ = conn.execute(
-            &format!(
-                "UPDATE activity_entries SET deleted_at = {ts_expr}
-                 WHERE date = ?1 AND deleted_at IS NULL"
-            ),
-            rusqlite::params![date_str],
-        );
-        let _ = conn.execute(
-            &format!(
-                "UPDATE daily_meals SET deleted_at = {ts_expr}
-                 WHERE date = ?1 AND deleted_at IS NULL"
-            ),
-            rusqlite::params![date_str],
-        );
-        self.diary_cursor = 0;
+    }
+
+    fn clear_current_day(&mut self) {
+        let Some(expected) = self.pending_clear.take() else {
+            return;
+        };
+        let result = self.db.clear_day(self.selected_date, Some(expected));
+        if let Some(counts) = self.diary_write(result) {
+            self.diary_cursor = 0;
+            self.set_status(&format!(
+                "Cleared {} foods, {} activities and {} meal slots",
+                counts.foods, counts.activities, counts.meals
+            ));
+        }
         self.refresh_diary();
-        self.set_status(&format!("Cleared {} entries", count));
     }
 
     // ── Create Food Picker ────────────────────────────
@@ -4257,7 +4177,10 @@ impl App {
                 } else {
                     match self.db.add_daily_meal(self.selected_date, &name) {
                         Ok(true) => {
-                            self.push_undo(UndoAction::AddMeal { name: name.clone() });
+                            self.push_undo(UndoAction::AddMeal {
+                                date: self.selected_date,
+                                name: name.clone(),
+                            });
                             self.refresh_diary();
                             self.set_status(&format!("Added meal: {} (Ctrl+Z to undo)", name));
                         }
@@ -4381,6 +4304,7 @@ impl App {
         let (id, name) = (t.id, t.name.clone());
         match self.db.apply_day_template(id, self.selected_date, replace) {
             Ok(count) => {
+                self.undo_stack.clear();
                 self.refresh_diary();
                 self.set_status(&format!(
                     "Applied '{}' — {} entr{}{}",
@@ -6447,7 +6371,7 @@ impl App {
             }
             KeyCode::Enter => {
                 if self.input_buffer.trim().is_empty() {
-                    self.check_write(self.db.delete_weight(self.selected_date));
+                    self.diary_write(self.db.delete_weight(self.selected_date));
                     self.set_status("⚖ Weight cleared");
                 } else if let Ok(val) = self.input_buffer.parse::<f64>() {
                     if val > 0.0 {
@@ -6456,7 +6380,7 @@ impl App {
                         } else {
                             val / 2.20462
                         };
-                        self.check_write(self.db.log_weight(self.selected_date, kg, None));
+                        self.diary_write(self.db.log_weight(self.selected_date, kg, None));
                         let unit = if self.weight_unit_kg { "kg" } else { "lbs" };
                         self.set_status(&format!("⚖ Weight: {:.1}{}", val, unit));
                     }
@@ -6483,11 +6407,11 @@ impl App {
             }
             KeyCode::Enter => {
                 if self.input_buffer.trim().is_empty() {
-                    self.check_write(self.db.delete_body_fat(self.selected_date));
+                    self.diary_write(self.db.delete_body_fat(self.selected_date));
                     self.set_status("Body fat cleared");
                 } else if let Ok(val) = self.input_buffer.parse::<f64>() {
                     if val > 0.0 && val <= 100.0 {
-                        self.check_write(self.db.log_body_fat(self.selected_date, val, None));
+                        self.diary_write(self.db.log_body_fat(self.selected_date, val, None));
                         self.set_status(&format!("Body fat: {:.1}%", val));
                     } else {
                         self.set_status("Body fat must be between 0 and 100%");
@@ -7055,7 +6979,7 @@ impl App {
             .latest_weight_on_or_before(self.selected_date)
             .map(|(_, w, _)| w);
         let kcal = crate::activities::kcal_from_met(activity.met, weight, dur);
-        self.check_write(self.db.add_activity_full(
+        self.diary_write(self.db.add_activity_full(
             self.selected_date,
             &activity.name,
             kcal as i32,
@@ -7148,9 +7072,9 @@ impl App {
         let included = self.activity_input_included;
         let editing = self.editing_activity_id.is_some();
         if let Some(id) = self.editing_activity_id {
-            self.check_write(self.db.update_activity(id, &name, kcal, included));
+            self.diary_write(self.db.update_activity(id, &name, kcal, included));
         } else {
-            self.check_write(
+            self.diary_write(
                 self.db
                     .add_activity(self.selected_date, &name, kcal, included),
             );
@@ -9189,7 +9113,7 @@ mod tests {
             .unwrap();
         app.refresh_diary();
 
-        app.input_mode = InputMode::ConfirmClearDay;
+        app.confirm_clear_day();
         app.handle_confirm_clear_day_key(key(KeyCode::Esc));
         assert_eq!(app.input_mode, InputMode::Normal);
         assert_eq!(
@@ -9198,7 +9122,7 @@ mod tests {
             "cancelling Clear Day must not clear the day"
         );
 
-        app.input_mode = InputMode::ConfirmClearDay;
+        app.confirm_clear_day();
         app.handle_confirm_clear_day_key(key(KeyCode::Enter));
         assert!(app.db.get_diary_entries(date).unwrap().is_empty());
     }
@@ -11046,6 +10970,7 @@ mod tests {
         let mut app = test_app();
         let initial_meals = app.meals.len();
         app.push_undo(UndoAction::AddMeal {
+            date: app.selected_date,
             name: "Brunch".to_string(),
         });
         app.db.add_daily_meal(app.selected_date, "Brunch").unwrap();

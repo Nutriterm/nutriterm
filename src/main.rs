@@ -2627,15 +2627,18 @@ fn cmd_day(db: &Database, action: DayAction, json: bool) -> Result<()> {
             let source = target
                 .pred_opt()
                 .ok_or_else(|| anyhow!("No previous day"))?;
-            let count = db.clone_day_checked(source, target, replace).map_err(|e| {
+            let count = db.clone_day_report(source, target, replace).map_err(|e| {
                 anyhow!("{e} Use --replace to overwrite the target or day copy to append.")
             })?;
             if json {
                 print_json(serde_json::json!({
-                    "ok": true, "from": source.to_string(), "to": target.to_string(), "copied": count,
+                    "ok": true, "from": source.to_string(), "to": target.to_string(), "copied": count.foods, "activities": count.activities,
                 }))?;
             } else {
-                println!("Cloned {count} food entries from {source} to {target}.");
+                println!(
+                    "Cloned {} food entries and {} activities from {source} to {target}.",
+                    count.foods, count.activities
+                );
             }
             Ok(())
         }
@@ -2647,16 +2650,17 @@ fn cmd_day(db: &Database, action: DayAction, json: bool) -> Result<()> {
             // today without erasing what's already there. Use clone_day
             // (destructive) via the `nutriterm day clone` subcommand
             // when you want a true mirror.
-            let count = db.copy_day(source, target)?;
+            let count = db.copy_day_report(source, target)?;
             if json {
                 print_json(serde_json::json!({
-                    "ok": true, "from": source.to_string(), "to": target.to_string(), "copied": count,
+                    "ok": true, "from": source.to_string(), "to": target.to_string(), "copied": count.foods, "activities": count.activities,
                 }))?;
             } else {
                 println!(
-                    "Copied {} entr{} from {} to today ({}).",
-                    count,
-                    if count == 1 { "y" } else { "ies" },
+                    "Copied {} entr{} and {} activities from {} to today ({}).",
+                    count.foods,
+                    if count.foods == 1 { "y" } else { "ies" },
+                    count.activities,
                     source,
                     target
                 );
@@ -2669,16 +2673,17 @@ fn cmd_day(db: &Database, action: DayAction, json: bool) -> Result<()> {
             let target = NaiveDate::parse_from_str(&to, "%Y-%m-%d")
                 .with_context(|| format!("invalid target date '{}'", to))?;
             // Overlay semantics — see CopyToToday for rationale.
-            let count = db.copy_day(source, target)?;
+            let count = db.copy_day_report(source, target)?;
             if json {
                 print_json(serde_json::json!({
-                    "ok": true, "from": source.to_string(), "to": target.to_string(), "copied": count,
+                    "ok": true, "from": source.to_string(), "to": target.to_string(), "copied": count.foods, "activities": count.activities,
                 }))?;
             } else {
                 println!(
-                    "Copied {} entr{} from {} to {}.",
-                    count,
-                    if count == 1 { "y" } else { "ies" },
+                    "Copied {} entr{} and {} activities from {} to {}.",
+                    count.foods,
+                    if count.foods == 1 { "y" } else { "ies" },
+                    count.activities,
                     source,
                     target
                 );
@@ -2687,27 +2692,16 @@ fn cmd_day(db: &Database, action: DayAction, json: bool) -> Result<()> {
         }
         DayAction::Clear { date } => {
             let date = parse_date_or_today(date.as_deref())?;
-            let entries = db.get_diary_entries(date)?;
-            let count = entries.len();
-            let now = chrono::Utc::now().to_rfc3339();
-            db.conn().execute(
-                "UPDATE diary_entries SET deleted_at = ?1
-                 WHERE date = ?2 AND deleted_at IS NULL",
-                rusqlite::params![now, date.format("%Y-%m-%d").to_string()],
-            )?;
-            db.conn().execute(
-                "UPDATE activity_entries SET deleted_at = ?1
-                 WHERE date = ?2 AND deleted_at IS NULL",
-                rusqlite::params![now, date.format("%Y-%m-%d").to_string()],
-            )?;
+            let count = db.clear_day(date, None)?;
             if json {
                 print_json(serde_json::json!({
-                    "ok": true, "date": date.to_string(), "cleared_entries": count,
+                    "ok": true, "date": date.to_string(), "cleared_entries": count.foods,
+                    "cleared_activities": count.activities,
                 }))?;
             } else {
                 println!(
-                    "Cleared {} entry ({} diary, plus activities) on {}.",
-                    count, count, date
+                    "Cleared {} food entries and {} activities on {date}.",
+                    count.foods, count.activities
                 );
             }
             Ok(())

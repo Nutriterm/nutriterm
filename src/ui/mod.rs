@@ -665,11 +665,19 @@ fn render_status_bar(f: &mut Frame, app: &App, area: Rect) {
     ];
 
     if let Some(ref msg) = app.status_msg {
-        spans.push(Span::raw("  "));
-        spans.push(Span::styled(
-            format!(" {} ", msg),
-            Style::default().fg(app.theme.good),
-        ));
+        let color = if msg.starts_with("Couldn't save") || msg.starts_with("Error:") {
+            app.theme.danger
+        } else {
+            app.theme.good
+        };
+        let message = Span::styled(format!(" {msg} "), Style::default().fg(color));
+        if spans.iter().map(Span::width).sum::<usize>() + message.width() + 2 > area.width as usize
+        {
+            spans.clear();
+        } else {
+            spans.push(Span::raw("  "));
+        }
+        spans.push(message);
     }
 
     f.render_widget(Paragraph::new(Line::from(spans)), area);
@@ -1195,8 +1203,8 @@ fn render_confirm_replace_with_template(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn render_confirm_clear_day(f: &mut Frame, app: &App, area: Rect) {
-    let width = 40u16.min(area.width);
-    let height = 5u16.min(area.height);
+    let width = 56u16.min(area.width);
+    let height = 7u16.min(area.height);
     let x = (area.width.saturating_sub(width)) / 2;
     let y = (area.height.saturating_sub(height)) / 2;
     let overlay = Rect::new(x, y, width, height);
@@ -1216,11 +1224,15 @@ fn render_confirm_clear_day(f: &mut Frame, app: &App, area: Rect) {
     let inner = block.inner(overlay);
     f.render_widget(block, overlay);
 
-    let count = app.diary_entries.len();
+    let counts = app.pending_clear.unwrap_or_default();
     let lines = vec![
-        Line::from(Span::styled(
-            format!("  Delete all {} entries?", count),
-            Style::default().fg(app.theme.fg),
+        Line::from(format!(
+            "  Clear {}? This cannot be undone.",
+            app.selected_date
+        )),
+        Line::from(format!(
+            "  {} foods, {} activities, {} saved meal slots",
+            counts.foods, counts.activities, counts.meals
         )),
         Line::from(""),
         Line::from(vec![

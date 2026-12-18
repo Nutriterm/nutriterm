@@ -8,6 +8,20 @@ use crate::food::{
     ClipboardEntry, DiaryEntry, Food, FoodPortion, MacroSummary, NutrientValue, DEFAULT_MEALS,
 };
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DayCounts {
+    pub foods: usize,
+    pub activities: usize,
+    pub meals: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct WaterChange {
+    date: NaiveDate,
+    removed: Vec<i64>,
+    added: Option<i64>,
+}
+
 /// The rows created by one paste, scoped to the destination date.
 #[derive(Debug, Clone)]
 pub struct DiaryPaste {
@@ -912,7 +926,7 @@ impl Database {
         let entry_count: i64 = self
             .conn
             .query_row(
-                "SELECT COUNT(*) FROM diary_entries WHERE date = ?1 AND meal = ?2",
+                "SELECT COUNT(*) FROM diary_entries WHERE date = ?1 AND meal = ?2 AND deleted_at IS NULL",
                 params![date_str, name],
                 |row| row.get(0),
             )
@@ -1065,10 +1079,64 @@ impl Database {
     /// add any meal slots from the source that the target doesn't
     /// already have. Returns the number of diary entries copied.
     pub fn copy_day(&self, from_date: NaiveDate, to_date: NaiveDate) -> Result<usize> {
-        // A target with no meal rows shows the global template: the copy
-        // adds to those meals, as on a day that has them written.
-        self.ensure_daily_meals(to_date)?;
-        self.copy_day_onto(from_date, to_date)
+        Ok(self.copy_day_report(from_date, to_date)?.foods)
+    }
+
+    pub fn copy_day_report(&self, from: NaiveDate, to: NaiveDate) -> Result<DayCounts> {
+        anyhow::ensure!(from != to, "Choose two different dates");
+        let tx = self.conn.unchecked_transaction()?;
+        let counts = self.day_counts(from)?;
+        if counts.foods + counts.activities > 0 {
+            self.ensure_daily_meals(to)?;
+            self.copy_day_onto(from, to)?;
+            tx.commit()?;
+        }
+        Ok(counts)
+    }
+
+    pub fn day_counts(&self, date: NaiveDate) -> Result<DayCounts> {
+        Ok(self.conn.query_row(
+            "SELECT (SELECT count(*) FROM diary_entries WHERE date=?1 AND deleted_at IS NULL),
+                    (SELECT count(*) FROM activity_entries WHERE date=?1 AND deleted_at IS NULL),
+                    (SELECT count(*) FROM daily_meals WHERE date=?1 AND deleted_at IS NULL)",
+            [date.to_string()],
+            |r| {
+                Ok(DayCounts {
+                    foods: r.get::<_, i64>(0)? as usize,
+                    activities: r.get::<_, i64>(1)? as usize,
+                    meals: r.get::<_, i64>(2)? as usize,
+                })
+            },
+        )?)
+    }
+
+    /// The TUI confirms meal layout removal. CLI day clear keeps the layout.
+    pub fn clear_day(&self, date: NaiveDate, confirmed: Option<DayCounts>) -> Result<DayCounts> {
+        let tx = self.conn.unchecked_transaction()?;
+        let counts = self.day_counts(date)?;
+        if let Some(expected) = confirmed {
+            anyhow::ensure!(
+                counts == expected,
+                "Day changed. Review it before clearing."
+            );
+            tx.execute(
+                "UPDATE daily_meals SET deleted_at = CURRENT_TIMESTAMP
+                        WHERE date=?1 AND deleted_at IS NULL",
+                [date.to_string()],
+            )?;
+        }
+        tx.execute(
+            "UPDATE activity_entries SET deleted_at = CURRENT_TIMESTAMP
+                    WHERE date=?1 AND deleted_at IS NULL",
+            [date.to_string()],
+        )?;
+        tx.execute(
+            "UPDATE diary_entries SET deleted_at = CURRENT_TIMESTAMP
+                    WHERE date=?1 AND deleted_at IS NULL",
+            [date.to_string()],
+        )?;
+        tx.commit()?;
+        Ok(counts)
     }
 
     /// [`Self::copy_day`] without stamping the target's meals first:
@@ -1137,8 +1205,7 @@ impl Database {
                     row.get(4)?,
                 ))
             })?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<rusqlite::Result<_>>()?;
 
         if !activities.is_empty() {
             let next_activity_order: i32 = self
@@ -1255,25 +1322,25 @@ impl Database {
         to_date: NaiveDate,
         replace: bool,
     ) -> Result<usize> {
+        Ok(self.clone_day_report(from_date, to_date, replace)?.foods)
+    }
+
+    pub fn clone_day_report(
+        &self,
+        from_date: NaiveDate,
+        to_date: NaiveDate,
+        replace: bool,
+    ) -> Result<DayCounts> {
         anyhow::ensure!(from_date != to_date, "Choose two different dates");
         let tx = rusqlite::Transaction::new_unchecked(
             &self.conn,
             rusqlite::TransactionBehavior::Immediate,
         )?;
-        let from_str = from_date.format("%Y-%m-%d").to_string();
-        let to_str = to_date.format("%Y-%m-%d").to_string();
+        let to_str = to_date.to_string();
         let now_expr = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
-
-        let source_has_rows: bool = self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM diary_entries
-                            WHERE date = ?1 AND deleted_at IS NULL)
-                 OR EXISTS(SELECT 1 FROM activity_entries
-                            WHERE date = ?1 AND deleted_at IS NULL)",
-            params![from_str],
-            |row| row.get(0),
-        )?;
-        if !source_has_rows {
-            return Ok(0);
+        let counts = self.day_counts(from_date)?;
+        if counts.foods + counts.activities == 0 {
+            return Ok(DayCounts::default());
         }
 
         anyhow::ensure!(
@@ -1306,9 +1373,9 @@ impl Database {
         // Now `to_date` is empty; copy_day's "skip if already live"
         // guard becomes a no-op and source entries + meals land
         // unchanged.
-        let count = self.copy_day_onto(from_date, to_date)?;
+        self.copy_day_onto(from_date, to_date)?;
         tx.commit()?;
-        Ok(count)
+        Ok(counts)
     }
 
     // ── Day templates ────────────────────────────────
@@ -1327,6 +1394,7 @@ impl Database {
     /// the new template id. An empty day is allowed — the user may want
     /// to build one up entry by entry.
     pub fn save_day_as_template(&self, date: NaiveDate, name: &str) -> Result<i64> {
+        let tx = self.conn.unchecked_transaction()?;
         let date_str = date.format("%Y-%m-%d").to_string();
         let now = Utc::now().to_rfc3339();
 
@@ -1347,6 +1415,7 @@ impl Database {
             params![template_id, now, date_str],
         )?;
 
+        tx.commit()?;
         Ok(template_id)
     }
 
@@ -1385,6 +1454,29 @@ impl Database {
         date: NaiveDate,
         replace: bool,
     ) -> Result<usize> {
+        let tx = self.conn.unchecked_transaction()?;
+        let written = self.apply_template_rows(template_id, date, replace)?;
+        tx.commit()?;
+        Ok(written)
+    }
+
+    // Both explicit application and the default-on-first-visit path own a transaction.
+    fn apply_template_rows(
+        &self,
+        template_id: i64,
+        date: NaiveDate,
+        replace: bool,
+    ) -> Result<usize> {
+        let count: Option<i64> = self.conn.query_row(
+            "SELECT (SELECT count(*) FROM day_template_entries WHERE template_id = ?1 AND deleted_at IS NULL)
+             FROM day_templates WHERE id = ?1 AND deleted_at IS NULL",
+            [template_id], |r| r.get(0),
+        ).optional()?;
+        let expected = count.ok_or_else(|| anyhow::anyhow!("Template no longer exists"))?;
+        anyhow::ensure!(
+            !replace || expected > 0,
+            "Cannot replace a day with an empty template"
+        );
         let date_str = date.format("%Y-%m-%d").to_string();
         let now = Utc::now().to_rfc3339();
 
@@ -1432,6 +1524,10 @@ impl Database {
             params![date_str, now, template_id],
         )?;
 
+        anyhow::ensure!(
+            written as i64 == expected,
+            "Incomplete template. Day unchanged."
+        );
         self.conn.execute(
             "INSERT OR REPLACE INTO day_template_applications
                  (date, template_id, applied_at) VALUES (?1, ?2, ?3)",
@@ -1442,6 +1538,7 @@ impl Database {
     }
 
     pub fn delete_day_template(&self, template_id: i64) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
         let now = Utc::now().to_rfc3339();
         self.conn.execute(
             "UPDATE day_templates SET deleted_at = ?1, updated_at = ?1, is_default = 0
@@ -1453,6 +1550,7 @@ impl Database {
              WHERE template_id = ?2 AND deleted_at IS NULL",
             params![now, template_id],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -1508,7 +1606,7 @@ impl Database {
         if used {
             return Ok(None);
         }
-        let count = self.apply_day_template(template_id, date, false)?;
+        let count = self.apply_template_rows(template_id, date, false)?;
         tx.commit()?;
         Ok(Some(count))
     }
@@ -1900,6 +1998,20 @@ impl Database {
             .collect::<rusqlite::Result<_>>()?;
 
         Ok(rows)
+    }
+
+    /// A prompt must still refer to the same live row on the same date.
+    pub fn delete_confirmed(&self, date: NaiveDate, id: i64, activity: bool) -> Result<()> {
+        let sql = if activity {
+            "UPDATE activity_entries SET deleted_at = CURRENT_TIMESTAMP
+             WHERE id = ?1 AND date = ?2 AND deleted_at IS NULL"
+        } else {
+            "UPDATE diary_entries SET deleted_at = CURRENT_TIMESTAMP
+             WHERE id = ?1 AND date = ?2 AND deleted_at IS NULL"
+        };
+        let changed = self.conn.execute(sql, params![id, date.to_string()])?;
+        anyhow::ensure!(changed == 1, "Entry changed. Nothing deleted.");
+        Ok(())
     }
 
     pub fn delete_diary_entry(&self, entry_id: i64) -> Result<()> {
@@ -2397,6 +2509,53 @@ impl Database {
     }
 
     // ── Water Tracking ────────────────────────────────────
+
+    /// Record exactly which pours were replaced, including a partial last cup.
+    pub fn change_water(&self, date: NaiveDate, delta: i32) -> Result<WaterChange> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut change = WaterChange {
+            date,
+            removed: Vec::new(),
+            added: None,
+        };
+        let mut remaining = delta;
+        while remaining < 0 {
+            let id: i64 = tx.query_row(
+                "SELECT id FROM water_log WHERE date=?1 AND deleted_at IS NULL ORDER BY id DESC LIMIT 1",
+                [date.to_string()], |r| r.get(0),
+            )?;
+            let amount = self
+                .undo_last_water(date)?
+                .ok_or_else(|| anyhow::anyhow!("Water changed"))?;
+            change.removed.push(id);
+            remaining += amount;
+        }
+        if remaining > 0 {
+            change.added = Some(self.log_water(date, remaining)?);
+        }
+        tx.commit()?;
+        Ok(change)
+    }
+
+    pub fn undo_water_change(&self, change: &WaterChange) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        if let Some(id) = change.added {
+            let count = tx.execute(
+                "UPDATE water_log SET deleted_at=CURRENT_TIMESTAMP WHERE id=?1 AND date=?2 AND deleted_at IS NULL",
+                params![id, change.date.to_string()],
+            )?;
+            anyhow::ensure!(count == 1, "Water entry already changed");
+        }
+        for id in &change.removed {
+            let count = tx.execute(
+                "UPDATE water_log SET deleted_at=NULL WHERE id=?1 AND date=?2 AND deleted_at IS NOT NULL",
+                params![id, change.date.to_string()],
+            )?;
+            anyhow::ensure!(count == 1, "Water entry already changed");
+        }
+        tx.commit()?;
+        Ok(())
+    }
 
     /// Log water intake (amount in ml).
     pub fn log_water(&self, date: NaiveDate, amount_ml: i32) -> Result<i64> {
