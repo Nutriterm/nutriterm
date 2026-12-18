@@ -10,10 +10,60 @@ use ratatui::Frame;
 
 use crate::app::{App, InputMode};
 use crate::nutrition;
+pub(crate) use plot::Fill;
 use plot::{Dots, Scale};
+use unicode_width::UnicodeWidthStr;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Cursor {
+    Soft,
+    Ticks,
+    Solo,
+    Original,
+}
+
+impl Cursor {
+    pub(crate) fn from_setting(value: Option<&str>) -> Self {
+        match value {
+            Some("ticks") => Self::Ticks,
+            Some("solo") => Self::Solo,
+            Some("original") => Self::Original,
+            _ => Self::Soft,
+        }
+    }
+
+    pub(crate) fn setting(self) -> &'static str {
+        match self {
+            Self::Soft => "soft",
+            Self::Ticks => "ticks",
+            Self::Solo => "solo",
+            Self::Original => "original",
+        }
+    }
+
+    pub(crate) fn next(self) -> Self {
+        match self {
+            Self::Soft => Self::Ticks,
+            Self::Ticks => Self::Solo,
+            Self::Solo => Self::Original,
+            Self::Original => Self::Soft,
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Soft => "Soft guide",
+            Self::Ticks => "Axis ticks",
+            Self::Solo => "Solo",
+            Self::Original => "Original",
+        }
+    }
+}
 
 const METRIC_WEIGHT: i64 = -1;
 const METRIC_WATER: i64 = -2;
+// Private cache key. All percentage-based goals share the calorie series.
+const DAILY_BUDGET: i64 = -3;
 const HISTORY: usize = 6; // Days before the visible window needed by the first 7-day mean.
 
 struct Series {
@@ -22,6 +72,7 @@ struct Series {
     color: Color,
     samples: Vec<Option<f64>>,
     refs: Vec<(f64, &'static str)>,
+    daily_targets: Vec<Option<f64>>,
 }
 
 fn average(slice: &[Option<f64>]) -> Option<f64> {
@@ -63,6 +114,7 @@ impl Series {
             color: metric_color(app, id),
             samples,
             refs: metric_reference_lines(app, id, profile, budget),
+            daily_targets: target_history(app, id, start, profile),
         }
     }
     fn values(&self) -> &[Option<f64>] {
@@ -93,6 +145,43 @@ impl Series {
             .find(|(_, label)| *label != "UL")
             .map(|r| r.0)
     }
+}
+
+// A selected day's goal belongs in the caption. Using it for the entire
+// plot made every dash and sometimes the axis move on a cursor step.
+fn target_history(
+    app: &App,
+    id: i64,
+    start: NaiveDate,
+    profile: &crate::db::UserProfile,
+) -> Vec<Option<f64>> {
+    let split = profile.nutrition_mode == "macros"
+        && matches!(
+            id,
+            nutrition::PROTEIN | nutrition::CARBOHYDRATE | nutrition::TOTAL_FAT
+        );
+    if app.chart_focus || (id != nutrition::ENERGY_KCAL && !split) {
+        return Vec::new();
+    }
+    let budgets = app.cached_trend(DAILY_BUDGET, app.trend_days, || {
+        let today = Local::now().date_naive();
+        (0..app.trend_days)
+            .filter_map(|age| {
+                let date = today - chrono::Duration::days(i64::from(age));
+                app.budget_on(date, profile).map(|v| (date, v))
+            })
+            .collect()
+    });
+    let targets = app.cached_targets();
+    let mut daily = vec![None; app.chart_days()];
+    for (date, budget) in budgets {
+        if let Some(day) = daily.get_mut((date - start).num_days() as usize) {
+            *day = targets
+                .goal(id, profile, Some(budget))
+                .and_then(|goal| goal.rda);
+        }
+    }
+    daily
 }
 
 fn number(v: f64) -> String {
@@ -245,7 +334,7 @@ fn picker(app: &App, area: Rect) -> (Rect, usize) {
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum Hit {
-    Day(usize),
+    Day(usize, usize), // slot, days back from today
     Slot(usize),
     Picker(usize),
     Item(usize),
@@ -299,10 +388,42 @@ pub(crate) fn hit(app: &App, area: Rect, x: u16, y: u16) -> Option<Hit> {
                 plot.width as usize,
                 app.chart_days(),
             );
-            return Some(Hit::Day(app.chart_scroll + age));
+            let parked =
+                !app.chart_focus && app.trace_cursor == Cursor::Solo && slot != app.chart_slot;
+            return Some(Hit::Day(
+                slot,
+                if parked { age } else { app.chart_scroll + age },
+            ));
         }
     }
     None
+}
+
+pub(super) fn hints(app: &App, screen: Rect, available: usize) -> String {
+    let area = Rect::new(0, 3, screen.width, screen.height.saturating_sub(4));
+    if matches!(Layout::for_area(app, area), Layout::List) {
+        let long = "←/→:day  ↑/↓:slot  5-0:focus  b:focus  m:metric  +/-:zoom  t:latest  ?:help";
+        if long.width() <= available {
+            return long.into();
+        }
+        return "b:focus  m:metric  ←/→:day  ?:help".into();
+    }
+    let fill = app.trace_fill.label();
+    let axis = if app.trace_zero { "Zero" } else { "Auto" };
+    let cursor = app.trace_cursor.label();
+    let settings = format!("f:fill [{fill}]  y:axis [{axis}]  c:cursor [{cursor}]");
+    for navigation in [
+        "←→:day  ↑↓:slot  5-0:focus  b:focus  m:metric  +/-:zoom  t:latest",
+        "←→:day  ↑↓:slot  b:focus  m:metric  +/-:zoom",
+        "←→:day  ↑↓:slot  b:focus",
+        "b:focus",
+    ] {
+        let line = format!("{settings}  {navigation}  ?:help");
+        if line.width() <= available {
+            return line;
+        }
+    }
+    format!("f:[{fill}]  y:[{axis}]  c:[{cursor}]  ?:help")
 }
 
 pub fn render(f: &mut Frame, app: &App, area: Rect) {
@@ -311,9 +432,23 @@ pub fn render(f: &mut Frame, app: &App, area: Rect) {
     let start = Local::now().date_naive()
         - chrono::Duration::days((app.chart_scroll + app.chart_days() - 1) as i64);
     let profile = app.db.get_profile().unwrap_or_default();
-    let budget = app.budget_on(start + chrono::Duration::days(selected as i64), &profile);
+    // Focus has a single-day reference. Traces reads its captions and
+    // plotted targets from the same cached series, independent of hover.
+    let budget = if app.chart_focus {
+        app.budget_on(start + chrono::Duration::days(selected as i64), &profile)
+    } else {
+        None
+    };
+    let solo = app.trace_cursor == Cursor::Solo && matches!(layout, Layout::Plots { .. });
+    let latest_start = start + chrono::Duration::days(app.chart_scroll as i64);
     let series: Vec<_> = (0..6)
-        .map(|slot| Series::load(app, slot, start, &profile, budget))
+        .map(|slot| {
+            if solo && slot != app.chart_slot {
+                Series::load(app, slot, latest_start, &profile, None)
+            } else {
+                Series::load(app, slot, start, &profile, budget)
+            }
+        })
         .collect();
     match layout {
         Layout::Plots { columns } => {
@@ -335,7 +470,11 @@ pub fn render(f: &mut Frame, app: &App, area: Rect) {
                         Style::new().fg(app.theme.border),
                     );
                 }
-                chart(f, app, panel, s, start, selected);
+                if solo && s.slot != app.chart_slot {
+                    chart(f, app, panel, s, latest_start, app.chart_days() - 1);
+                } else {
+                    chart(f, app, panel, s, start, selected);
+                }
             }
         }
         Layout::Focus | Layout::List => {
@@ -387,19 +526,89 @@ fn name(app: &App, s: &Series) -> Line<'static> {
     ])
 }
 
+// Like Profile, put a single line in the series color beside the snapped
+// reading. Try the other side and nearby rows before covering the trace.
+fn point_label(
+    f: &mut Frame,
+    app: &App,
+    plot: Rect,
+    point: (u16, u16),
+    label: &str,
+    color: Color,
+    target: Option<&Dots>,
+) {
+    let (x, y) = point;
+    let w = (label.width() as u16).min(plot.width);
+    let mut best = None;
+    let nearby = [y.saturating_sub(1), y.saturating_add(1), y];
+    let further = (2..plot.height).flat_map(|d| [y.saturating_sub(d), y.saturating_add(d)]);
+    for row in nearby
+        .into_iter()
+        .chain(further)
+        .filter(|r| (plot.y..plot.bottom()).contains(r))
+    {
+        for left in [x.saturating_add(2), x.saturating_sub(w + 1)] {
+            let left = left.clamp(plot.x, plot.right() - w);
+            if row == y && (left..left + w).contains(&x) {
+                continue;
+            }
+            if target
+                .is_some_and(|t| (left..left + w).any(|col| t.covers(col - plot.x, row - plot.y)))
+            {
+                continue;
+            }
+            let overlap: usize = (left..left + w)
+                .map(|col| {
+                    let cell = &f.buffer_mut()[(col, row)];
+                    match cell.symbol() {
+                        " " | "·" | "┊" | "│" | "░" | "▒" => 0,
+                        "╌" => 1,
+                        _ => w as usize + 1,
+                    }
+                })
+                .sum();
+            if best.is_none_or(|(score, _, _)| overlap < score) {
+                best = Some((overlap, left, row));
+            }
+        }
+        if matches!(best, Some((0, _, _))) {
+            break;
+        }
+    }
+    let style = Style::new()
+        .fg(color)
+        .add_modifier(Modifier::BOLD)
+        .remove_modifier(Modifier::DIM);
+    if let Some((_, left, row)) = best {
+        super::clear(f, app, Rect::new(left, row, w, 1));
+        f.buffer_mut()
+            .set_stringn(left, row, label, w as usize, style);
+    }
+    f.buffer_mut()[point].set_char('●').set_style(style);
+}
+
 fn chart(f: &mut Frame, app: &App, area: Rect, s: &Series, start: NaiveDate, selected: usize) {
     let values = s.values();
     let theme = &app.theme;
     let emph = Style::new().fg(s.color).add_modifier(Modifier::BOLD);
     let dim = Style::new().fg(theme.fg_dim);
     let weight = s.id == METRIC_WEIGHT;
-    pair(
-        f,
-        area,
-        name(app, s),
-        Span::styled(s.display(values[selected]), emph),
-    );
-    let captions = if weight {
+    let mode = if app.chart_focus {
+        Cursor::Original
+    } else {
+        app.trace_cursor
+    };
+    let date = start + chrono::Duration::days(selected as i64);
+    let mut amount = s.display(values[selected]);
+    if mode == Cursor::Solo {
+        amount = format!("{} · {amount}", date.format("%b %-d"));
+    }
+    pair(f, area, name(app, s), Span::styled(amount, emph));
+    let captions = if !s.daily_targets.is_empty() {
+        s.daily_targets[selected]
+            .map(|v| format!("Target {}", number(v)))
+            .unwrap_or_default()
+    } else if weight {
         let mut points = values.iter().flatten();
         match (points.next(), points.next_back()) {
             (Some(first), Some(last)) => format!("Δ {:+.1} kg", last - first),
@@ -471,7 +680,15 @@ fn chart(f: &mut Frame, app: &App, area: Rect, s: &Series, start: NaiveDate, sel
     if let Some(m) = &means {
         extent.extend(m);
     }
-    let Some(scale) = Scale::new(&extent, s.target(), app.chart_focus && !weight) else {
+    if !s.daily_targets.is_empty() && values.iter().any(Option::is_some) {
+        extent.extend_from_slice(&s.daily_targets);
+    }
+    let zero = if app.chart_focus {
+        !weight
+    } else {
+        app.trace_zero
+    };
+    let Some(scale) = Scale::new(&extent, s.target(), zero) else {
         f.buffer_mut().set_string(
             plot.x,
             plot.y + plot.height / 2,
@@ -482,14 +699,29 @@ fn chart(f: &mut Frame, app: &App, area: Rect, s: &Series, start: NaiveDate, sel
     };
     let height = plot.height as usize;
     let width = plot.width as usize;
+    let mut dots = Dots::new(plot);
+    if !app.chart_focus {
+        dots.plot(values, scale);
+        dots.fill(f, plot, app.trace_fill, s.color, theme.bg);
+    }
     for (v, y) in [(scale.high, plot.y), (scale.low, plot.bottom() - 1)] {
         let label = number(v);
         f.buffer_mut()
             .set_stringn(area.x, y, format!("{label:>7}"), 7, dim);
         for x in (plot.x..plot.right()).step_by(2) {
-            f.buffer_mut()[(x, y)].set_char('·').set_fg(theme.grid);
+            let cell = &mut f.buffer_mut()[(x, y)];
+            if cell.symbol() == " " {
+                cell.set_char('·').set_fg(theme.grid);
+            }
         }
     }
+    // Use the same subcell positions as the readings. Interpolate between
+    // consecutive daily goals only, leaving unknown dates blank.
+    let target = (!s.daily_targets.is_empty()).then(|| {
+        let mut path = Dots::new(plot);
+        path.plot(&s.daily_targets, scale);
+        path
+    });
     for &(val, label) in &s.refs {
         if val < scale.low || val > scale.high {
             continue;
@@ -507,12 +739,33 @@ fn chart(f: &mut Frame, app: &App, area: Rect, s: &Series, start: NaiveDate, sel
         }
     }
     let cursor = plot.x + (plot::x(selected, values.len(), width * 2) / 2) as u16;
-    for y in plot.top()..plot.bottom() {
-        f.buffer_mut()[(cursor, y)]
-            .set_char('┊')
-            .set_fg(theme.fg_dim);
+    let snap = values[selected].map(|value| plot.y + (scale.y(value, height * 4) / 4) as u16);
+    match mode {
+        Cursor::Original => {
+            for y in plot.top()..plot.bottom() {
+                f.buffer_mut()[(cursor, y)]
+                    .set_char('┊')
+                    .set_fg(theme.fg_dim);
+            }
+        }
+        Cursor::Soft => {
+            if let Some(row) = snap {
+                for y in row + 1..plot.bottom() {
+                    let cell = &mut f.buffer_mut()[(cursor, y)];
+                    if cell.symbol() != "╌" {
+                        cell.set_char('┊')
+                            .set_style(dim.add_modifier(Modifier::DIM));
+                    }
+                }
+            }
+        }
+        Cursor::Ticks => {
+            f.buffer_mut()[(cursor, plot.bottom() - 1)]
+                .set_char('╵')
+                .set_style(dim.add_modifier(Modifier::DIM));
+        }
+        Cursor::Solo => {}
     }
-    let mut dots = Dots::new(plot);
     if let Some(mean) = means {
         // Plot observations on their own layer so the mean remains legible.
         for (i, &value) in values.iter().enumerate() {
@@ -538,16 +791,27 @@ fn chart(f: &mut Frame, app: &App, area: Rect, s: &Series, start: NaiveDate, sel
             }
         }
         dots.plot(&mean, scale);
-    } else {
-        dots.plot(values, scale);
     }
-    dots.draw(f, plot, s.color);
+    dots.draw_with_target(
+        f,
+        plot,
+        s.color,
+        target.as_ref().map(|t| (t, theme.warning)),
+    );
     // Pin the actual selected value, never a missing observation or a mean.
-    if let Some(value) = values[selected] {
-        let y = plot.y + (scale.y(value, height * 4) / 4) as u16;
-        f.buffer_mut()[(cursor, y)]
-            .set_char('▪')
-            .set_style(emph.remove_modifier(Modifier::DIM));
+    if let Some(y) = snap {
+        if mode == Cursor::Original {
+            f.buffer_mut()[(cursor, y)]
+                .set_char('▪')
+                .set_style(emph.remove_modifier(Modifier::DIM));
+        } else if s.slot == app.chart_slot && app.trace_overlay && app.chart_dropdown.is_none() {
+            let label = format!(
+                " {} · {} ",
+                date.format("%b %-d"),
+                s.display(values[selected])
+            );
+            point_label(f, app, plot, (cursor, y), &label, s.color, target.as_ref());
+        }
     }
 }
 
@@ -817,6 +1081,153 @@ mod tests {
     }
 
     #[test]
+    fn cursor_changes_the_caption_without_moving_calorie_or_split_targets() {
+        let mut app = sample();
+        app.chart_metrics[0] = nutrition::ENERGY_KCAL;
+        app.chart_metrics[1] = nutrition::PROTEIN;
+        app.chart_slot = 4;
+        let today = app.selected_date;
+        let yesterday = today - chrono::Duration::days(1);
+        let profile = crate::db::UserProfile {
+            activity_level: Some("custom".into()),
+            calorie_target: Some(2000),
+            nutrition_mode: "macros".into(),
+            protein_pct: 20,
+            tef_enabled: false,
+            ..Default::default()
+        };
+        app.db.save_profile(&profile).unwrap();
+        app.db.add_activity(yesterday, "Walk", 800, true).unwrap();
+        let food = app
+            .db
+            .create_custom_food("Snack", 300., 15., 0., 0.)
+            .unwrap();
+        for day in [yesterday, today] {
+            app.db
+                .add_diary_entry(day, "Lunch", food, 1., None, 100.)
+                .unwrap();
+        }
+        app.refresh_diary();
+
+        let area = Rect::new(0, 3, 126, 36);
+        let layout = Layout::for_area(&app, area);
+        let mut term = Terminal::new(TestBackend::new(126, 40)).unwrap();
+        let mut inspect = |app: &App| {
+            term.draw(|f| render(f, app, area)).unwrap();
+            let buf = term.backend().buffer();
+            let captions = (0..area.width)
+                .map(|x| buf[(x, area.y + 1)].symbol())
+                .collect::<String>();
+            let rules = [0, 1].map(|slot| {
+                let r = plot_area(layout.panel(area, slot));
+                let mut cells = Vec::new();
+                for y in r.y..r.bottom() {
+                    for x in r.x..r.right() {
+                        let cell = &buf[(x, y)];
+                        if cell.fg == app.theme.warning
+                            && cell
+                                .symbol()
+                                .starts_with(|c| ('\u{2801}'..='\u{28ff}').contains(&c))
+                        {
+                            cells.push((x, y));
+                        }
+                    }
+                }
+                cells
+            });
+            (captions, rules)
+        };
+        let (caption, rules) = inspect(&app);
+        assert!(caption.contains("Target 2,000") && caption.contains("Target 100"));
+        for cells in &rules {
+            assert!(cells.iter().any(|&(_, y)| y != cells[0].1));
+            let first = cells.iter().map(|&(x, _)| x).min().unwrap();
+            let last = cells.iter().map(|&(x, _)| x).max().unwrap();
+            for col in first..=last {
+                assert!(
+                    cells.iter().any(|&(x, _)| x == col),
+                    "missing target in column {col}"
+                );
+            }
+        }
+        app.chart_day = 1;
+        let (caption, moved) = inspect(&app);
+        assert!(caption.contains("Target 2,800") && caption.contains("Target 140"));
+        assert_eq!(rules, moved);
+        app.db.add_activity(yesterday, "Run", 400, true).unwrap();
+        let (caption, edited) = inspect(&app);
+        assert!(caption.contains("Target 3,200"));
+        assert_ne!(rules, edited);
+    }
+
+    #[test]
+    fn targets_refresh_after_a_sibling_write_between_tick_and_draw() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+        let db = crate::db::Database::open(Some(&path)).unwrap();
+        let profile = crate::db::UserProfile {
+            activity_level: Some("custom".into()),
+            calorie_target: Some(2000),
+            tef_enabled: false,
+            ..Default::default()
+        };
+        db.save_profile(&profile).unwrap();
+        let mut app = App::new(crate::config::Config::default(), db);
+        let sibling = crate::db::Database::open(Some(&path)).unwrap();
+        app.tick();
+        let today = app.selected_date;
+        let target = |app: &App| target_history(app, nutrition::ENERGY_KCAL, today, &profile)[0];
+        assert_eq!(target(&app), Some(2000.));
+        sibling.add_activity(today, "Walk", 300, true).unwrap();
+        // A draw can see the new SQLite version before the open diary reloads.
+        let _ = target(&app);
+        app.tick();
+        assert_eq!(target(&app), Some(2300.));
+    }
+
+    #[test]
+    fn traces_hints_fit_the_screen_and_keep_table_navigation() {
+        let app = sample();
+        for (width, height) in [(60, 46), (88, 25), (126, 40), (214, 58)] {
+            let available = width as usize - 14;
+            let line = hints(&app, Rect::new(0, 0, width, height), available);
+            assert!(line.width() <= available);
+            for hint in ["[Bars]", "[Zero]", "[Soft guide]", "?:help"] {
+                assert!(line.contains(hint));
+            }
+        }
+        let table = hints(&app, Rect::new(0, 0, 120, 24), 106);
+        assert!(table.contains("5-0:focus") && table.contains("t:latest"));
+    }
+
+    #[test]
+    fn automatic_target_history_starts_at_the_first_weight_and_follows_the_window() {
+        let app = sample();
+        let profile = crate::db::UserProfile {
+            sex: Some("male".into()),
+            age: Some(30),
+            height_cm: Some(180.),
+            activity_level: Some("sedentary".into()),
+            ..Default::default()
+        };
+        app.db.save_profile(&profile).unwrap();
+        let start = app.selected_date - chrono::Duration::days(26);
+        let daily = target_history(&app, nutrition::ENERGY_KCAL, start, &profile);
+        assert!(daily[..24].iter().all(Option::is_none));
+        assert_eq!(daily[24], Some(2016.));
+        assert_eq!(daily[25], daily[24]);
+        assert_ne!(daily[26], daily[25]);
+        let earlier = target_history(
+            &app,
+            nutrition::ENERGY_KCAL,
+            start - chrono::Duration::days(1),
+            &profile,
+        );
+        assert_eq!(earlier[1..], daily[..26]);
+        assert!(target_history(&app, nutrition::FIBER, start, &profile).is_empty());
+    }
+
+    #[test]
     fn upper_limit_outside_iron_trace_is_caption_only() {
         let app = sample();
         let profile = app.db.get_profile().unwrap_or_default();
@@ -840,6 +1251,18 @@ mod tests {
             (128, 47),
         ] {
             let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            if matches!((w, h), (88, 25) | (80, 46)) {
+                for cursor in [Cursor::Solo, Cursor::Ticks] {
+                    app.trace_cursor = cursor;
+                    app.trace_zero = false;
+                    app.trace_fill = Fill::Fade;
+                    term.draw(|f| render(f, &app, Rect::new(0, 3, w, h - 4)))
+                        .unwrap();
+                }
+                app.trace_cursor = Cursor::Soft;
+                app.trace_zero = true;
+                app.trace_fill = Fill::Bars;
+            }
             for focus in [true, false] {
                 app.chart_focus = focus;
                 for zoom in [0, 2, 4] {
@@ -869,6 +1292,117 @@ mod tests {
     }
 
     #[test]
+    fn overview_uses_zero_based_bars_and_labels_only_the_active_reading() {
+        let mut app = sample();
+        app.chart_day = 2;
+        let area = Rect::new(0, 3, 126, 36);
+        let mut term = Terminal::new(TestBackend::new(126, 40)).unwrap();
+        let view = |app: &App, term: &mut Terminal<TestBackend>| -> String {
+            term.draw(|f| render(f, app, area)).unwrap();
+            term.backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|c| c.symbol())
+                .collect()
+        };
+        let text = view(&app, &mut term);
+        assert_eq!(text.matches('●').count(), 1);
+        assert!(text.contains(" · 1,800 ml "));
+        assert!(text.contains("70.0 kg"));
+        let layout = Layout::for_area(&app, area);
+        let water = plot_area(layout.panel(area, 0));
+        let weight = plot_area(layout.panel(area, 1));
+        let buf = term.backend().buffer();
+        for plot in [water, weight] {
+            assert_eq!(buf[(plot.x - 2, plot.bottom() - 1)].symbol(), "0");
+        }
+        let x = water.x + (plot::x(24, 27, water.width as usize * 2) / 2) as u16;
+        let y = (water.y..water.bottom())
+            .find(|&y| buf[(x, y)].symbol() == "●")
+            .unwrap();
+        assert_eq!(buf[(x, water.bottom() - 1)].symbol(), "┊");
+        for row in water.y..water.bottom() {
+            let cell = &buf[(x, row)];
+            if cell.symbol() == "┊" {
+                assert!(row > y && cell.modifier.contains(Modifier::DIM));
+            }
+        }
+        let col = |i| weight.x + (plot::x(i, 27, weight.width as usize * 2) / 2) as u16;
+        let base = weight.bottom() - 1;
+        assert_eq!(buf[(col(24), base)].symbol(), "┊");
+        assert_ne!(buf[(col(25), base)].symbol(), "│");
+        assert_eq!(buf[(col(26), base)].symbol(), "│");
+        app.chart_day = 1;
+        let gap = view(&app, &mut term);
+        assert!(!gap.contains('●') && !gap.contains('┊'));
+        app.chart_day = 0;
+        app.chart_focus = true;
+        let focus = view(&app, &mut term);
+        assert!(focus.contains('▪') && !focus.contains('●'));
+    }
+
+    #[test]
+    fn overview_cursor_only_marks_the_active_plot_and_respects_gaps() {
+        let mut app = sample();
+        app.trace_overlay = true;
+        app.chart_day = 2;
+        let area = Rect::new(0, 3, 126, 36);
+        let mut term = Terminal::new(TestBackend::new(126, 40)).unwrap();
+        let view = |app: &App, term: &mut Terminal<TestBackend>| -> String {
+            term.draw(|f| render(f, app, area)).unwrap();
+            term.backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|c| c.symbol())
+                .collect()
+        };
+        app.trace_cursor = Cursor::Soft;
+        let soft = view(&app, &mut term);
+        assert_eq!(soft.matches('●').count(), 1);
+        assert!(soft.contains(" · 1,800 ml "));
+        assert!(soft.contains("70.0 kg"));
+        let chart = plot_area(Layout::for_area(&app, area).panel(area, 0));
+        let buf = term.backend().buffer();
+        let x = chart.x + (plot::x(24, 27, chart.width as usize * 2) / 2) as u16;
+        let y = (chart.y..chart.bottom())
+            .find(|&y| buf[(x, y)].symbol() == "●")
+            .unwrap();
+        for row in chart.y..chart.bottom() {
+            let cell = &buf[(x, row)];
+            if cell.symbol() == "┊" {
+                assert!(row > y && cell.modifier.contains(Modifier::DIM));
+            }
+        }
+        app.trace_cursor = Cursor::Ticks;
+        let ticks = view(&app, &mut term);
+        assert!(ticks.contains('╵') && !ticks.contains('┊'));
+        assert_eq!(ticks.matches('●').count(), 1);
+        app.trace_cursor = Cursor::Solo;
+        let solo = view(&app, &mut term);
+        assert!(solo.contains("72.0 kg") && solo.contains("1,800 ml"));
+        assert!(!solo.contains('┊') && !solo.contains('╵'));
+        app.trace_cursor = Cursor::Original;
+        let original = view(&app, &mut term);
+        assert!(original.contains('┊') && !original.contains('●'));
+        assert_eq!(original.matches('▪').count(), 2);
+        app.trace_cursor = Cursor::Soft;
+        app.chart_day = 1;
+        let gap = view(&app, &mut term);
+        assert!(!gap.contains('●') && !gap.contains('┊'));
+        app.chart_day = 0;
+        app.chart_focus = true;
+        let focus = view(&app, &mut term);
+        app.trace_cursor = Cursor::Original;
+        app.trace_zero = false;
+        for fill in [Fill::Line, Fill::Tint, Fill::Fade, Fill::Bars] {
+            app.trace_fill = fill;
+            assert_eq!(focus, view(&app, &mut term));
+        }
+    }
+
+    #[test]
     fn pointer_tracks_panel_dates_and_scrolled_picker() {
         let mut app = sample();
         let area = Rect::new(0, 3, 127, 40);
@@ -876,8 +1410,8 @@ mod tests {
         assert_eq!(hit(&app, area, r.x, r.y), Some(Hit::Picker(4)));
         assert_eq!(hit(&app, area, r.x + 4, r.y), Some(Hit::Slot(4)));
         let p = plot_area(r);
-        assert_eq!(hit(&app, area, p.right() - 1, p.y), Some(Hit::Day(0)));
-        assert_eq!(hit(&app, area, p.x, p.y), Some(Hit::Day(26)));
+        assert_eq!(hit(&app, area, p.right() - 1, p.y), Some(Hit::Day(4, 0)));
+        assert_eq!(hit(&app, area, p.x, p.y), Some(Hit::Day(4, 26)));
         app.chart_dropdown = Some(4);
         app.chart_dropdown_cursor = app.filtered_metrics().len() - 1;
         let (overlay, offset) = picker(&app, area);

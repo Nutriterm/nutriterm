@@ -32,13 +32,13 @@ If you have a release archive, keep its matching `.sha256` file in the same dire
 
 | Platform | Archive |
 | --- | --- |
-| Linux x86-64 | `nutriterm-0.5.0-x86_64-unknown-linux-gnu.tar.gz` |
-| Apple silicon | `nutriterm-0.5.0-aarch64-apple-darwin.tar.gz` |
+| Linux x86-64 | `nutriterm-0.6.0-x86_64-unknown-linux-gnu.tar.gz` |
+| Apple silicon | `nutriterm-0.6.0-aarch64-apple-darwin.tar.gz` |
 
 For example, in a fresh directory on Linux, run the following commands. On macOS, set `archive` to the Apple silicon filename and replace `sha256sum -c` with `shasum -a 256 -c`.
 
 ```sh
-archive=nutriterm-0.5.0-x86_64-unknown-linux-gnu.tar.gz
+archive=nutriterm-0.6.0-x86_64-unknown-linux-gnu.tar.gz
 sha256sum -c "$archive.sha256" &&
   tar -xzf "$archive" &&
   "./${archive%.tar.gz}/nutriterm"
@@ -95,6 +95,16 @@ Press `3` for **Traces**. Move left or right to compare the same day across six 
 <summary><strong>Change a chart, adjust the time range or read a gap</strong></summary>
 
 Hover over a plot or use `←` and `→` to inspect a date. Press `t` for today. The `+` and `-` keys switch between 7, 14, 27, 42 and 90 days.
+
+Traces starts with bars, a zero baseline and a soft guide below each reading. The selected chart shows the date and value. The gold line follows each day's calorie target and any macro targets based on it. A gap in the line means that day's target is unavailable.
+
+Nutriterm remembers these Traces settings between sessions. Focus keeps its own chart style.
+
+| Key | What changes |
+| --- | --- |
+| `f` | Cycle through Bars, Line, Tint and Fade. |
+| `y` | Switch between a zero baseline and an automatic scale. |
+| `c` | Cycle through Soft guide, Axis ticks, Solo and Original. Solo keeps the other charts on today. Original draws a full-height guide on every chart. |
 
 Press a chart's number (`5` through `0`) to open **Focus**, or use `↑` and `↓` to select a chart and `b` to toggle Focus. Press `Esc` to return. To change a metric, press `m` or click its ▾, type part of the name and press Enter. Nutriterm saves your choices.
 

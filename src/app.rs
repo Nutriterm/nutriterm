@@ -661,6 +661,10 @@ pub struct App {
     pub chart_day: usize,    // selected day, counted back from today
     pub chart_slot: usize,
     pub chart_focus: bool,
+    pub(crate) trace_cursor: ui::trends::Cursor,
+    pub(crate) trace_fill: ui::trends::Fill,
+    pub(crate) trace_zero: bool,
+    pub(crate) trace_overlay: bool,
     pub chart_zoom: usize,
     pub chart_metrics: [i64; 6], // nutrient ID for each chart (-1=Weight, -2=Water)
     /// The Trends series last read, by (metric, days), and the data
@@ -793,6 +797,10 @@ impl App {
         // borrow-after-move.
         let trend_chart_metrics = load_trend_chart_metrics(&db);
         let trend_chart_zoom = load_trend_chart_zoom(&db);
+        let trace_cursor =
+            ui::trends::Cursor::from_setting(db.get_setting(TREND_CURSOR_KEY).as_deref());
+        let trace_fill = ui::trends::Fill::from_setting(db.get_setting(TREND_FILL_KEY).as_deref());
+        let trace_zero = db.get_setting_bool(TREND_ZERO_KEY, true);
 
         let initial_mode = if db.get_setting(crate::legal::ACK_SETTING_KEY).is_some() {
             InputMode::Normal
@@ -898,6 +906,10 @@ impl App {
             chart_day: 0,
             chart_slot: 0,
             chart_focus: false,
+            trace_cursor,
+            trace_fill,
+            trace_zero,
+            trace_overlay: true,
             chart_zoom: trend_chart_zoom,
             chart_metrics: trend_chart_metrics,
             trend_cache: Default::default(),
@@ -4385,6 +4397,7 @@ impl App {
     }
 
     fn select_trend_day(&mut self, age: usize) {
+        self.trace_overlay = true;
         self.chart_day = age.min(self.trend_days as usize - 1);
         let first = (self.chart_day + 1).saturating_sub(self.chart_days());
         let last = self
@@ -4444,13 +4457,47 @@ impl App {
             return;
         }
 
+        let style_key = !self.chart_focus && (key.modifiers - KeyModifiers::SHIFT).is_empty();
         match key.code {
+            KeyCode::Char('c' | 'C') if style_key => {
+                let next = self.trace_cursor.next();
+                if self
+                    .check_write(self.db.set_setting(TREND_CURSOR_KEY, next.setting()))
+                    .is_some()
+                {
+                    self.trace_cursor = next;
+                    self.trace_overlay = true;
+                }
+            }
+            KeyCode::Char('f' | 'F') if style_key => {
+                let next = self.trace_fill.next();
+                if self
+                    .check_write(self.db.set_setting(TREND_FILL_KEY, next.setting()))
+                    .is_some()
+                {
+                    self.trace_fill = next;
+                    self.trace_overlay = true;
+                }
+            }
+            KeyCode::Char('y' | 'Y') if style_key => {
+                let next = !self.trace_zero;
+                if self
+                    .check_write(self.db.set_setting_bool(TREND_ZERO_KEY, next))
+                    .is_some()
+                {
+                    self.trace_zero = next;
+                    self.trace_overlay = true;
+                }
+            }
             KeyCode::Left => self.select_trend_day(self.chart_day + 1),
             KeyCode::Right => self.select_trend_day(self.chart_day.saturating_sub(1)),
             KeyCode::Char('t') | KeyCode::End => self.select_trend_day(0),
             KeyCode::Home => self.select_trend_day(self.trend_days as usize - 1),
-            KeyCode::Up => self.chart_slot = (self.chart_slot + 5) % 6,
-            KeyCode::Down => self.chart_slot = (self.chart_slot + 1) % 6,
+            KeyCode::Up | KeyCode::Down => {
+                self.trace_overlay = true;
+                let step = if key.code == KeyCode::Up { 5 } else { 1 };
+                self.chart_slot = (self.chart_slot + step) % 6;
+            }
             KeyCode::Char('+' | '=' | '-') => {
                 let next = if key.code == KeyCode::Char('-') {
                     (self.chart_zoom + 1).min(TREND_WINDOWS.len() - 1)
@@ -4535,7 +4582,16 @@ impl App {
             return;
         }
         match hit {
-            Some(Hit::Day(age)) => self.select_trend_day(age),
+            Some(Hit::Day(slot, age)) => {
+                if !self.chart_focus && self.trace_cursor != ui::trends::Cursor::Original {
+                    // In Solo an inactive plot shows the latest window.
+                    if self.trace_cursor == ui::trends::Cursor::Solo && slot != self.chart_slot {
+                        self.chart_scroll = 0;
+                    }
+                    self.chart_slot = slot;
+                }
+                self.select_trend_day(age);
+            }
             Some(Hit::Slot(slot)) if click => {
                 self.chart_slot = slot;
                 self.chart_focus = true;
@@ -4544,6 +4600,7 @@ impl App {
                 self.chart_slot = slot;
                 self.open_chart_dropdown(slot);
             }
+            _ if !self.chart_focus => self.trace_overlay = false,
             _ => {}
         }
     }
@@ -7633,6 +7690,9 @@ impl App {
             self.food_count = self.db.food_count();
             self.db_data_version_seen = data_version;
             self.refresh_diary();
+            // A frame drawn between an external write and this tick may
+            // have cached the open day's old totals under the new version.
+            self.trend_cache.get_mut().0 = None;
         }
         self.flush_pending_search();
         self.flush_pending_recipe_search();
@@ -7641,13 +7701,16 @@ impl App {
 
 // ── Trends chart persistence ──────────────────────────────────────
 //
-// chart_metrics + chart_zoom survive across sessions via the
+// Metrics, zoom and Traces display settings survive across sessions via the
 // `app_settings` KV table. Keys are intentionally `trend_chart_*`
 // (not just `chart_*`) so a future per-tab chart on profile or
 // dashboard can land on its own keyspace without colliding.
 
 const TREND_METRICS_KEY: &str = "trend_chart_metrics";
 const TREND_ZOOM_KEY: &str = "trend_chart_zoom";
+const TREND_CURSOR_KEY: &str = "trend_chart_cursor";
+const TREND_FILL_KEY: &str = "trend_chart_fill";
+const TREND_ZERO_KEY: &str = "trend_chart_zero";
 const TREND_WINDOWS: [usize; 5] = [7, 14, 27, 42, 90];
 
 fn grams_label(grams: f64) -> String {
@@ -8287,6 +8350,134 @@ mod tests {
             .unwrap();
         let metrics = crate::app::load_trend_chart_metrics(&db);
         assert_eq!(metrics[1], PROTEIN);
+    }
+
+    #[test]
+    fn trace_settings_survive_restart_and_leave_the_picker_alone() {
+        use crate::ui::trends::{Cursor, Fill};
+        let mut app = test_app();
+        assert_eq!(app.view, View::Diary);
+        app.handle_key(key(KeyCode::Char('3')));
+        for c in ['f', 'y', 'c'] {
+            app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
+        }
+        assert_eq!(app.trace_fill, Fill::Bars);
+        assert!(app.trace_zero);
+        assert_eq!(app.trace_cursor, Cursor::Soft);
+        for c in "ffyccmfyC".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        assert_eq!(app.chart_dropdown_filter, "fyC");
+        let app = App::new(Config::default(), app.db);
+        assert_eq!(app.trace_fill, Fill::Tint);
+        assert!(!app.trace_zero);
+        assert_eq!(app.trace_cursor, Cursor::Solo);
+        app.db.set_setting(TREND_FILL_KEY, "unknown").unwrap();
+        app.db.set_setting(TREND_ZERO_KEY, "unknown").unwrap();
+        let app = App::new(Config::default(), app.db);
+        assert_eq!(app.trace_fill, Fill::Bars);
+        assert!(app.trace_zero);
+        assert_eq!(app.trace_cursor, Cursor::Solo);
+        app.db.set_setting(TREND_CURSOR_KEY, "unknown").unwrap();
+        let app = App::new(Config::default(), app.db);
+        assert_eq!(app.trace_cursor, Cursor::Soft);
+    }
+
+    #[test]
+    fn trace_settings_report_write_errors_without_changing_the_view() {
+        let mut app = test_app();
+        app.view = View::Trends;
+        app.db.conn().execute_batch("PRAGMA query_only=ON").unwrap();
+        for c in ['f', 'y', 'c'] {
+            app.handle_key(key(KeyCode::Char(c)));
+            assert!(app.write_failed);
+            assert_eq!(app.trace_fill, ui::trends::Fill::Bars);
+            assert!(app.trace_zero);
+            assert_eq!(app.trace_cursor, ui::trends::Cursor::Soft);
+        }
+    }
+
+    #[test]
+    fn solo_hover_selects_the_visible_day_on_an_inactive_plot() {
+        let mut app = test_app();
+        app.view = View::Trends;
+        app.trace_cursor = ui::trends::Cursor::Solo;
+        app.select_trend_day(80);
+        assert!(app.chart_scroll > 26);
+        let moved = MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: 100,
+            row: 8,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.trend_pointer(moved, 126, 40);
+        assert_eq!((app.chart_slot, app.chart_scroll), (1, 0));
+        assert!(app.chart_day < app.chart_days());
+        let day = app.chart_day;
+        app.trend_pointer(moved, 126, 40);
+        assert_eq!(app.chart_day, day);
+    }
+
+    #[test]
+    fn trace_fill_and_axis_are_independent_and_local_to_the_overview() {
+        use crate::ui::trends::{Cursor, Fill};
+        let mut app = test_app();
+        app.view = View::Trends;
+        assert_eq!(app.trace_cursor, Cursor::Soft);
+        assert_eq!(app.trace_fill, Fill::Bars);
+        assert!(app.trace_zero);
+        app.select_trend_day(36);
+        let selected = (app.chart_day, app.chart_scroll, app.chart_slot);
+        for fill in [Fill::Line, Fill::Tint, Fill::Fade, Fill::Bars] {
+            app.handle_key(key(KeyCode::Char('f')));
+            assert_eq!(app.trace_fill, fill);
+            assert!(app.trace_zero);
+            assert_eq!(app.trace_cursor, Cursor::Soft);
+            assert_eq!(selected, (app.chart_day, app.chart_scroll, app.chart_slot));
+        }
+        app.handle_key(key(KeyCode::Char('b')));
+        app.handle_key(key(KeyCode::Char('y')));
+        app.handle_key(key(KeyCode::Char('f')));
+        assert!(app.chart_focus && app.trace_zero);
+        assert_eq!(app.trace_fill, Fill::Bars);
+        app.handle_key(key(KeyCode::Esc));
+        app.handle_key(key(KeyCode::Char('y')));
+        assert!(!app.trace_zero);
+    }
+
+    #[test]
+    fn traces_hover_and_keyboard_select_the_label_without_entering_focus() {
+        use crate::ui::trends::Cursor;
+        let mut app = test_app();
+        app.handle_key(key(KeyCode::Char('3')));
+        let moved = |column, row| MouseEvent {
+            kind: MouseEventKind::Moved,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.trend_pointer(moved(100, 8), 126, 40);
+        assert_eq!(app.chart_slot, 1);
+        assert!(app.trace_overlay && !app.chart_focus);
+        let day = app.chart_day;
+        app.trend_pointer(moved(2, 1), 126, 40);
+        assert!(!app.trace_overlay);
+        app.handle_key(key(KeyCode::Down));
+        assert!(app.trace_overlay);
+        assert_eq!((app.chart_slot, app.chart_day), (2, day));
+        for mode in [Cursor::Ticks, Cursor::Solo, Cursor::Original, Cursor::Soft] {
+            app.handle_key(key(KeyCode::Char('c')));
+            assert_eq!(app.trace_cursor, mode);
+            assert_eq!((app.chart_slot, app.chart_day), (2, day));
+        }
+        app.handle_key(key(KeyCode::Left));
+        assert_eq!((app.chart_slot, app.chart_day), (2, day + 1));
+        app.handle_key(key(KeyCode::Char('b')));
+        app.handle_key(key(KeyCode::Char('c')));
+        assert_eq!(app.trace_cursor, Cursor::Soft);
+        app.trend_pointer(moved(100, 8), 126, 40);
+        assert!(app.chart_focus);
+        assert_eq!(app.chart_slot, 2);
     }
 
     #[test]

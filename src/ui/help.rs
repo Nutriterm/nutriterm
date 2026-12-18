@@ -29,7 +29,7 @@ pub fn view_help_line_count(view: View) -> usize {
     let view_specific = match view {
         View::Diary => 21, // 1 blank + 1 group + 4 + 1 + 1 + 6 + 1 + 1 + 5
         View::Dashboard => 8,
-        View::Trends => 17,
+        View::Trends => 22,
         View::Profile => 19, // 1 + 1 + 4 + 1 + 1 + 6 + 1 + 1 + 3
     };
     let global_tail = 7; // 1 blank + 1 group + 5 entries
@@ -207,12 +207,7 @@ fn trends_lines(key: Style, body: Style, dim: Style) -> Vec<Line<'static>> {
     vec![
         blank(),
         group("Charts", dim),
-        kv(
-            "←/→ or hover",
-            "Inspect the same day on all charts",
-            key,
-            body,
-        ),
+        kv("←/→ or hover", "Inspect a day on the charts", key, body),
         kv("Home / t or End", "Oldest day / today", key, body),
         kv("↑/↓", "Select a chart slot", key, body),
         kv("+/-", "Zoom in / out", key, body),
@@ -221,6 +216,11 @@ fn trends_lines(key: Style, body: Style, dim: Style) -> Vec<Line<'static>> {
         kv("a / Esc", "Return to Traces", key, body),
         kv("m / click ▾", "Change the selected metric", key, body),
         kv("Click title or row", "Focus that metric", key, body),
+        blank(),
+        group("Traces plots · 88×25 or 46 rows · settings saved", dim),
+        kv("f", "Fill · Bars, Line, Tint, Fade", key, body),
+        kv("y", "Axis · Zero or Auto", key, body),
+        kv("c", "Cycle cursor styles", key, body),
         blank(),
         group("In metric picker", dim),
         kv("type", "Filter metrics by name", key, body),

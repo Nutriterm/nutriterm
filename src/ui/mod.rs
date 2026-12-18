@@ -546,12 +546,15 @@ fn render_status_bar(f: &mut Frame, app: &App, area: Rect) {
             View::Diary => format!("↑/↓:nav  ←/→:day  a:add  d:del  e:edit  m:move  c:actions  t:today  o:options  ?:help{}", clipboard_hint),
             View::Dashboard => format!("↑/↓:scroll  1-4:view  o:options  ?:help  q:quit{}", clipboard_hint),
             View::Trends if app.chart_dropdown.is_some() => "type:filter  ↑/↓:move  Enter:pick  Esc:close".into(),
+            View::Trends if !app.chart_focus => {
+                let available = (area.width as usize).saturating_sub(app.theme.preset_name.width() + 3);
+                trends::hints(app, f.area(), available)
+            }
             View::Trends => {
-                let action = if app.chart_focus { "Esc:traces" } else { "b:focus" };
                 if area.width < 90 {
-                    format!("{action}  m:metric  ←/→:day  ?:help")
+                    "Esc:traces  m:metric  ←/→:day  ?:help".into()
                 } else {
-                    format!("←/→:day  ↑/↓:slot  5-0:focus  {action}  m:metric  +/-:zoom  t:latest  ?:help")
+                    "←/→:day  ↑/↓:slot  5-0:focus  Esc:traces  m:metric  +/-:zoom  t:latest  ?:help".into()
                 }
             }
             View::Profile => {
