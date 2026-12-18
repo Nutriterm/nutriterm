@@ -224,7 +224,9 @@ Make a backup before importing additional catalogs or diary data. Large imports 
 - `nutriterm import --source off foods.csv` reads a local Open Food Facts file.
 - `nutriterm import-data ./export --dry-run` previews a Cronometer, MyFitnessPal or Lose It! export. Remove `--dry-run` to import it. Run `nutriterm import-data --help` for source and mode options.
 
-Keep the original files. If you imported a diary with an earlier version, preview the original export and check any warnings about dates, portions or nutrient values. Earlier entries are not automatically recalculated. The default mode skips matching entries. Preview `--mode replace` with care. It replaces earlier imports from the same source for each date and category present in the files, even if your export covers only part of that day.
+Keep the original files. If you imported a diary with an earlier version, preview the original export and check any warnings about dates, portions or nutrient values. The default mode skips matching entries and keeps the values already in your diary. If a meal total changes or the export gains a nutrient column, the preview reports how many matched food entries differ.
+
+Preview `--mode replace` with care. It replaces earlier imports from the same source for each date and category present in the files, even if your export covers only part of that day.
 
 The bundled [October 2024 FNDDS archive](https://fdc.nal.usda.gov/fdc-datasets/FoodData_Central_survey_food_csv_2024-10-31.zip) is stored in `data/fndds.zip`. Its SHA-256 is `5ccc25ec2777a8982fbb61378a42f415316173eb11e48c9a8ba4cb19f5a4f29c`.
 
@@ -246,6 +248,8 @@ To remove a saved recipe from search, run `nutriterm recipe delete ID` with its 
 In the nutrient view, a dash in the amount column means no entry reported a value. A measured zero appears as zero. A fraction such as `5/6` means five of the six entries reported that nutrient. The displayed total covers those five. Run `nutriterm --json nutrients` for coverage counts and unreported nutrient IDs.
 
 The diary uses `?` for unknown calories or macros and `+` for a subtotal with missing entries. When calorie data is incomplete, the diary hides the remaining calorie budget. Food exports leave missing amounts blank in CSV and use `null` in JSON. The daily JSON summary gives a `reported_entries` count for each total.
+
+Automatic calorie budgets use the last weight logged on or before the selected date. Days before your first weigh-in show intake without an automatic budget. A custom calorie target works without a weigh-in.
 
 When creating a custom food, enter `0` for a measured zero and leave unknown fields blank. A new recipe reports a nutrient only when every ingredient supplies it. Weekly and monthly calorie totals and averages are unknown if any logged day lacks calorie data. The JSON summary includes `days_complete`. Nutrient charts leave a gap for incomplete days.
 
