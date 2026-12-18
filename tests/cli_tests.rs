@@ -465,6 +465,11 @@ fn quick_log_never_substitutes_an_ingredient_mention_for_the_food() {
             assert!(stderr.contains("--id"), "{query}: {stderr}");
         }
     }
+    // Interactive history may promote a favorite. A one-step log still
+    // needs to distinguish the food from a name that merely includes it.
+    log_custom_food(&config, "Coffee cake", "Snacks", "2026-07-01");
+    let (ok, _, err) = run_nutriterm(&config, &["log", "coffee", "--grams", "100"]);
+    assert!(!ok && err.contains("--id"), "{err}");
     cleanup(&dir);
 }
 
@@ -974,6 +979,8 @@ fn first_food_search_loads_bundled_catalog_once() {
     for (query, expected) in [
         ("banana", "Bananas, raw"),
         ("whole milk", "Milk, whole"),
+        ("skim milk", "Milk, fat free (skim)"),
+        ("coffee", "Coffee, brewed"),
         ("oat milk", "Oat milk"),
         ("white rice", "Rice, white,"),
         ("brown rice", "Rice, brown,"),

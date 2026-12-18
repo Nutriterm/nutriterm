@@ -46,7 +46,10 @@ pub(crate) fn prioritize_local(hits: &mut [(i64, String, Option<String>)], terms
             || (forms.len() == 1 && matches(0, head))
             || (forms.len() == 2
                 && ((matches(0, head) && parts.clone().any(|p| matches(1, p)))
-                    || (matches(1, head) && matches(0, second))));
+                    || (matches(1, head)
+                        && second
+                            .split(|c: char| !c.is_alphanumeric())
+                            .any(|word| matches(0, word)))));
 
         // Rank generic rows ahead of a particular variety. Plain foods
         // should also beat shorter fried, dried, or restaurant variants.
@@ -63,6 +66,7 @@ pub(crate) fn prioritize_local(hits: &mut [(i64, String, Option<String>)], terms
         {
             0
         } else if second.eq_ignore_ascii_case("raw")
+            || (second.eq_ignore_ascii_case("brewed") && parts.clone().count() == 1)
             || (second.eq_ignore_ascii_case("whole") && !has("dried"))
             || (forms.len() > 1 && has("plain"))
         {
@@ -213,7 +217,6 @@ impl FoodSearch {
                 (
                     r.food_id < 0,
                     r.description.eq_ignore_ascii_case(query.trim()),
-                    names_food(query, &r.description),
                     complete_match(query, r),
                 )
             };
