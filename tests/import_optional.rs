@@ -21,6 +21,74 @@ const FOOD: &str =
     "Date,Name,Meal,Quantity,Units,Calories\n02/03/2026,Milk,Lunch,\"1,000\",Grams,400\n";
 
 #[test]
+fn upgraded_loseit_matches_earlier_thousands_and_reserves_unchanged_rows() {
+    let mut db = Database::open_in_memory().unwrap();
+    let day = "2026-02-03".parse().unwrap();
+    let source = ImportSource::Loseit;
+    let dinner = FOOD.replace("Lunch", "Dinner");
+    let walks = "Date,Name,Type,Quantity,Units,Calories\n02/03/2026,Walk,Exercise,60,Minutes,300\n02/03/2026,Walk,Exercise,20,Minutes,100\n";
+    let original = parse(
+        source,
+        &[("food-logs.csv", &dinner), ("exercise-logs.csv", walks)],
+    );
+    let r = persist_import(&mut db, source, ImportMode::Skip, &original).unwrap();
+    let id = db.get_diary_entries(day).unwrap()[0].food_id;
+    // Recreate the actual v0.3.1 text and row keys, not a normalized export.
+    db.conn()
+        .execute(
+            "UPDATE food_portions SET description='1,000 Grams' WHERE food_id=?1",
+            [id],
+        )
+        .unwrap();
+    db.conn()
+        .execute(
+            "UPDATE import_batches SET file_summary='{}' WHERE id=?1",
+            [&r.batch_id],
+        )
+        .unwrap();
+    db.conn()
+        .execute(
+            "UPDATE diary_entries SET import_external_id='2026-02-03|0' WHERE import_batch_id=?1",
+            [&r.batch_id],
+        )
+        .unwrap();
+    db.conn().execute("UPDATE activity_entries SET import_external_id=date||'|'||sort_order WHERE import_batch_id=?1", [&r.batch_id]).unwrap();
+    let unchanged = persist_import(&mut db, source, ImportMode::Skip, &original).unwrap();
+    assert_eq!(unchanged.counts.diary_entries, 0);
+    assert_eq!(unchanged.counts.activity_entries, 0);
+    assert_eq!(unchanged.differing_skipped, 0);
+
+    let meals = dinner.replace(
+        "02/03/2026,Milk,Dinner",
+        "02/03/2026,Milk,Breakfast,\"1,000\",Grams,400\n02/03/2026,Milk,Dinner",
+    );
+    let more_walks = walks.replace(
+        "60,Minutes,300",
+        "30,Minutes,150\n02/03/2026,Walk,Exercise,60,Minutes,300",
+    );
+    let changed = parse(
+        source,
+        &[
+            ("food-logs.csv", &meals),
+            ("exercise-logs.csv", &more_walks),
+        ],
+    );
+    for count in [1, 0] {
+        let imported = persist_import(&mut db, source, ImportMode::Skip, &changed).unwrap();
+        assert_eq!(imported.counts.diary_entries, count);
+        assert_eq!(imported.counts.activity_entries, count);
+        assert_eq!(imported.differing_skipped, 0);
+    }
+    let foods = db.get_diary_entries(day).unwrap();
+    assert_eq!(foods.len(), 2);
+    assert_eq!(foods[0].meal, "Breakfast");
+    assert_eq!(foods[1].meal, "Dinner");
+    let mut burns: Vec<_> = db.daily_activities(day).iter().map(|a| a.kcal).collect();
+    burns.sort();
+    assert_eq!(burns, [100, 150, 300]);
+}
+
+#[test]
 fn loseit_extra_files_reported_and_thousands_normalized_in_the_diary() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path();

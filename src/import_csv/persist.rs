@@ -236,6 +236,38 @@ pub fn run_import(
     })
 }
 
+/// Earlier exports used row numbers as IDs. Reserve exact matches across
+/// the entire input before pairing edits, so an extra breakfast or walk
+/// cannot consume the match for a later, unchanged row.
+fn match_earlier<K: Eq + std::hash::Hash, T, U>(
+    mut saved: HashMap<K, Vec<T>>,
+    incoming: &[U],
+    key: impl Fn(&U) -> K,
+    exact: impl Fn(&U, &T) -> bool,
+) -> HashMap<usize, T> {
+    let mut matches = HashMap::new();
+    if saved.is_empty() {
+        return matches;
+    }
+    let mut pending = Vec::new();
+    for (i, entry) in incoming.iter().enumerate() {
+        let k = key(entry);
+        if let Some(rows) = saved.get_mut(&k) {
+            if let Some(index) = rows.iter().rposition(|old| exact(entry, old)) {
+                matches.insert(i, rows.swap_remove(index));
+            } else {
+                pending.push((i, k));
+            }
+        }
+    }
+    for (i, k) in pending {
+        if let Some(row) = saved.get_mut(&k).and_then(Vec::pop) {
+            matches.insert(i, row);
+        }
+    }
+    matches
+}
+
 /// Old batches lack source-unit metadata. Compare only what can be
 /// inferred from the original export, never rescale stored values.
 fn prepare(
@@ -315,6 +347,14 @@ fn prepare(
     let legacy_key = |date: &str, name: &str, portion: &str, key: &str| {
         if parsed.source == ImportSource::Mfp {
             (date.to_owned(), key.to_owned(), String::new())
+        } else if parsed.source == ImportSource::Loseit {
+            // Older rows kept thousands separators in the quantity.
+            let (qty, unit) = portion.split_once(' ').unwrap_or((portion, ""));
+            (
+                date.to_owned(),
+                name.to_owned(),
+                format!("{} {unit}", qty.replace(',', "")),
+            )
         } else {
             (date.to_owned(), name.to_owned(), portion.to_owned())
         }
@@ -365,26 +405,23 @@ fn prepare(
          JOIN import_batches b ON b.id=d.import_batch_id
          WHERE d.import_source=?1 AND d.import_external_id=?2 AND b.deleted_at IS NULL",
     )?;
-    for mut e in out.diary_entries.drain(..) {
+    let mut previous_foods = match_earlier(
+        old,
+        &out.diary_entries,
+        |e| {
+            foods
+                .get(&e.food_external_id)
+                .map(|f| legacy_key(&e.date, &f.name, &f.serving_description, &e.external_id))
+                .unwrap_or_default()
+        },
+        |e, row| e.meal == row.3,
+    );
+    for (index, mut e) in out.diary_entries.drain(..).enumerate() {
         let f = foods
             .get(&e.food_external_id)
             .context("Missing diary food")?;
         let (id, grams) = &snapshots[&e.food_external_id];
-        if let Some((batch, food_id, g, _)) = old
-            .get_mut(&legacy_key(
-                &e.date,
-                &f.name,
-                &f.serving_description,
-                &e.external_id,
-            ))
-            .and_then(|rows| {
-                if let Some(i) = rows.iter().rposition(|r| r.3 == e.meal) {
-                    Some(rows.swap_remove(i))
-                } else {
-                    rows.pop()
-                }
-            })
-        {
+        if let Some((batch, food_id, g, _)) = previous_foods.remove(&index) {
             let b = batches.get_mut(&batch).unwrap();
             b.matching_entries += 1;
             let values = read_nutrients
@@ -467,20 +504,25 @@ fn prepare(
             }
         }
     }
-    out.activity_entries.retain_mut(|a| {
-        let old = activities
-            .entry((a.date.clone(), a.name.clone()))
-            .or_default();
-        if let Some(kcal) = old.pop() {
+    let mut previous_activities = match_earlier(
+        activities,
+        &out.activity_entries,
+        |a| (a.date.clone(), a.name.clone()),
+        |a, kcal| a.kcal == *kcal,
+    );
+    let mut new_activities = Vec::new();
+    for (i, mut a) in out.activity_entries.drain(..).enumerate() {
+        if let Some(kcal) = previous_activities.remove(&i) {
             differing_skipped += usize::from(kcal != a.kcal);
-            return false;
+            continue;
         }
         a.external_id = occurrence(
             &mut occurrences,
             serde_json::json!(["activity", a.date, a.name]).to_string(),
         );
-        true
-    });
+        new_activities.push(a);
+    }
+    out.activity_entries = new_activities;
     Ok((out, batches.into_values().collect(), differing_skipped))
 }
 
