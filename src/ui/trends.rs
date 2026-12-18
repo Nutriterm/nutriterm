@@ -10,6 +10,7 @@ use ratatui::Frame;
 
 use crate::app::{App, InputMode};
 use crate::nutrition;
+use crate::theme::Theme;
 pub(crate) use plot::Fill;
 use plot::{Dots, Scale};
 use unicode_width::UnicodeWidthStr;
@@ -145,6 +146,36 @@ impl Series {
             .find(|(_, label)| *label != "UL")
             .map(|r| r.0)
     }
+
+    // Some presets intentionally reuse the same gold for accent and warning.
+    // Choose once per plot, independent of the selected day or visible range.
+    fn trace_color(&self, theme: &Theme) -> Color {
+        let goal = !self.daily_targets.is_empty() || self.target().is_some();
+        let limit = self.refs.iter().any(|(_, label)| *label == "UL");
+        let clear = |ink| {
+            (!goal || !similar(ink, theme.warning)) && (!limit || !similar(ink, theme.over_limit))
+        };
+        if clear(self.color) {
+            return self.color;
+        }
+        let alternate = match self.id {
+            nutrition::ENERGY_KCAL => theme.meal_dinner,
+            nutrition::FIBER => theme.meal_snacks,
+            _ if limit => theme.good,
+            _ => theme.highlight,
+        };
+        [
+            alternate,
+            theme.highlight,
+            theme.meal_dinner,
+            theme.good,
+            theme.meal_snacks,
+            theme.fg,
+        ]
+        .into_iter()
+        .find(|&ink| clear(ink) && !similar(ink, theme.bg))
+        .unwrap_or(self.color)
+    }
 }
 
 // A selected day's goal belongs in the caption. Using it for the entire
@@ -209,6 +240,37 @@ fn metric_color(app: &App, id: i64) -> Color {
         _ => t.accent,
     }
 }
+
+fn similar(a: Color, b: Color) -> bool {
+    if let (Color::Rgb(r, g, b), Color::Rgb(x, y, z)) = (a, b) {
+        // A small RGB distance is hard to distinguish on single braille dots.
+        let square = |v: u8, w: u8| i32::from(v.abs_diff(w)).pow(2);
+        return square(r, x) + square(g, y) + square(b, z) < 64 * 64;
+    }
+    // The terminal owns the actual ANSI hues. Its named preset colors and
+    // indexed overrides can address the very same slot.
+    let slot = |c| match c {
+        Color::Black => Color::Indexed(0),
+        Color::Red => Color::Indexed(1),
+        Color::Green => Color::Indexed(2),
+        Color::Yellow => Color::Indexed(3),
+        Color::Blue => Color::Indexed(4),
+        Color::Magenta => Color::Indexed(5),
+        Color::Cyan => Color::Indexed(6),
+        Color::Gray => Color::Indexed(7),
+        Color::DarkGray => Color::Indexed(8),
+        Color::LightRed => Color::Indexed(9),
+        Color::LightGreen => Color::Indexed(10),
+        Color::LightYellow => Color::Indexed(11),
+        Color::LightBlue => Color::Indexed(12),
+        Color::LightMagenta => Color::Indexed(13),
+        Color::LightCyan => Color::Indexed(14),
+        Color::White => Color::Indexed(15),
+        other => other,
+    };
+    slot(a) == slot(b)
+}
+
 /// Reference lines for a chart metric: (value, label) pairs.
 fn metric_reference_lines(
     app: &App,
@@ -460,7 +522,8 @@ pub fn render(f: &mut Frame, app: &App, area: Rect) {
                         .set_fg(app.theme.border);
                 }
             }
-            for s in &series {
+            for mut s in series {
+                s.color = s.trace_color(&app.theme);
                 let panel = layout.panel(area, s.slot);
                 if panel.bottom() < area.bottom() {
                     f.buffer_mut().set_string(
@@ -471,9 +534,9 @@ pub fn render(f: &mut Frame, app: &App, area: Rect) {
                     );
                 }
                 if solo && s.slot != app.chart_slot {
-                    chart(f, app, panel, s, latest_start, app.chart_days() - 1);
+                    chart(f, app, panel, &s, latest_start, app.chart_days() - 1);
                 } else {
-                    chart(f, app, panel, s, start, selected);
+                    chart(f, app, panel, &s, start, selected);
                 }
             }
         }
@@ -1081,6 +1144,61 @@ mod tests {
     }
 
     #[test]
+    fn traces_separate_readings_from_daily_targets_and_fixed_guides_in_each_preset() {
+        let mut app = sample();
+        let profile = crate::db::UserProfile::default();
+        let start = app.selected_date - chrono::Duration::days(26);
+        for preset in crate::theme::PRESET_NAMES {
+            app.theme = Theme::from_preset(preset);
+            for id in [
+                nutrition::ENERGY_KCAL,
+                nutrition::PROTEIN,
+                nutrition::CARBOHYDRATE,
+                nutrition::TOTAL_FAT,
+                nutrition::FIBER,
+                nutrition::IRON,
+                METRIC_WATER,
+                METRIC_WEIGHT,
+            ] {
+                app.chart_metrics[0] = id;
+                let series = Series::load(&app, 0, start, &profile, None);
+                let ink = series.trace_color(&app.theme);
+                if !series.daily_targets.is_empty() || series.target().is_some() {
+                    assert!(!similar(ink, app.theme.warning), "{preset} metric {id}");
+                }
+                if series.refs.iter().any(|(_, label)| *label == "UL") {
+                    assert!(!similar(ink, app.theme.over_limit), "{preset} metric {id}");
+                }
+                if id == METRIC_WEIGHT {
+                    assert_eq!(ink, series.color);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn traces_respect_custom_colors_and_recognize_ansi_aliases() {
+        let mut app = sample();
+        app.chart_metrics[0] = nutrition::ENERGY_KCAL;
+        let mut series = Series::load(&app, 0, app.selected_date, &Default::default(), None);
+        let mut theme = Theme::from_preset("catppuccin");
+        series.color = Color::Rgb(246, 224, 176);
+        assert_eq!(series.trace_color(&theme), Color::Rgb(137, 180, 250));
+        theme.bg = theme.meal_dinner;
+        assert_ne!(series.trace_color(&theme), theme.bg);
+        series.color = Color::Rgb(255, 112, 163);
+        assert_eq!(series.trace_color(&theme), series.color);
+        let terminal = Theme::from_preset("terminal");
+        series.color = Color::Indexed(3);
+        assert_eq!(series.trace_color(&terminal), Color::Blue);
+        series.color = Color::Cyan;
+        assert_eq!(series.trace_color(&terminal), Color::Cyan);
+        assert!(similar(Color::LightYellow, Color::Indexed(11)));
+        assert!(similar(Color::DarkGray, Color::Indexed(8)));
+        assert!(!similar(Color::Yellow, Color::Indexed(11)));
+    }
+
+    #[test]
     fn cursor_changes_the_caption_without_moving_calorie_or_split_targets() {
         let mut app = sample();
         app.chart_metrics[0] = nutrition::ENERGY_KCAL;
@@ -1115,6 +1233,18 @@ mod tests {
         let mut inspect = |app: &App| {
             term.draw(|f| render(f, app, area)).unwrap();
             let buf = term.backend().buffer();
+            let panel = layout.panel(area, 0);
+            let plot = plot_area(panel);
+            let ink = app.theme.meal_dinner;
+            assert_eq!(buf[(panel.right() - 1, panel.y)].fg, ink);
+            assert_eq!(buf[(panel.right() - 1, panel.y + 1)].fg, app.theme.warning);
+            assert!((plot.y..plot.bottom()).any(|y| {
+                let cell = &buf[(plot.right() - 1, y)];
+                cell.fg == ink
+                    && cell
+                        .symbol()
+                        .starts_with(|c| ('\u{2801}'..='\u{28ff}').contains(&c))
+            }));
             let captions = (0..area.width)
                 .map(|x| buf[(x, area.y + 1)].symbol())
                 .collect::<String>();

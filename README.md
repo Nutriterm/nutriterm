@@ -32,13 +32,13 @@ If you have a release archive, keep its matching `.sha256` file in the same dire
 
 | Platform | Archive |
 | --- | --- |
-| Linux x86-64 | `nutriterm-0.6.0-x86_64-unknown-linux-gnu.tar.gz` |
-| Apple silicon | `nutriterm-0.6.0-aarch64-apple-darwin.tar.gz` |
+| Linux x86-64 | `nutriterm-0.6.1-x86_64-unknown-linux-gnu.tar.gz` |
+| Apple silicon | `nutriterm-0.6.1-aarch64-apple-darwin.tar.gz` |
 
 For example, in a fresh directory on Linux, run the following commands. On macOS, set `archive` to the Apple silicon filename and replace `sha256sum -c` with `shasum -a 256 -c`.
 
 ```sh
-archive=nutriterm-0.6.0-x86_64-unknown-linux-gnu.tar.gz
+archive=nutriterm-0.6.1-x86_64-unknown-linux-gnu.tar.gz
 sha256sum -c "$archive.sha256" &&
   tar -xzf "$archive" &&
   "./${archive%.tar.gz}/nutriterm"
@@ -253,7 +253,10 @@ If the CLI cannot confidently match a name, use `nutriterm search "skim milk"` t
 
 Check the serving before you log it. The interactive picker remembers the last serving you used for that food. Large or unclear household measures default to 100 g. Use `nutriterm edit ID --qty 2` to double a single serving, or `--grams 150` to set a new total weight.
 
-To save a recipe, press `/`, choose **+ Create custom food…** and press `r`. Tab to **Ingredients** and press `a` to add a food. Each ingredient starts at 100 g. Select a row with `↑` or `↓`, press Enter, type the grams and press Enter again. Press `F10` to save, then search for the recipe by name.
+Press `/` in Diary and choose **+ Create custom food…**. Click either option in the popup, or use the mouse wheel or arrow keys to highlight one and press Enter. The shortcuts inside the popup change as you move between fields.
+
+- Press `m` to enter nutrition per serving. Give the food a name and a serving weight in grams. Tab and ↓ cycle forward through the fields. Shift+Tab and ↑ cycle backward. Press Enter on Sodium to save, or press `F10` from any field.
+- Press `r` to build a recipe. Tab to **Ingredients** and press `a` to add a food. Each ingredient starts at 100 g. Select a row with `↑` or `↓`, press Enter, type the grams and press Enter again. Press `F10` to save, then search for the recipe by name.
 
 To remove a saved recipe from search, run `nutriterm recipe delete ID` with its numeric ID. Existing diary entries keep their original recipe details.
 

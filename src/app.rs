@@ -245,6 +245,12 @@ pub enum MovingItem {
     Meal { meal_name: String },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CreateFoodMethod {
+    Manual,
+    Recipe,
+}
+
 /// Fields for the custom food creation form.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CreateFoodField {
@@ -278,27 +284,23 @@ impl CreateFoodField {
         match self {
             CreateFoodField::Name => "Name",
             CreateFoodField::ServingName => "Serving name",
-            CreateFoodField::ServingGrams => "Serving weight (g)",
+            CreateFoodField::ServingGrams => "Serving weight",
             CreateFoodField::Calories => "Calories",
-            CreateFoodField::Protein => "Protein (g)",
-            CreateFoodField::Carbs => "Carbs (g)",
-            CreateFoodField::Fat => "Fat (g)",
-            CreateFoodField::Fiber => "Fiber (g)",
-            CreateFoodField::Sugar => "Sugar (g)",
-            CreateFoodField::Sodium => "Sodium (mg)",
+            CreateFoodField::Protein => "Protein",
+            CreateFoodField::Carbs => "Carbs",
+            CreateFoodField::Fat => "Fat",
+            CreateFoodField::Fiber => "Fiber",
+            CreateFoodField::Sugar => "Sugar",
+            CreateFoodField::Sodium => "Sodium",
         }
     }
 
     pub fn placeholder(&self) -> &'static str {
         match self {
-            CreateFoodField::Name => "",
-            CreateFoodField::ServingName => "e.g. 1 scoop, 1 bar",
-            CreateFoodField::ServingGrams => "e.g. 30",
-            CreateFoodField::Calories
-            | CreateFoodField::Protein
-            | CreateFoodField::Carbs
-            | CreateFoodField::Fat => "",
-            CreateFoodField::Fiber | CreateFoodField::Sugar | CreateFoodField::Sodium => "optional",
+            Self::Name => "e.g. Greek yogurt",
+            Self::ServingName => "e.g. 1 cup",
+            Self::ServingGrams => "e.g. 170",
+            _ => "—",
         }
     }
 
@@ -697,6 +699,7 @@ pub struct App {
     pub target_confirm_revert: Option<i64>, // None=no prompt, Some(-1)=all, Some(nid)=single
 
     // Create food form
+    pub(crate) create_food_method: CreateFoodMethod,
     pub create_food_field: CreateFoodField,
     pub create_food_values: [String; 10], // name, serving_name, serving_g, cal, prot, carbs, fat, fiber, sugar, sodium
 
@@ -926,6 +929,7 @@ impl App {
             target_popup_return_mode: InputMode::Options,
             target_edit_dirty: false,
             target_confirm_revert: None,
+            create_food_method: CreateFoodMethod::Manual,
             create_food_field: CreateFoodField::Name,
             create_food_values: Default::default(),
             recipe_name: String::new(),
@@ -3798,14 +3802,27 @@ impl App {
             KeyCode::Esc | KeyCode::Char('q') => {
                 self.input_mode = InputMode::Normal;
             }
-            KeyCode::Char('m') | KeyCode::Char('1') => {
-                // Manual entry
+            KeyCode::Up | KeyCode::Down | KeyCode::Tab | KeyCode::BackTab => {
+                self.create_food_method = match self.create_food_method {
+                    CreateFoodMethod::Manual => CreateFoodMethod::Recipe,
+                    CreateFoodMethod::Recipe => CreateFoodMethod::Manual,
+                };
+            }
+            KeyCode::Enter => self.open_food_form(self.create_food_method),
+            KeyCode::Char('m' | '1') => self.open_food_form(CreateFoodMethod::Manual),
+            KeyCode::Char('r' | '2') => self.open_food_form(CreateFoodMethod::Recipe),
+            _ => {}
+        }
+    }
+
+    fn open_food_form(&mut self, method: CreateFoodMethod) {
+        match method {
+            CreateFoodMethod::Manual => {
                 self.input_mode = InputMode::CreateFood;
                 self.create_food_field = CreateFoodField::Name;
                 self.create_food_values = Default::default();
             }
-            KeyCode::Char('r') | KeyCode::Char('2') => {
-                // From ingredients (recipe)
+            CreateFoodMethod::Recipe => {
                 self.input_mode = InputMode::CreateFoodRecipe;
                 self.recipe_name.clear();
                 self.recipe_serving_name.clear();
@@ -3816,20 +3833,17 @@ impl App {
                 self.recipe_cursor = 0;
                 self.recipe_field = RecipeField::Name;
             }
-            _ => {}
         }
     }
 
     // ── Recipe Creation ──────────────────────────────
 
     fn handle_create_food_recipe_key(&mut self, key: KeyEvent) {
+        self.status_msg = None;
         match key.code {
             KeyCode::Esc => {
-                if self.recipe_ingredients.is_empty() {
-                    self.input_mode = InputMode::Normal;
-                } else {
-                    // Confirm exit if ingredients exist
-                    self.input_mode = InputMode::Normal;
+                self.input_mode = InputMode::Normal;
+                if !self.recipe_ingredients.is_empty() {
                     self.set_status("Recipe discarded");
                 }
             }
@@ -3838,18 +3852,25 @@ impl App {
                     RecipeField::Name => RecipeField::ServingName,
                     RecipeField::ServingName => RecipeField::ServingGrams,
                     RecipeField::ServingGrams => RecipeField::Servings,
-                    RecipeField::Servings => RecipeField::Ingredients,
-                    RecipeField::Ingredients => {
-                        if self.recipe_cursor + 1 < self.recipe_ingredients.len() {
-                            self.recipe_cursor += 1;
-                        }
+                    RecipeField::Servings => {
+                        self.recipe_cursor = 0;
                         RecipeField::Ingredients
                     }
+                    RecipeField::Ingredients
+                        if self.recipe_cursor + 1 < self.recipe_ingredients.len() =>
+                    {
+                        self.recipe_cursor += 1;
+                        RecipeField::Ingredients
+                    }
+                    RecipeField::Ingredients => RecipeField::Name,
                 };
             }
             KeyCode::BackTab | KeyCode::Up => {
                 self.recipe_field = match self.recipe_field {
-                    RecipeField::Name => RecipeField::Name,
+                    RecipeField::Name => {
+                        self.recipe_cursor = self.recipe_ingredients.len().saturating_sub(1);
+                        RecipeField::Ingredients
+                    }
                     RecipeField::ServingName => RecipeField::Name,
                     RecipeField::ServingGrams => RecipeField::ServingName,
                     RecipeField::Servings => RecipeField::ServingGrams,
@@ -4043,19 +4064,32 @@ impl App {
 
     fn save_recipe(&mut self) {
         if self.recipe_name.trim().is_empty() {
+            self.recipe_field = RecipeField::Name;
             self.set_status("Recipe name cannot be empty");
             return;
         }
         if self.recipe_ingredients.is_empty() {
+            self.recipe_field = RecipeField::Ingredients;
             self.set_status("Add at least one ingredient");
             return;
         }
 
-        let servings = self.recipe_servings.trim().parse().unwrap_or(0.0);
+        let servings: f64 = self.recipe_servings.trim().parse().unwrap_or(0.0);
+        if !servings.is_finite() || servings <= 0.0 {
+            self.recipe_field = RecipeField::Servings;
+            self.set_status("Enter a serving count above 0");
+            return;
+        }
         let serving_name = self.recipe_serving_name.trim();
         let serving_grams = self.recipe_serving_grams.trim();
         let label = (!serving_name.is_empty()).then_some(serving_name);
-        let grams = (!serving_grams.is_empty()).then(|| serving_grams.parse().unwrap_or(0.0));
+        let grams =
+            (!serving_grams.is_empty()).then(|| serving_grams.parse::<f64>().unwrap_or(0.0));
+        if grams.is_some_and(|g| !g.is_finite() || g <= 0.0) {
+            self.recipe_field = RecipeField::ServingGrams;
+            self.set_status("Enter a weight above 0 g or leave it blank for auto");
+            return;
+        }
         let ingredients: Vec<(i64, f64)> = self
             .recipe_ingredients
             .iter()
@@ -4671,7 +4705,11 @@ impl App {
 
     fn select_search_result(&mut self) {
         if self.search_cursor == self.search_results.len() {
-            // "Create custom food" selected
+            // A click can open the visible Create row while a query is pending.
+            // Don't let it repopulate the results after leaving search.
+            self.pending_search_at = None;
+            self.status_msg = None;
+            self.create_food_method = CreateFoodMethod::Manual;
             self.input_mode = InputMode::CreateFoodPicker;
             self.input_buffer.clear();
             self.search_results.clear();
@@ -4781,6 +4819,14 @@ impl App {
             self.write_failed = false;
         }
         let (term_w, term_h) = crossterm::terminal::size().unwrap_or((80, 24));
+        let water_active = self.view == View::Diary
+            && self.show_water_tracker
+            && self.input_mode == InputMode::Normal
+            && !self.show_help;
+        if !water_active {
+            // A popup can cover the slider or take focus during a drag.
+            self.water_drag_start_ml = None;
+        }
 
         // Help overlay traps the mouse: clicks outside dismiss it,
         // clicks inside are consumed (so the diary / nutrients view
@@ -4823,6 +4869,23 @@ impl App {
                 MouseEventKind::ScrollUp => {
                     self.first_run_disclaimer_scroll =
                         self.first_run_disclaimer_scroll.saturating_sub(1);
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        if self.input_mode == InputMode::CreateFoodPicker {
+            match mouse.kind {
+                // Stop at the ends so a burst of wheel events doesn't skip back.
+                MouseEventKind::ScrollUp => self.create_food_method = CreateFoodMethod::Manual,
+                MouseEventKind::ScrollDown => self.create_food_method = CreateFoodMethod::Recipe,
+                MouseEventKind::Down(MouseButton::Left) => {
+                    let area = Rect::new(0, 0, term_w, term_h);
+                    if let Some(method) = ui::create_food::method_at(area, mouse.column, mouse.row)
+                    {
+                        self.open_food_form(method);
+                    }
                 }
                 _ => {}
             }
@@ -5093,8 +5156,7 @@ impl App {
                     return;
                 }
 
-                // Start tracking drag for water bar (only when visible)
-                if self.view == View::Diary && self.show_water_tracker {
+                if water_active {
                     let water_y = crate::ui::water_bar_y(term_h);
                     if mouse.row == water_y {
                         self.water_drag_start_ml = Some(self.db.daily_water(self.selected_date));
@@ -5838,7 +5900,13 @@ impl App {
                 let layout = crate::ui::search_layout(self, Rect::new(0, 0, term_w, term_h));
                 if let Some(idx) = layout.index_at(x, y, self.search_results.len()) {
                     self.search_cursor = idx;
-                    self.load_search_portions();
+                    if idx == self.search_results.len()
+                        && mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                    {
+                        self.select_search_result();
+                    } else {
+                        self.load_search_portions();
+                    }
                 }
             }
             InputMode::ConfirmServing => {
@@ -6415,42 +6483,28 @@ impl App {
     }
 
     fn handle_create_food_key(&mut self, key: KeyEvent) {
+        self.status_msg = None;
+        let fields = CreateFoodField::ALL;
+        let idx = fields
+            .iter()
+            .position(|f| *f == self.create_food_field)
+            .expect("every manual food field has an input");
         match key.code {
+            KeyCode::F(10) => self.save_custom_food(),
+            KeyCode::Enter if idx + 1 == fields.len() => self.save_custom_food(),
             KeyCode::Esc => {
                 self.input_mode = InputMode::Normal;
                 self.create_food_values = Default::default();
             }
-            KeyCode::Char(c) => {
-                let idx = CreateFoodField::ALL
-                    .iter()
-                    .position(|f| *f == self.create_food_field)
-                    .unwrap_or(0);
-                self.create_food_values[idx].push(c);
-            }
+            KeyCode::Char(c) => self.create_food_values[idx].push(c),
             KeyCode::Backspace => {
-                let idx = CreateFoodField::ALL
-                    .iter()
-                    .position(|f| *f == self.create_food_field)
-                    .unwrap_or(0);
                 self.create_food_values[idx].pop();
             }
             KeyCode::Tab | KeyCode::Down | KeyCode::Enter => {
-                if let Some(next) = self.create_food_field.next() {
-                    self.create_food_field = next;
-                } else {
-                    // Last field — save the food
-                    self.save_custom_food();
-                }
+                self.create_food_field = fields[(idx + 1) % fields.len()];
             }
             KeyCode::BackTab | KeyCode::Up => {
-                // Go to previous field
-                let idx = CreateFoodField::ALL
-                    .iter()
-                    .position(|f| *f == self.create_food_field)
-                    .unwrap_or(0);
-                if idx > 0 {
-                    self.create_food_field = CreateFoodField::ALL[idx - 1];
-                }
+                self.create_food_field = fields[(idx + fields.len() - 1) % fields.len()];
             }
             _ => {}
         }
@@ -6459,12 +6513,14 @@ impl App {
     fn save_custom_food(&mut self) {
         let name = self.create_food_values[0].trim().to_string();
         if name.is_empty() {
+            self.create_food_field = CreateFoodField::Name;
             self.set_status("Name cannot be empty");
             return;
         }
         let serving_name = self.create_food_values[1].trim().to_string();
         let serving_grams: f64 = self.create_food_values[2].trim().parse().unwrap_or(0.0);
         if !serving_grams.is_finite() || serving_grams <= 0.0 {
+            self.create_food_field = CreateFoodField::ServingGrams;
             self.set_status("Serving weight must be > 0");
             return;
         }
@@ -11085,6 +11141,50 @@ mod tests {
     }
 
     #[test]
+    fn manual_food_f10_validates_then_saves_from_an_early_field() {
+        let mut app = test_app();
+        app.input_mode = InputMode::CreateFood;
+        app.create_food_field = CreateFoodField::Protein;
+        app.handle_key(key(KeyCode::F(10)));
+        assert_eq!(app.create_food_field, CreateFoodField::Name);
+        app.create_food_values[0] = "Sample oats".into();
+        app.handle_key(key(KeyCode::F(10)));
+        assert_eq!(app.create_food_field, CreateFoodField::ServingGrams);
+        assert_eq!(app.input_mode, InputMode::CreateFood);
+        for c in "50".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        assert!(app.status_msg.is_none());
+        app.handle_key(key(KeyCode::F(10)));
+        assert_eq!(app.input_mode, InputMode::Normal);
+        let id = app.db.search_foods("Sample oats", 1)[0].0;
+        assert_eq!(app.db.get_food_portions(id).unwrap()[0].gram_weight, 50.0);
+    }
+
+    #[test]
+    fn recipe_validation_keeps_ingredients_and_focuses_the_missing_field() {
+        let mut app = test_app();
+        app.input_mode = InputMode::CreateFoodRecipe;
+        app.recipe_name = "Sample bowl".into();
+        app.handle_key(key(KeyCode::F(10)));
+        assert_eq!(app.recipe_field, RecipeField::Ingredients);
+        app.recipe_ingredients.push(RecipeIngredient {
+            food_id: seed_food_for_app(&app),
+            food_name: "Test Food".into(),
+            gram_weight: 42.5,
+        });
+        app.recipe_servings = "0".into();
+        app.handle_key(key(KeyCode::F(10)));
+        assert_eq!(app.recipe_field, RecipeField::Servings);
+        app.recipe_servings = "1".into();
+        app.recipe_serving_grams = ".".into();
+        app.handle_key(key(KeyCode::F(10)));
+        assert_eq!(app.recipe_field, RecipeField::ServingGrams);
+        assert_eq!(app.input_mode, InputMode::CreateFoodRecipe);
+        assert_eq!(app.recipe_ingredients.len(), 1);
+    }
+
+    #[test]
     fn recipe_ingredient_edits_drive_saved_portions_and_nutrients() {
         let mut app = test_app();
         for (name, kcal) in [("Oats", 380.0), ("Milk", 60.0), ("Blueberries", 60.0)] {
@@ -11106,6 +11206,11 @@ mod tests {
             app.handle_key(key(KeyCode::Enter));
         }
         assert_eq!(app.recipe_ingredients.len(), 3);
+        app.handle_key(key(KeyCode::Down));
+        assert_eq!(app.recipe_field, RecipeField::Name);
+        app.handle_key(key(KeyCode::BackTab));
+        assert_eq!(app.recipe_field, RecipeField::Ingredients);
+        assert_eq!(app.recipe_cursor, 2);
         app.handle_key(key(KeyCode::Up));
         app.handle_key(key(KeyCode::Up));
         for (index, grams) in [50, 200, 50].into_iter().enumerate() {
