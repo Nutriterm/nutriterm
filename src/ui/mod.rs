@@ -215,7 +215,10 @@ pub fn render(f: &mut Frame, app: &App) {
         render_create_food_picker(f, app, size);
     }
 
-    if app.input_mode == InputMode::CreateFoodRecipe || app.input_mode == InputMode::RecipeSearch {
+    if matches!(
+        app.input_mode,
+        InputMode::CreateFoodRecipe | InputMode::RecipeSearch | InputMode::RecipeAmount
+    ) {
         render_recipe_editor(f, app, size);
     }
 
@@ -613,7 +616,8 @@ fn render_status_bar(f: &mut Frame, app: &App, area: Rect) {
         InputMode::CalendarPicker => "←/→:day  ↑/↓:week  [/]:month  t:today  Enter:select  Esc:cancel".into(),
         InputMode::DayActions => "↑/↓:navigate  Enter:select  Esc:cancel".into(),
         InputMode::CreateFoodPicker => "m:manual  r:from ingredients  Esc:cancel".into(),
-        InputMode::CreateFoodRecipe => "Tab:next  Enter:add ingredient  F10:save  Esc:cancel".into(),
+        InputMode::CreateFoodRecipe => "↑/↓:move  a:add  F10:save  Esc:cancel".into(),
+        InputMode::RecipeAmount => "Type grams  Enter:apply  Esc:cancel edit".into(),
         InputMode::RecipeSearch => "Type:search  Enter:add  Esc:back".into(),
         InputMode::ConfirmClearDay => "y/Enter:confirm  any other key:cancel".into(),
         InputMode::SaveDayTemplate => "type a name  Enter:save  Esc:cancel".into(),
@@ -3536,34 +3540,9 @@ fn render_recipe_editor(f: &mut Frame, app: &App, area: Rect) {
         },
     )));
 
-    if app.recipe_ingredients.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "    Press Enter or a to add...",
-            dim,
-        )));
-    } else {
-        for (i, ing) in app.recipe_ingredients.iter().enumerate() {
-            let selected = ing_active && i == app.recipe_cursor;
-            let cursor = if selected { "  ▸ " } else { "    " };
-            let style = if selected {
-                Style::default()
-                    .fg(app.theme.fg)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(app.theme.fg)
-            };
-            let name = truncate_str(&ing.food_name, (width as usize).saturating_sub(20));
-            lines.push(Line::from(vec![
-                Span::styled(cursor, style),
-                Span::styled(name, style),
-                Span::styled(format!("  {}", ing.display_amount), dim),
-            ]));
-        }
-    }
-
-    // Search overlay within recipe editor
+    // Leave room for the shortcut line even at the minimum terminal height.
+    let rows = (inner.height as usize).saturating_sub(lines.len() + 2);
     if is_search {
-        lines.push(Line::from(""));
         lines.push(Line::from(vec![
             Span::styled("  🔍 ", dim),
             Span::styled(
@@ -3571,7 +3550,10 @@ fn render_recipe_editor(f: &mut Frame, app: &App, area: Rect) {
                 Style::default().fg(app.theme.accent),
             ),
         ]));
-        for (i, result) in app.recipe_search_results.iter().enumerate().take(6) {
+        let results = &app.recipe_search_results;
+        let visible = rows.saturating_sub(1);
+        let start = compute_search_scroll_offset(app.recipe_search_cursor, results.len(), visible);
+        for (i, result) in results.iter().enumerate().skip(start).take(visible) {
             let selected = i == app.recipe_search_cursor;
             let cursor = if selected { "  ▸ " } else { "    " };
             let style = if selected {
@@ -3587,18 +3569,66 @@ fn render_recipe_editor(f: &mut Frame, app: &App, area: Rect) {
                 Span::styled(name, style),
             ]));
         }
+    } else if app.recipe_ingredients.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "    Press Enter or a to add...",
+            dim,
+        )));
+    } else {
+        let ingredients = &app.recipe_ingredients;
+        let start = compute_search_scroll_offset(app.recipe_cursor, ingredients.len(), rows);
+        for (i, ing) in ingredients.iter().enumerate().skip(start).take(rows) {
+            let selected = ing_active && i == app.recipe_cursor;
+            let cursor = if selected { "  ▸ " } else { "    " };
+            let style = if selected {
+                Style::default()
+                    .fg(app.theme.fg)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(app.theme.fg)
+            };
+            let editing = selected && app.input_mode == InputMode::RecipeAmount;
+            let (amount, amount_style) = if editing {
+                if app.recipe_amount_selected {
+                    (format!("{}g", app.input_buffer), app.theme.selected())
+                } else {
+                    (
+                        format!("{}_ g", app.input_buffer),
+                        Style::default().fg(app.theme.accent),
+                    )
+                }
+            } else {
+                (format!("{}g", ing.gram_weight), dim)
+            };
+            let name_width = (inner.width as usize).saturating_sub(8 + amount.width());
+            let name = truncate_str(&ing.food_name, name_width);
+            let pad = " ".repeat(name_width.saturating_sub(name.width()) + 2);
+            lines.push(Line::from(vec![
+                Span::styled(cursor, style),
+                Span::styled(name, style),
+                Span::raw(pad),
+                Span::styled(amount, amount_style),
+            ]));
+        }
     }
 
     // Footer
     lines.push(Line::from(""));
-    if is_search {
-        lines.push(Line::from(Span::styled("  Enter: add  Esc: back", dim)));
-    } else {
-        lines.push(Line::from(Span::styled(
-            "  Enter/a: add ingredient  d: delete  F10: save",
-            dim,
-        )));
-    }
+    let hint = match app.input_mode {
+        InputMode::RecipeSearch => Span::styled("  ↑/↓: select  Enter: add  Esc: back", dim),
+        InputMode::RecipeAmount if app.recipe_amount_grams().is_none() => Span::styled(
+            "  Enter a weight above 0 g   Esc: cancel",
+            Style::default().fg(app.theme.warning),
+        ),
+        InputMode::RecipeAmount => {
+            Span::styled("  Type grams  Enter: apply  Esc: cancel edit", dim)
+        }
+        _ if ing_active && !app.recipe_ingredients.is_empty() => {
+            Span::styled("  Enter: edit grams  a: add  d: delete  F10: save", dim)
+        }
+        _ => Span::styled("  Tab: next  F10: save  Esc: cancel", dim),
+    };
+    lines.push(Line::from(hint));
 
     f.render_widget(Paragraph::new(lines), inner);
 }
@@ -4042,6 +4072,40 @@ mod search_scroll_tests {
     fn empty_results_clamps_to_zero() {
         // No foods, cursor on Create — nothing to skip.
         assert_eq!(compute_search_scroll_offset(0, 0, 5), 0);
+    }
+}
+
+#[cfg(test)]
+mod recipe_tests {
+    use super::*;
+    use crate::app::{RecipeField, RecipeIngredient};
+
+    #[test]
+    fn short_recipe_window_keeps_the_edited_weight_and_hint_visible() {
+        let db = crate::db::Database::open_in_memory().unwrap();
+        let mut app = App::new(crate::config::Config::default(), db);
+        app.input_mode = InputMode::RecipeAmount;
+        app.recipe_field = RecipeField::Ingredients;
+        app.recipe_ingredients = (1..=20)
+            .map(|food_id| RecipeIngredient {
+                food_id,
+                food_name: format!("Ingredient {food_id}"),
+                gram_weight: 100.0,
+            })
+            .collect();
+        app.recipe_cursor = 19;
+        app.input_buffer = "12.5".into();
+        let backend = ratatui::backend::TestBackend::new(MIN_COLS, MIN_ROWS);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let rows: Vec<String> = (0..MIN_ROWS)
+            .map(|y| (0..MIN_COLS).map(|x| buf[(x, y)].symbol()).collect())
+            .collect();
+        assert!(rows
+            .iter()
+            .any(|r| r.contains("▸ Ingredient 20") && r.contains("12.5_ g")));
+        assert!(rows.iter().any(|r| r.contains("Esc: cancel edit")));
     }
 }
 

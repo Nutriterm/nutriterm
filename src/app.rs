@@ -109,6 +109,7 @@ pub enum InputMode {
     CreateFoodPicker,
     CreateFoodRecipe,
     RecipeSearch,
+    RecipeAmount,
     ConfirmClearDay,
     /// Naming a new day template, saved from the current day's entries.
     SaveDayTemplate,
@@ -272,7 +273,6 @@ pub struct RecipeIngredient {
     pub food_id: i64,
     pub food_name: String,
     pub gram_weight: f64,
-    pub display_amount: String, // e.g. "200g" or "1 cup"
 }
 
 /// Which part of the recipe form is focused.
@@ -658,7 +658,8 @@ pub struct App {
     pub recipe_search_buffer: String, // search input when adding ingredient
     pub recipe_search_results: Vec<SearchResult>,
     pub recipe_search_cursor: usize,
-    pub recipe_field: RecipeField, // which top-level field is active
+    pub recipe_amount_selected: bool, // first keystroke replaces the highlighted grams
+    pub recipe_field: RecipeField,    // which top-level field is active
 
     // Profile editor
     pub profile_cursor: usize,
@@ -866,6 +867,7 @@ impl App {
             recipe_search_buffer: String::new(),
             recipe_search_results: Vec::new(),
             recipe_search_cursor: 0,
+            recipe_amount_selected: false,
             recipe_field: RecipeField::Name,
             profile_cursor: 0,
             profile_editing: false,
@@ -1503,6 +1505,7 @@ impl App {
             InputMode::CreateFoodPicker => self.handle_create_food_picker_key(key),
             InputMode::CreateFoodRecipe => self.handle_create_food_recipe_key(key),
             InputMode::RecipeSearch => self.handle_recipe_search_key(key),
+            InputMode::RecipeAmount => self.handle_recipe_amount_key(key),
             InputMode::ConfirmClearDay => self.handle_confirm_clear_day_key(key),
             InputMode::ConfirmClonePreviousDay => self.handle_confirm_clone_previous_day_key(key),
             InputMode::ConfirmCloneDayToToday => self.handle_confirm_clone_day_to_today_key(key),
@@ -4001,7 +4004,12 @@ impl App {
                     RecipeField::ServingName => RecipeField::ServingGrams,
                     RecipeField::ServingGrams => RecipeField::Servings,
                     RecipeField::Servings => RecipeField::Ingredients,
-                    RecipeField::Ingredients => RecipeField::Ingredients,
+                    RecipeField::Ingredients => {
+                        if self.recipe_cursor + 1 < self.recipe_ingredients.len() {
+                            self.recipe_cursor += 1;
+                        }
+                        RecipeField::Ingredients
+                    }
                 };
             }
             KeyCode::BackTab | KeyCode::Up => {
@@ -4063,7 +4071,13 @@ impl App {
             KeyCode::Enter => {
                 match self.recipe_field {
                     RecipeField::Ingredients => {
-                        self.open_ingredient_search();
+                        if let Some(ingredient) = self.recipe_ingredients.get(self.recipe_cursor) {
+                            self.input_buffer = ingredient.gram_weight.to_string();
+                            self.recipe_amount_selected = true;
+                            self.input_mode = InputMode::RecipeAmount;
+                        } else {
+                            self.open_ingredient_search();
+                        }
                     }
                     RecipeField::Name
                     | RecipeField::ServingName
@@ -4082,6 +4096,43 @@ impl App {
                 self.save_recipe();
             }
             _ => {}
+        }
+    }
+
+    pub(crate) fn recipe_amount_grams(&self) -> Option<f64> {
+        self.input_buffer
+            .parse::<f64>()
+            .ok()
+            .filter(|g| g.is_finite() && *g > 0.0)
+    }
+
+    fn handle_recipe_amount_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {}
+            KeyCode::Enter | KeyCode::F(10) => {
+                let Some(grams) = self.recipe_amount_grams() else {
+                    return;
+                };
+                self.recipe_ingredients[self.recipe_cursor].gram_weight = grams;
+            }
+            KeyCode::Char('0'..='9' | '.' | '-') | KeyCode::Backspace => {
+                if self.recipe_amount_selected {
+                    self.input_buffer.clear();
+                    self.recipe_amount_selected = false;
+                }
+                if let KeyCode::Char(c) = key.code {
+                    self.input_buffer.push(c);
+                } else {
+                    self.input_buffer.pop();
+                }
+                return;
+            }
+            _ => return,
+        }
+        self.input_buffer.clear();
+        self.input_mode = InputMode::CreateFoodRecipe;
+        if key.code == KeyCode::F(10) {
+            self.save_recipe();
         }
     }
 
@@ -4124,17 +4175,14 @@ impl App {
                 if let Some(result) = self.recipe_search_results.get(self.recipe_search_cursor) {
                     let food_id = result.food_id;
                     let food_name = result.description.clone();
-                    // Add with default 100g, user can edit
                     self.recipe_ingredients.push(RecipeIngredient {
                         food_id,
                         food_name,
                         gram_weight: 100.0,
-                        display_amount: String::from("100g"),
                     });
                     self.recipe_cursor = self.recipe_ingredients.len() - 1;
                     self.input_mode = InputMode::CreateFoodRecipe;
                     self.recipe_field = RecipeField::Ingredients;
-                    self.set_status("Ingredient added — use ↑/↓ to select, Enter to edit amount");
                 }
             }
             _ => {}
@@ -10842,8 +10890,91 @@ mod tests {
     }
 
     #[test]
+    fn recipe_ingredient_edits_drive_saved_portions_and_nutrients() {
+        let mut app = test_app();
+        for (name, kcal) in [("Oats", 380.0), ("Milk", 60.0), ("Blueberries", 60.0)] {
+            app.db
+                .create_custom_food(name, kcal, 0.0, 0.0, 0.0)
+                .unwrap();
+        }
+        app.input_mode = InputMode::CreateFoodPicker;
+        app.handle_key(key(KeyCode::Char('r')));
+        app.recipe_name = "Breakfast bowl".into();
+        for _ in 0..4 {
+            app.handle_key(key(KeyCode::Tab));
+        }
+        for name in ["Oats", "Milk", "Blueberries"] {
+            app.handle_key(key(KeyCode::Char('a')));
+            for c in name.chars() {
+                app.handle_key(key(KeyCode::Char(c)));
+            }
+            app.handle_key(key(KeyCode::Enter));
+        }
+        assert_eq!(app.recipe_ingredients.len(), 3);
+        app.handle_key(key(KeyCode::Up));
+        app.handle_key(key(KeyCode::Up));
+        for (index, grams) in [50, 200, 50].into_iter().enumerate() {
+            assert_eq!(app.recipe_cursor, index);
+            app.handle_key(key(KeyCode::Enter));
+            for c in grams.to_string().chars() {
+                app.handle_key(key(KeyCode::Char(c)));
+            }
+            app.handle_key(key(KeyCode::Enter));
+            assert_eq!(app.recipe_ingredients[index].gram_weight, grams as f64);
+            app.handle_key(key(KeyCode::Down));
+        }
+        app.handle_key(key(KeyCode::F(10)));
+        assert_eq!(app.input_mode, InputMode::Normal);
+        let id = app.db.search_foods("Breakfast bowl", 1)[0].0;
+        assert_eq!(app.db.get_food_portions(id).unwrap()[0].gram_weight, 300.0);
+        let kcal = app.db.get_food_macros(id).unwrap().calories;
+        assert!((kcal - 340.0 / 3.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn recipe_amount_validates_before_applying_and_esc_discards_only_the_edit() {
+        let mut app = test_app();
+        let food_id = seed_food_for_app(&app);
+        app.input_mode = InputMode::CreateFoodRecipe;
+        app.recipe_field = RecipeField::Ingredients;
+        app.recipe_name = "Sample bowl".into();
+        app.recipe_servings = "2".into();
+        app.recipe_ingredients.push(RecipeIngredient {
+            food_id,
+            food_name: "Test Food".into(),
+            gram_weight: 42.5,
+        });
+
+        for value in ["", "0", "-5", "2..5"] {
+            app.handle_key(key(KeyCode::Enter));
+            assert_eq!(app.input_buffer, "42.5");
+            app.handle_key(key(KeyCode::Backspace));
+            for c in value.chars() {
+                app.handle_key(key(KeyCode::Char(c)));
+            }
+            app.handle_key(key(KeyCode::Enter));
+            app.handle_key(key(KeyCode::F(10)));
+            assert_eq!(app.input_mode, InputMode::RecipeAmount);
+            app.handle_key(key(KeyCode::Esc));
+            assert_eq!(app.input_mode, InputMode::CreateFoodRecipe);
+            assert_eq!(app.recipe_ingredients[0].gram_weight, 42.5);
+        }
+        app.handle_key(key(KeyCode::Enter));
+        app.handle_key(key(KeyCode::Char('9')));
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.recipe_ingredients[0].gram_weight, 42.5);
+
+        app.handle_key(key(KeyCode::Enter));
+        for c in "25.5".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        app.handle_key(key(KeyCode::F(10)));
+        let id = app.db.search_foods("Sample bowl", 1)[0].0;
+        assert_eq!(app.db.get_food_portions(id).unwrap()[0].gram_weight, 12.75);
+    }
+
+    #[test]
     fn test_recipe_ingredient_keys_a_and_d_work() {
-        // The form's hint line reads "Enter/a: add ingredient  d: delete".
         let mut app = test_app();
         app.input_mode = InputMode::CreateFoodRecipe;
         app.recipe_field = RecipeField::Ingredients;
@@ -10852,7 +10983,6 @@ mod tests {
                 food_id: 1,
                 food_name: name.to_string(),
                 gram_weight: 100.0,
-                display_amount: "100g".to_string(),
             });
         }
 

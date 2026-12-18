@@ -234,6 +234,8 @@ Search uses how often and how recently you logged a food to rank similar matches
 
 Check the serving before you log it. The interactive picker remembers the last serving you used for that food. Large or unclear household measures default to 100 g. Use `nutriterm edit ID --qty 2` to double a single serving, or `--grams 150` to set a new total weight.
 
+To save a recipe, press `/`, choose **+ Create custom food…** and press `r`. Tab to **Ingredients** and press `a` to add a food. Each ingredient starts at 100 g. Select a row with `↑` or `↓`, press Enter, type the grams and press Enter again. Press `F10` to save, then search for the recipe by name.
+
 In the nutrient view, a dash in the amount column means no entry reported a value. A measured zero appears as zero. A fraction such as `5/6` means five of the six entries reported that nutrient. The displayed total covers those five. Run `nutriterm --json nutrients` for coverage counts and unreported nutrient IDs.
 
 The diary uses `?` for unknown calories or macros and `+` for a subtotal with missing entries. When calorie data is incomplete, the diary hides the remaining calorie budget. Food exports leave missing amounts blank in CSV and use `null` in JSON. The daily JSON summary gives a `reported_entries` count for each total.
