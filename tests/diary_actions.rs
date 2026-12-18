@@ -74,6 +74,73 @@ fn names(db: &Database, date: NaiveDate) -> Vec<String> {
 }
 
 #[test]
+fn moved_rows_can_be_reordered_even_with_legacy_ties() {
+    let a = app();
+    let x = add(&a.db, day(), "Lunch", "Rice");
+    let y = add(&a.db, day(), "Breakfast", "Bread");
+    a.db.move_diary_entry(y, "Lunch").unwrap();
+    assert_eq!(names(&a.db, day()), ["Rice", "Bread"]);
+    a.db.conn()
+        .execute("UPDATE diary_entries SET sort_order=0 WHERE id=?1", [y])
+        .unwrap();
+    a.db.swap_diary_sort_order(x, y).unwrap();
+    assert_eq!(names(&a.db, day()), ["Bread", "Rice"]);
+    assert!(!a.db.remove_daily_meal(day(), "Lunch").unwrap());
+    a.db.delete_diary_entry(x).unwrap();
+    a.db.delete_diary_entry(y).unwrap();
+    assert!(a.db.remove_daily_meal(day(), "Lunch").unwrap());
+    assert!(a.db.remove_meal("Lunch").unwrap());
+}
+
+#[test]
+fn failed_multi_cut_and_undo_are_atomic() {
+    let mut a = app();
+    let x = add(&a.db, day(), "Lunch", "Rice");
+    let y = add(&a.db, day(), "Lunch", "Beans");
+    a.refresh_diary();
+    first(&mut a);
+    a.selection_anchor = Some(a.diary_cursor);
+    a.diary_cursor += 1;
+    a.db.conn()
+        .execute_batch(&format!(
+            "CREATE TRIGGER fail_cut BEFORE UPDATE OF deleted_at ON diary_entries
+         WHEN NEW.id={y} AND NEW.deleted_at IS NOT NULL
+         BEGIN SELECT RAISE(ABORT, 'cut failed'); END;"
+        ))
+        .unwrap();
+    let cut = KeyEvent::new(Char('x'), KeyModifiers::CONTROL);
+    a.handle_key(cut);
+    assert_eq!(names(&a.db, day()), ["Rice", "Beans"]);
+    assert!(a.status_msg.as_deref().unwrap().contains("cut failed"));
+    a.db.conn()
+        .execute_batch(&format!(
+            "DROP TRIGGER fail_cut;
+         CREATE TRIGGER fail_restore BEFORE UPDATE OF deleted_at ON diary_entries
+         WHEN NEW.id={y} AND NEW.deleted_at IS NULL
+         BEGIN SELECT RAISE(ABORT, 'undo failed'); END;"
+        ))
+        .unwrap();
+    first(&mut a);
+    a.selection_anchor = Some(a.diary_cursor);
+    a.diary_cursor += 1;
+    a.handle_key(cut);
+    assert!(names(&a.db, day()).is_empty());
+    undo(&mut a);
+    assert!(names(&a.db, day()).is_empty());
+    a.db.conn()
+        .execute_batch("DROP TRIGGER fail_restore;")
+        .unwrap();
+    undo(&mut a);
+    let ids: Vec<_> =
+        a.db.get_diary_entries(day())
+            .unwrap()
+            .iter()
+            .map(|e| e.id)
+            .collect();
+    assert_eq!(ids, [x, y]);
+}
+
+#[test]
 fn hidden_shortcuts_cannot_cut_the_clipboard_or_a_nearby_meal() {
     let mut a = app();
     add(&a.db, day(), "Breakfast", "Oats");
@@ -255,6 +322,23 @@ fn failed_clear_preserves_all_categories_and_shows_the_error_at_80_columns() {
     let buf = terminal.backend().buffer();
     let status: String = (0..80).map(|x| buf[(x, 23)].symbol()).collect();
     assert!(status.contains("Couldn't save"), "{status}");
+}
+
+#[test]
+fn move_and_undo_restore_visible_order_even_when_positions_collide() {
+    let mut a = app();
+    add(&a.db, day(), "Breakfast", "Toast");
+    add(&a.db, day(), "Breakfast", "Fruit");
+    let id = add(&a.db, day(), "Breakfast", "Coffee");
+    a.db.conn()
+        .execute("UPDATE diary_entries SET sort_order=1 WHERE id=?1", [id])
+        .unwrap();
+    a.refresh_diary();
+    first(&mut a);
+    keys(&mut a, &[Down, Down, Char('m'), Up, Up, Enter]);
+    assert_eq!(names(&a.db, day()), ["Coffee", "Toast", "Fruit"]);
+    undo(&mut a);
+    assert_eq!(names(&a.db, day()), ["Toast", "Fruit", "Coffee"]);
 }
 
 #[test]

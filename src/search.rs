@@ -52,7 +52,11 @@ pub(crate) fn prioritize_local(hits: &mut [(i64, String, Option<String>)], terms
         // should also beat shorter fried, dried, or restaurant variants.
         let has = |tag: &str| parts.clone().any(|s| s.eq_ignore_ascii_case(tag));
         let priority = if !direct {
-            5
+            if (0..forms.len()).any(|i| matches(i, head)) {
+                5
+            } else {
+                6
+            }
         } else if complete_name
             || short.ends_with("all commercial varieties")
             || short.ends_with("year round average")
@@ -67,10 +71,8 @@ pub(crate) fn prioritize_local(hits: &mut [(i64, String, Option<String>)], terms
             2
         } else if forms.len() > 1 && has("cooked") {
             3
-        } else if forms.len() > 1 {
-            4
         } else {
-            5
+            4
         };
         (*id >= 0, priority)
     });
@@ -89,6 +91,24 @@ pub fn complete_match(query: &str, result: &SearchResult) -> bool {
                 .split(words)
                 .chain(result.brand.as_deref().unwrap_or_default().split(words))
                 .any(|part| forms.iter().any(|form| form.eq_ignore_ascii_case(part)))
+        })
+}
+
+/// Ingredient mentions, brands and partial names are useful in search, but
+/// a quick log should name the food itself (the first field in USDA names).
+pub fn names_food(query: &str, description: &str) -> bool {
+    let separator = |c: char| !c.is_alphanumeric();
+    let head = description.split(',').next().unwrap_or_default();
+    let mut words = head
+        .split(separator)
+        .filter(|word| !word.is_empty())
+        .peekable();
+    words.peek().is_some()
+        && words.all(|word| {
+            let forms = word_forms(&word.to_ascii_lowercase());
+            query
+                .split(separator)
+                .any(|q| forms.iter().any(|f| f.eq_ignore_ascii_case(q)))
         })
 }
 
@@ -193,6 +213,7 @@ impl FoodSearch {
                 (
                     r.food_id < 0,
                     r.description.eq_ignore_ascii_case(query.trim()),
+                    names_food(query, &r.description),
                     complete_match(query, r),
                 )
             };

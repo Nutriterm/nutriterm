@@ -741,20 +741,11 @@ impl Database {
 
     /// Remove a meal (only if no diary entries reference it).
     pub fn remove_meal(&self, name: &str) -> Result<bool> {
-        let entry_count: i64 = self
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM diary_entries WHERE meal = ?1",
-                params![name],
-                |row| row.get(0),
-            )
-            .unwrap_or(0);
-        if entry_count > 0 {
-            return Ok(false);
-        }
-        let deleted = self
-            .conn
-            .execute("DELETE FROM meals WHERE name = ?1", params![name])?;
+        let deleted = self.conn.execute(
+            "DELETE FROM meals WHERE name = ?1 AND NOT EXISTS
+             (SELECT 1 FROM diary_entries WHERE meal = ?1 AND deleted_at IS NULL)",
+            [name],
+        )?;
         Ok(deleted > 0)
     }
 
@@ -860,6 +851,7 @@ impl Database {
         if old_name == new_name {
             return Ok(false);
         }
+        let tx = self.conn.unchecked_transaction()?;
         self.ensure_daily_meals(date)?;
         let date_str = date.format("%Y-%m-%d").to_string();
 
@@ -916,35 +908,29 @@ impl Database {
             params![new_name, date_str, old_name],
         )?;
 
+        tx.commit()?;
         Ok(true)
     }
 
     /// Remove a meal from a specific date (only if no diary entries reference it on that date).
     pub fn remove_daily_meal(&self, date: NaiveDate, name: &str) -> Result<bool> {
+        let tx = self.conn.unchecked_transaction()?;
         self.ensure_daily_meals(date)?;
         let date_str = date.format("%Y-%m-%d").to_string();
-        let entry_count: i64 = self
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM diary_entries WHERE date = ?1 AND meal = ?2 AND deleted_at IS NULL",
-                params![date_str, name],
-                |row| row.get(0),
-            )
-            .unwrap_or(0);
-        if entry_count > 0 {
-            return Ok(false);
-        }
         let deleted = self.conn.execute(
             "UPDATE daily_meals
              SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-             WHERE date = ?1 AND meal_name = ?2 AND deleted_at IS NULL",
+             WHERE date = ?1 AND meal_name = ?2 AND deleted_at IS NULL AND NOT EXISTS
+             (SELECT 1 FROM diary_entries WHERE date = ?1 AND meal = ?2 AND deleted_at IS NULL)",
             params![date_str, name],
         )?;
+        tx.commit()?;
         Ok(deleted > 0)
     }
 
     /// Update sort_order for all daily meals on a date from a given order.
     pub fn set_daily_meal_order(&self, date: NaiveDate, meals: &[String]) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
         self.ensure_daily_meals(date)?;
         let date_str = date.format("%Y-%m-%d").to_string();
         for (i, name) in meals.iter().enumerate() {
@@ -953,6 +939,7 @@ impl Database {
                 params![i as i32, date_str, name],
             )?;
         }
+        tx.commit()?;
         Ok(())
     }
 
@@ -1962,7 +1949,7 @@ impl Database {
              WHERE {predicate} AND de.deleted_at IS NULL
              ORDER BY de.date,
                 COALESCE((SELECT sort_order FROM meals WHERE name = de.meal), 999),
-                de.sort_order",
+                de.sort_order, de.id",
         );
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt
@@ -2055,10 +2042,64 @@ impl Database {
         Ok(())
     }
 
+    /// Remove just the copied rows. A whole-meal cut must leave no unseen
+    /// entries behind, including rows added by another writer since the copy.
+    pub(crate) fn cut_rows(
+        &self,
+        date: NaiveDate,
+        ids: &[i64],
+        meals: &[String],
+    ) -> Result<Vec<(String, i32)>> {
+        let tx = self.conn.unchecked_transaction()?;
+        if !meals.is_empty() {
+            self.ensure_daily_meals(date)?;
+        }
+        for &id in ids {
+            self.delete_confirmed(date, id, false)?;
+        }
+        let mut removed = Vec::new();
+        for meal in meals {
+            let position = tx
+                .query_row(
+                    "UPDATE daily_meals SET deleted_at = CURRENT_TIMESTAMP
+                 WHERE date=?1 AND meal_name=?2 AND deleted_at IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM diary_entries
+                       WHERE date=?1 AND meal=?2 AND deleted_at IS NULL)
+                 RETURNING sort_order",
+                    params![date.to_string(), meal],
+                    |row| row.get(0),
+                )
+                .map_err(|error| match error {
+                    rusqlite::Error::QueryReturnedNoRows => {
+                        anyhow::anyhow!("Meal changed. Retry the cut.")
+                    }
+                    other => other.into(),
+                })?;
+            removed.push((meal.clone(), position));
+        }
+        tx.commit()?;
+        Ok(removed)
+    }
+
+    pub(crate) fn restore_cut(
+        &self,
+        date: NaiveDate,
+        ids: &[i64],
+        meals: &[(String, i32)],
+    ) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        for (meal, order) in meals {
+            self.restore_daily_meal(date, meal, *order)?;
+        }
+        self.restore_diary_entries(ids)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn soft_delete_meal(&mut self, date: NaiveDate, meal_name: &str) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
         self.ensure_daily_meals(date)?;
         let date_str = date.format("%Y-%m-%d").to_string();
-        let tx = self.conn.transaction()?;
         tx.execute(
             "UPDATE diary_entries
                 SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
@@ -2110,31 +2151,86 @@ impl Database {
 
     /// Swap sort_order between two diary entries (for reordering within a meal).
     pub fn swap_diary_sort_order(&self, id_a: i64, id_b: i64) -> Result<()> {
-        let order_a: i32 = self.conn.query_row(
-            "SELECT sort_order FROM diary_entries WHERE id = ?1",
-            params![id_a],
-            |row| row.get(0),
-        )?;
-        let order_b: i32 = self.conn.query_row(
-            "SELECT sort_order FROM diary_entries WHERE id = ?1",
-            params![id_b],
-            |row| row.get(0),
-        )?;
-        self.conn.execute(
-            "UPDATE diary_entries SET sort_order = ?1 WHERE id = ?2",
-            params![order_b, id_a],
-        )?;
-        self.conn.execute(
-            "UPDATE diary_entries SET sort_order = ?1 WHERE id = ?2",
-            params![order_a, id_b],
-        )?;
+        let tx = self.conn.unchecked_transaction()?;
+        // Imported, moved and copied rows can share a position. Start with the
+        // visible order, then assign unique positions so a swap always sticks.
+        let mut ids = tx
+            .prepare(
+                "SELECT id FROM diary_entries WHERE deleted_at IS NULL AND (date, meal) =
+             (SELECT date, meal FROM diary_entries WHERE id=?1 AND deleted_at IS NULL)
+             ORDER BY sort_order, id",
+            )?
+            .query_map([id_a], |r| r.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let position = |id| {
+            ids.iter()
+                .position(|&item| item == id)
+                .ok_or_else(|| anyhow::anyhow!("Entry is no longer in this meal"))
+        };
+        let (a, b) = (position(id_a)?, position(id_b)?);
+        ids.swap(a, b);
+        for (index, id) in ids.into_iter().enumerate() {
+            tx.execute(
+                "UPDATE diary_entries SET sort_order=?1 WHERE id=?2",
+                params![index as i64, id],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
+    }
+
+    /// Insert at a visible row index. Save the original index for undo even
+    /// when earlier imports left gaps or ties in the stored sort order.
+    pub(crate) fn position_entry(
+        &self,
+        id: i64,
+        source: &str,
+        destination: &str,
+        index: usize,
+    ) -> Result<usize> {
+        anyhow::ensure!(!destination.trim().is_empty(), "Choose a meal");
+        let tx = self.conn.unchecked_transaction()?;
+        let rows = |meal: &str| -> Result<Vec<i64>> {
+            Ok(tx
+                .prepare(
+                    "SELECT id FROM diary_entries WHERE deleted_at IS NULL
+                 AND date=(SELECT date FROM diary_entries WHERE id=?1) AND meal=?2
+                 ORDER BY sort_order, id",
+                )?
+                .query_map(params![id, meal], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?)
+        };
+        let mut ids = rows(source)?;
+        let old = ids
+            .iter()
+            .position(|&i| i == id)
+            .ok_or_else(|| anyhow::anyhow!("Entry is no longer in this meal"))?;
+        if source == destination {
+            ids.remove(old);
+        } else {
+            ids = rows(destination)?;
+        }
+        ids.insert(index.min(ids.len()), id);
+        for (order, item) in ids.into_iter().enumerate() {
+            tx.execute(
+                "UPDATE diary_entries SET meal=?1, sort_order=?2
+                 WHERE id=?3 AND (meal<>?1 OR sort_order<>?2)",
+                params![destination, order as i64, item],
+            )?;
+        }
+        tx.commit()?;
+        Ok(old)
     }
 
     /// Move a diary entry to a different meal.
     pub fn move_diary_entry(&self, entry_id: i64, new_meal: &str) -> Result<()> {
+        anyhow::ensure!(!new_meal.trim().is_empty(), "Choose a meal");
         self.conn.execute(
-            "UPDATE diary_entries SET meal = ?1 WHERE id = ?2",
+            "UPDATE diary_entries SET meal = ?1, sort_order =
+                (SELECT COALESCE(MAX(sort_order), -1) + 1 FROM diary_entries
+                 WHERE date=(SELECT date FROM diary_entries WHERE id=?2)
+                   AND meal=?1 AND deleted_at IS NULL)
+             WHERE id = ?2 AND meal <> ?1 AND deleted_at IS NULL",
             params![new_meal, entry_id],
         )?;
         Ok(())
@@ -2412,12 +2508,21 @@ impl Database {
     /// Retire a custom food from the picker. Existing entries still need
     /// its name, portions and nutrients, including in exports and recipes.
     pub fn delete_custom_food(&self, food_id: i64) -> Result<bool> {
+        self.retire_food(food_id, false)
+    }
+
+    pub fn delete_recipe(&self, food_id: i64) -> Result<bool> {
+        self.retire_food(food_id, true)
+    }
+
+    fn retire_food(&self, food_id: i64, recipe: bool) -> Result<bool> {
         let tx = self.conn.unchecked_transaction()?;
         let deleted = tx.execute(
             "UPDATE foods
              SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-             WHERE id = ?1 AND is_custom = 1 AND deleted_at IS NULL",
-            [food_id],
+             WHERE id = ?1 AND deleted_at IS NULL AND
+                 ((?2 AND is_recipe = 1) OR (NOT ?2 AND is_custom = 1))",
+            params![food_id, recipe],
         )? != 0;
         if deleted {
             tx.execute("DELETE FROM foods_fts WHERE rowid = ?1", [food_id])?;
@@ -2947,18 +3052,16 @@ impl Database {
 
     /// Get sleep entries (date, hours) for the last N days.
     pub fn sleep_entries(&self, days: u32) -> Result<Vec<(NaiveDate, f64)>> {
-        let cutoff = (Local::now().date_naive() - chrono::Duration::days(days as i64))
-            .format("%Y-%m-%d")
-            .to_string();
+        let (start, end) = Self::trend_dates(days)?;
 
         let mut stmt = self.conn.prepare(
             "SELECT date, hours FROM sleep_log
-             WHERE date >= ?1 AND deleted_at IS NULL
+             WHERE date BETWEEN ?1 AND ?2 AND deleted_at IS NULL
              ORDER BY date",
         )?;
 
         let rows = stmt
-            .query_map(params![cutoff], |row| {
+            .query_map(params![start, end], |row| {
                 let date_str: String = row.get(0)?;
                 let hours: f64 = row.get(1)?;
                 Ok((
@@ -3227,7 +3330,7 @@ impl Database {
             return Vec::new();
         }
         let terms: Vec<String> = trimmed
-            .split_whitespace()
+            .split(|c: char| c.is_whitespace() || matches!(c, '-' | '‐' | '‑' | '–'))
             .map(|t| {
                 t.chars()
                     .filter(|c| c.is_alphanumeric() || *c == '\'')

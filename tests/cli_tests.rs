@@ -447,6 +447,39 @@ fn test_unknown_subcommand() {
 }
 
 #[test]
+fn quick_log_never_substitutes_an_ingredient_mention_for_the_food() {
+    let (dir, config) = make_test_env();
+    for (query, primary) in [
+        ("low fat milk", "milk"),
+        ("skim milk", "milk"),
+        ("coffee", "coffee"),
+        ("oatmeal", "oatmeal"),
+    ] {
+        let (ok, stdout, stderr) =
+            run_nutriterm(&config, &["--json", "log", query, "--grams", "100"]);
+        if ok {
+            let food = parse_json(&stdout);
+            let name = food["food_name"].as_str().unwrap();
+            assert!(name.to_lowercase().starts_with(primary), "{query}: {name}");
+        } else {
+            assert!(stderr.contains("--id"), "{query}: {stderr}");
+        }
+    }
+    cleanup(&dir);
+}
+
+#[test]
+fn trends_sleep_returns_logged_hours() {
+    let (dir, config) = make_test_env();
+    assert!(run_nutriterm(&config, &["sleep", "7.5"]).0);
+    let (ok, stdout, stderr) =
+        run_nutriterm(&config, &["--json", "trends", "sleep", "--days", "1"]);
+    assert!(ok, "{stderr}");
+    assert_eq!(parse_json(&stdout)["points"][0]["value"], 7.5);
+    cleanup(&dir);
+}
+
+#[test]
 fn test_log_missing_food_argument() {
     let bin = binary_path();
     let output = Command::new(&bin)
@@ -1541,6 +1574,14 @@ fn test_meals_add_list_rename_remove() {
 #[test]
 fn test_meals_reorder() {
     let (dir, config) = make_test_env();
+    for invalid in [
+        "Lunch",
+        "Lunch,Lunch,Dinner,Snacks",
+        "Breakfast,Lunch,Dinner,Unknown",
+    ] {
+        let (ok, _, _) = run_nutriterm(&config, &["meals", "reorder", invalid]);
+        assert!(!ok, "{invalid}");
+    }
 
     // Listing writes nothing; the reorder writes the date's defaults
     // before reordering them.
@@ -1936,7 +1977,7 @@ fn test_activity_edit_round_trip() {
 
     let (ok, stdout, _s) = run_nutriterm(
         &config,
-        &["activity", "Walk", "--kcal", "100", "--date", "2026-05-22"],
+        &["activity", "Walk", "--kcal", "100", "--date", "1999-05-22"],
     );
     assert!(ok);
     let id: i64 = stdout
@@ -2035,6 +2076,14 @@ fn test_recipe_create_succeeds_when_custom_foods_exist() {
     assert_eq!(v["name"], "Bowl");
     assert_eq!(v["servings"], 2.0);
     assert_eq!(v["ingredients"].as_array().unwrap().len(), 2);
+    let log = format!("--id={recipe_id}");
+    assert!(run_nutriterm(&config, &["log", &log]).0);
+    assert!(!run_nutriterm(&config, &["recipe", "delete", &rice_id.to_string()]).0);
+    let (ok, _, stderr) = run_nutriterm(&config, &["recipe", "delete", &recipe_id.to_string()]);
+    assert!(ok, "{stderr}");
+    assert!(!run_nutriterm(&config, &["log", &log]).0);
+    let (ok, history, _) = run_nutriterm(&config, &["--json", "list"]);
+    assert!(ok && history.contains("Bowl"), "{history}");
     cleanup(&dir);
 }
 

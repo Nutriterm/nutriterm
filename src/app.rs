@@ -361,7 +361,8 @@ pub enum UndoAction {
     MoveEntry {
         entry_id: i64,
         old_meal: String,
-        old_sort_order: i32,
+        new_meal: String,
+        old_index: usize,
     },
     /// A meal was renamed.
     RenameMeal {
@@ -378,12 +379,6 @@ pub enum UndoAction {
     },
     /// Water was logged.
     Water(crate::db::WaterChange),
-    CutMeal {
-        date: NaiveDate,
-        meal_name: String,
-        entry_ids: Vec<i64>,
-        meal_sort_order: i32,
-    },
     /// Entries were cut (soft-deleted), and with them any day meal the
     /// cut left empty: (name, sort_order).
     CutEntries {
@@ -1323,13 +1318,21 @@ impl App {
             UndoAction::MoveEntry {
                 entry_id,
                 old_meal,
-                old_sort_order,
+                new_meal,
+                old_index,
             } => {
-                self.check_write(self.db.move_diary_entry(entry_id, &old_meal));
-                self.check_write(self.db.conn().execute(
-                    "UPDATE diary_entries SET sort_order = ?1 WHERE id = ?2",
-                    rusqlite::params![old_sort_order, entry_id],
-                ));
+                let saved = self
+                    .db
+                    .position_entry(entry_id, &new_meal, &old_meal, old_index);
+                if self.check_write(saved).is_none() {
+                    self.push_undo(UndoAction::MoveEntry {
+                        entry_id,
+                        old_meal,
+                        new_meal,
+                        old_index,
+                    });
+                    return;
+                }
                 self.refresh_diary();
                 self.set_status("Undo: entry moved back");
             }
@@ -1370,29 +1373,22 @@ impl App {
                 self.refresh_diary();
                 self.set_status(&format!("Undo: meal order restored on {date}"));
             }
-            UndoAction::CutMeal {
-                date,
-                meal_name,
-                entry_ids,
-                meal_sort_order,
-            } => {
-                self.check_write(
-                    self.db
-                        .restore_daily_meal(date, &meal_name, meal_sort_order),
-                );
-                self.check_write(self.db.restore_diary_entries(&entry_ids));
-                self.refresh_diary();
-                self.set_status(&format!("Undo: restored meal \"{}\"", meal_name));
-            }
             UndoAction::CutEntries {
                 date,
                 entry_ids,
                 meals,
             } => {
-                for (meal_name, sort_order) in &meals {
-                    self.check_write(self.db.restore_daily_meal(date, meal_name, *sort_order));
+                if self
+                    .check_write(self.db.restore_cut(date, &entry_ids, &meals))
+                    .is_none()
+                {
+                    self.push_undo(UndoAction::CutEntries {
+                        date,
+                        entry_ids,
+                        meals,
+                    });
+                    return;
                 }
-                self.check_write(self.db.restore_diary_entries(&entry_ids));
                 self.refresh_diary();
                 let count = entry_ids.len();
                 self.set_status(&format!("Undo: restored {} entries", count));
@@ -1453,7 +1449,9 @@ impl App {
                             match self.diary_rows.get(self.diary_cursor) {
                                 Some(DiaryRow::FoodEntry { .. }) => self.copy_current_entry(),
                                 Some(DiaryRow::MealHeader { .. })
-                                | Some(DiaryRow::AddFood { .. }) => self.copy_current_meal(),
+                                | Some(DiaryRow::AddFood { .. }) => {
+                                    self.copy_current_meal();
+                                }
                                 _ => self.copy_current_day(),
                             }
                         }
@@ -2118,112 +2116,75 @@ impl App {
 
     /// Commit the visual move to the database.
     fn commit_move(&mut self) {
-        match &self.moving_item {
+        match self.moving_item.take() {
             Some(MovingItem::Entry {
                 entry_id,
                 original_meal,
             }) => {
-                let entry_id = *entry_id;
-                // Save old state for undo
-                let old_sort = self
-                    .diary_entries
-                    .iter()
-                    .find(|e| e.id == entry_id)
-                    .map(|e| e.sort_order)
-                    .unwrap_or(0);
-                self.push_undo(UndoAction::MoveEntry {
-                    entry_id,
-                    old_meal: original_meal.clone(),
-                    old_sort_order: old_sort,
-                });
-                // Walk diary_rows to figure out which meal section the entry is now in
-                // and its sort order within that meal
-                let mut current_meal = String::new();
-                let mut order_in_meal: i32 = 0;
-                let mut saved: Result<usize> = Ok(0);
+                let mut destination = None;
+                let mut index = 0;
                 for row in &self.diary_rows {
                     match row {
                         DiaryRow::MealHeader { meal_name } => {
-                            current_meal = meal_name.clone();
-                            order_in_meal = 0;
+                            destination = Some(meal_name.clone());
+                            index = 0;
                         }
                         DiaryRow::FoodEntry { entry_idx } => {
-                            if let Some(entry) = self.diary_entries.get(*entry_idx) {
-                                if entry.id == entry_id {
-                                    // This is our entry — commit its position
-                                    saved = self
-                                        .db
-                                        .move_diary_entry(entry_id, &current_meal)
-                                        .and_then(|_| {
-                                            self.db
-                                                .conn()
-                                                .execute(
-                                                    "UPDATE diary_entries SET sort_order = ?1 WHERE id = ?2",
-                                                    rusqlite::params![order_in_meal, entry_id],
-                                                )
-                                                .map_err(Into::into)
-                                        });
-                                }
+                            if self
+                                .diary_entries
+                                .get(*entry_idx)
+                                .is_some_and(|e| e.id == entry_id)
+                            {
+                                break;
                             }
-                            order_in_meal += 1;
+                            index += 1;
                         }
                         _ => {}
                     }
                 }
-                self.check_write(saved);
-                // Also update sort_order for all entries in affected meals to keep consistent
-                self.reorder_all_entries_from_rows();
+                if let Some(meal) = destination {
+                    self.move_entry(entry_id, original_meal, meal, index);
+                }
             }
             Some(MovingItem::Meal { .. }) => {
-                // Save old order for undo
-                self.push_undo(UndoAction::ReorderMeals {
-                    date: self.selected_date,
-                    old_order: self.meals.clone(),
-                });
-                // Walk diary_rows and rebuild meal sort_order from the visual order
-                let mut seen_meals: Vec<String> = Vec::new();
-                for row in &self.diary_rows {
-                    if let DiaryRow::MealHeader { meal_name } = row {
-                        if !seen_meals.contains(meal_name) {
-                            seen_meals.push(meal_name.clone());
-                        }
-                    }
+                let order: Vec<_> = self
+                    .diary_rows
+                    .iter()
+                    .filter_map(|row| match row {
+                        DiaryRow::MealHeader { meal_name } => Some(meal_name.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                if order != self.meals
+                    && self
+                        .check_write(self.db.set_daily_meal_order(self.selected_date, &order))
+                        .is_some()
+                {
+                    self.push_undo(UndoAction::ReorderMeals {
+                        date: self.selected_date,
+                        old_order: self.meals.clone(),
+                    });
                 }
-                self.check_write(
-                    self.db
-                        .set_daily_meal_order(self.selected_date, &seen_meals),
-                );
             }
             None => {}
         }
         self.refresh_diary();
     }
 
-    /// Reorder all diary entries' sort_order based on the visual row order.
-    fn reorder_all_entries_from_rows(&mut self) {
-        let mut current_meal = String::new();
-        let mut order: i32 = 0;
-        let mut saved = Ok(0);
-        for row in &self.diary_rows {
-            match row {
-                DiaryRow::MealHeader { meal_name } => {
-                    current_meal = meal_name.clone();
-                    order = 0;
-                }
-                DiaryRow::FoodEntry { entry_idx } => {
-                    if let Some(entry) = self.diary_entries.get(*entry_idx) {
-                        // Keep the first failure; the rest still run.
-                        saved = saved.and(self.db.conn().execute(
-                            "UPDATE diary_entries SET sort_order = ?1, meal = ?2 WHERE id = ?3",
-                            rusqlite::params![order, current_meal, entry.id],
-                        ));
-                        order += 1;
-                    }
-                }
-                _ => {}
+    fn move_entry(&mut self, entry_id: i64, old_meal: String, new_meal: String, index: usize) {
+        let saved = self
+            .db
+            .position_entry(entry_id, &old_meal, &new_meal, index);
+        if let Some(old_index) = self.check_write(saved) {
+            if old_meal != new_meal || old_index != index {
+                self.push_undo(UndoAction::MoveEntry {
+                    entry_id,
+                    old_meal,
+                    new_meal,
+                    old_index,
+                });
             }
         }
-        self.check_write(saved);
     }
 
     /// Set water to an exact ml value by adding or removing entries.
@@ -2380,175 +2341,49 @@ impl App {
         self.set_status("Cut entry (Ctrl+Z to undo)");
     }
 
-    /// Cut (copy + delete) the meal at/near the current cursor position.
     fn cut_current_meal(&mut self) {
-        let meal_name = self.current_cursor_meal();
-        let meal = match meal_name {
-            Some(m) => m,
-            None => {
-                self.set_status("Cut failed: no meal at cursor");
-                return;
-            }
-        };
-
-        let date_str = self.selected_date.format("%Y-%m-%d").to_string();
-
-        // Get the meal's sort_order for undo. A day with no meal rows
-        // gets them written in the order shown (soft_delete_meal).
-        let meal_sort_order: i32 = self
-            .db
-            .conn()
-            .query_row(
-                "SELECT sort_order FROM daily_meals WHERE date = ?1 AND meal_name = ?2",
-                rusqlite::params![date_str, meal],
-                |row| row.get(0),
-            )
-            .unwrap_or_else(|_| self.meals.iter().position(|m| *m == meal).unwrap_or(0) as i32);
-
-        // Build clipboard entries from the meal
-        let entries: Vec<ClipboardEntry> = self
-            .diary_entries
-            .iter()
-            .filter(|e| e.meal == meal)
-            .map(|e| ClipboardEntry {
-                meal: e.meal.clone(),
-                food_id: e.food_id,
-                serving_qty: e.serving_qty,
-                serving_unit: e.serving_unit.clone(),
-                gram_weight: e.gram_weight,
-            })
-            .collect();
-
-        let deleted = self.db.soft_delete_meal(self.selected_date, &meal);
-        if self.check_write(deleted).is_none() {
-            return;
+        if self.copy_current_meal() {
+            self.cut_copied_rows();
         }
-        // Set clipboard
-        self.clipboard_source_ids = self
-            .diary_entries
-            .iter()
-            .filter(|e| e.meal == meal)
-            .map(|e| e.id)
-            .collect();
-
-        // Push undo
-        self.push_undo(UndoAction::CutMeal {
-            date: self.selected_date,
-            meal_name: meal.clone(),
-            entry_ids: self.clipboard_source_ids.clone(),
-            meal_sort_order,
-        });
-        self.clipboard = entries;
-        self.clipboard_meals = vec![meal.clone()];
-        self.clipboard_mode = ClipboardMode::Meal;
-        self.clipboard_source_meal = Some(meal.clone());
-        self.clipboard_source_date = Some(self.selected_date);
-        self.refresh_diary();
-        self.set_status(&format!("Cut \"{}\" (Ctrl+Z to undo)", meal));
     }
 
-    /// Cut (copy + delete) the current multi-select selection.
     fn cut_selection(&mut self) {
-        self.copy_selection();
-        if !self.clipboard.is_empty() || self.clipboard_mode == ClipboardMode::Meal {
-            let date_str = self.selected_date.format("%Y-%m-%d").to_string();
+        if self.selection_range().is_some() {
+            self.copy_selection();
+            self.cut_copied_rows();
+        }
+    }
 
-            // For Meal mode, use the dedicated cut_current_meal (handles undo + meal deletion)
-            if self.clipboard_mode == ClipboardMode::Meal {
-                // cut_current_meal reads from cursor, but copy_selection already set clipboard.
-                // Just delete entries + meal directly and push undo.
-                let meal = self.clipboard_meals.first().cloned().unwrap_or_default();
-                let meal_sort_order: i32 = self
-                    .db
-                    .conn()
-                    .query_row(
-                        "SELECT sort_order FROM daily_meals WHERE date = ?1 AND meal_name = ?2",
-                        rusqlite::params![date_str, meal],
-                        |row| row.get(0),
-                    )
-                    .unwrap_or_else(|_| {
-                        self.meals.iter().position(|m| *m == meal).unwrap_or(0) as i32
-                    });
-
-                let entry_ids = self
-                    .diary_entries
-                    .iter()
-                    .filter(|e| e.meal == meal)
-                    .map(|e| e.id)
-                    .collect();
-                self.push_undo(UndoAction::CutMeal {
-                    date: self.selected_date,
-                    meal_name: meal.clone(),
-                    entry_ids,
-                    meal_sort_order,
-                });
-
-                let deleted = self.db.soft_delete_meal(self.selected_date, &meal);
-                self.check_write(deleted);
-            } else {
-                // Entry or Day mode — delete individual entries
-                let entry_ids = self.clipboard_source_ids.clone();
-                let mut emptied_meals: Vec<(String, i32)> = Vec::new();
-
-                for &id in &entry_ids {
-                    self.check_write(self.db.delete_diary_entry(id));
-                }
-                let mut saved = Ok(0);
-                if self.clipboard_mode == ClipboardMode::Day && self.clipboard_meals.len() > 1 {
-                    // The emptied meals go from the list the day shows,
-                    // written first if it has no meal rows yet.
-                    self.check_write(self.db.ensure_daily_meals(self.selected_date));
-                    for meal_name in &self.clipboard_meals {
-                        let has_live: bool = self
-                            .db
-                            .conn()
-                            .query_row(
-                                "SELECT EXISTS(SELECT 1 FROM diary_entries
-                              WHERE date = ?1 AND meal = ?2 AND deleted_at IS NULL)",
-                                rusqlite::params![date_str, meal_name],
-                                |row| row.get(0),
-                            )
-                            .unwrap_or(false);
-                        if !has_live {
-                            let sort_order: Option<i32> = self
-                                .db
-                                .conn()
-                                .query_row(
-                                    "SELECT sort_order FROM daily_meals
-                                  WHERE date = ?1 AND meal_name = ?2 AND deleted_at IS NULL",
-                                    rusqlite::params![date_str, meal_name],
-                                    |row| row.get(0),
-                                )
-                                .ok();
-                            saved = saved.and(self.db.conn().execute(
-                                "UPDATE daily_meals
-                                    SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-                                  WHERE date = ?1 AND meal_name = ?2 AND deleted_at IS NULL",
-                                rusqlite::params![date_str, meal_name],
-                            ));
-                            if let Some(sort_order) = sort_order {
-                                emptied_meals.push((meal_name.clone(), sort_order));
-                            }
-                        }
-                    }
-                }
-                self.check_write(saved);
-                self.push_undo(UndoAction::CutEntries {
-                    date: self.selected_date,
-                    entry_ids,
-                    meals: emptied_meals,
-                });
-            }
-
-            self.selection_anchor = None;
-            self.refresh_diary();
-            let count = self.clipboard.len();
-            let label = if self.clipboard_mode == ClipboardMode::Meal {
-                "Cut meal (Ctrl+Z to undo)".to_string()
-            } else {
-                format!("Cut {} entries (Ctrl+Z to undo)", count)
-            };
-            self.set_status(&label);
+    /// Called only after copying the current selection. Commit the rows and
+    /// the corresponding meal slots together before recording an undo.
+    fn cut_copied_rows(&mut self) {
+        let meals = if self.clipboard_mode == ClipboardMode::Entry {
+            &[][..]
+        } else {
+            &self.clipboard_meals[..]
+        };
+        if self.clipboard_source_ids.is_empty() && meals.is_empty() {
+            return;
+        }
+        let result = self
+            .db
+            .cut_rows(self.selected_date, &self.clipboard_source_ids, meals);
+        let Some(meals) = self.check_write(result) else {
+            return;
+        };
+        self.push_undo(UndoAction::CutEntries {
+            date: self.selected_date,
+            entry_ids: self.clipboard_source_ids.clone(),
+            meals,
+        });
+        self.refresh_diary();
+        if self.clipboard_mode == ClipboardMode::Meal {
+            self.set_status("Cut meal (Ctrl+Z to undo)");
+        } else {
+            self.set_status(&format!(
+                "Cut {} entries (Ctrl+Z to undo)",
+                self.clipboard.len()
+            ));
         }
     }
 
@@ -2575,7 +2410,7 @@ impl App {
     }
 
     /// Copy all entries in the meal at/near the current cursor position.
-    fn copy_current_meal(&mut self) {
+    fn copy_current_meal(&mut self) -> bool {
         let meal_name = match self.diary_rows.get(self.diary_cursor) {
             Some(DiaryRow::MealHeader { meal_name }) => Some(meal_name.clone()),
             Some(DiaryRow::FoodEntry { entry_idx }) => {
@@ -2612,6 +2447,9 @@ impl App {
                 "Copied {} ({} entries) — Ctrl+V to paste",
                 meal, count
             ));
+            true
+        } else {
+            false
         }
     }
 
@@ -3045,7 +2883,9 @@ impl App {
         match shortcut {
             "e" => self.copy_current_entry(),
             "d" => self.cut_current_entry(),
-            "m" => self.copy_current_meal(),
+            "m" => {
+                self.copy_current_meal();
+            }
             "n" => self.cut_current_meal(),
             "r" => self.clone_previous_day_with_confirm(),
             "c" => self.copy_previous_day(),
@@ -6295,7 +6135,14 @@ impl App {
                         self.diary_rows.get(self.diary_cursor)
                     {
                         if let Some(entry) = self.diary_entries.get(*entry_idx) {
-                            self.check_write(self.db.move_diary_entry(entry.id, &meal_name));
+                            if entry.meal != meal_name {
+                                self.move_entry(
+                                    entry.id,
+                                    entry.meal.clone(),
+                                    meal_name.clone(),
+                                    usize::MAX,
+                                );
+                            }
                             self.refresh_diary();
                             self.set_status(&format!("Moved to {}", meal_name));
                         }

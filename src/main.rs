@@ -219,7 +219,7 @@ enum Command {
     Backup { directory: PathBuf },
     /// Print the disclaimer
     Legal,
-    /// Export diary data as CSV or JSON
+    /// Export diary data as CSV or JSON (last 31 days by default)
     Export {
         /// Export as CSV (default)
         #[arg(long)]
@@ -227,10 +227,10 @@ enum Command {
         /// Export as JSON
         #[arg(long)]
         json: bool,
-        /// Start date (YYYY-MM-DD)
+        /// Start date (YYYY-MM-DD). Defaults to 30 days before today
         #[arg(long)]
         from: Option<String>,
-        /// End date (YYYY-MM-DD)
+        /// End date (YYYY-MM-DD). Defaults to today
         #[arg(long)]
         to: Option<String>,
     },
@@ -822,6 +822,11 @@ enum CustomFoodAction {
 
 #[derive(Subcommand)]
 enum RecipeAction {
+    /// Retire a saved recipe from search while keeping its diary history
+    Delete {
+        #[arg(allow_hyphen_values = true)]
+        id: i64,
+    },
     /// Create a recipe from ingredient food ids + gram weights.
     /// Pass --ingredient multiple times.
     Create {
@@ -1163,6 +1168,12 @@ fn cmd_log(
                 result.description,
                 other.food_id,
                 other.description
+            );
+        }
+        if !search::names_food(food, &result.description) {
+            bail!(
+                "Cannot confidently match '{food}' to #{} {}. Check `nutriterm search` and log with --id.",
+                result.food_id, result.description
             );
         }
         (result.food_id, result.description.clone())
@@ -2388,9 +2399,14 @@ fn cmd_trends(db: &Database, metric: &str, days: u32, json: bool) -> Result<()> 
             .into_iter()
             .map(|(d, v)| (d, Some(v)))
             .collect(),
+        "sleep" => db
+            .sleep_entries(days)?
+            .into_iter()
+            .map(|(d, v)| (d, Some(v)))
+            .collect(),
         other => {
             return Err(anyhow!(
-                "unknown metric '{}'. Valid: calories, protein, carbs, fat, water, weight",
+                "unknown metric '{}'. Valid: calories, protein, carbs, fat, water, weight, sleep",
                 other
             ));
         }
@@ -2447,25 +2463,17 @@ fn cmd_activity_edit(
         ));
     }
 
-    // daily_activities() is per-date; scan a wide window around today
-    // so we catch backdated and future-dated entries both.
-    let today = chrono::Local::now().date_naive();
-    let mut found = None;
-    'outer: for offset in 0..=730 {
-        for signed in [offset, -offset] {
-            let d = today + chrono::Duration::days(signed);
-            let acts = db.daily_activities(d);
-            if let Some(a) = acts.into_iter().find(|a| a.id == id) {
-                found = Some(a);
-                break 'outer;
-            }
-        }
-    }
-    let current = found.ok_or_else(|| anyhow!("Activity id {} not found.", id))?;
-
-    let new_name = name.unwrap_or(&current.name).to_string();
-    let new_kcal = kcal.unwrap_or(current.kcal);
-    let new_included = included_override.unwrap_or(current.included);
+    let (old_name, old_kcal, old_included): (String, i32, bool) = db
+        .conn()
+        .query_row(
+            "SELECT name, kcal, included FROM activity_entries WHERE id=?1 AND deleted_at IS NULL",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .with_context(|| format!("Activity id {id} not found."))?;
+    let new_name = name.unwrap_or(&old_name).to_string();
+    let new_kcal = kcal.unwrap_or(old_kcal);
+    let new_included = included_override.unwrap_or(old_included);
 
     if new_kcal < 0 {
         return Err(anyhow!("--kcal cannot be negative."));
@@ -2790,6 +2798,13 @@ fn cmd_meals(db: &Database, action: MealsAction, json: bool) -> Result<()> {
             if meals.is_empty() {
                 return Err(anyhow!("Order list must be non-empty."));
             }
+            let mut expected = db.get_daily_meals(date)?;
+            let mut proposed = meals.clone();
+            expected.sort();
+            proposed.sort();
+            if expected != proposed {
+                bail!("Include each of the day's meals exactly once. See `nutriterm meals list`.");
+            }
             db.set_daily_meal_order(date, &meals)?;
             if json {
                 print_json(serde_json::json!({
@@ -2805,6 +2820,17 @@ fn cmd_meals(db: &Database, action: MealsAction, json: bool) -> Result<()> {
 
 fn cmd_recipe(db: &Database, action: RecipeAction, json: bool) -> Result<()> {
     match action {
+        RecipeAction::Delete { id } => {
+            if !db.delete_recipe(id)? {
+                bail!("No recipe with id {id}.");
+            }
+            if json {
+                print_json(serde_json::json!({"ok":true, "id":id, "deleted":true}))?;
+            } else {
+                println!("Retired recipe #{id}. Existing entries were kept.");
+            }
+            Ok(())
+        }
         RecipeAction::Create {
             name,
             servings,
