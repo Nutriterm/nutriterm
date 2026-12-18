@@ -76,7 +76,8 @@ Press `/` and type `strawberries`. Pick **Strawberries, raw** and press Enter. U
 | `←` / `→` | Change the day |
 | `↑` / `↓` | Move between rows |
 | `e` / `m` / `d` | Edit a serving, move an entry or delete it |
-| `Ctrl+Z` | Undo a diary change |
+| `c` | Show actions for the selected row or day |
+| `Ctrl+Z` | Undo a supported change from the diary with all dialogs closed |
 | `1` / `2` / `3` / `4` | Diary, nutrients, trends or profile |
 | `o` / `?` / `q` | Options, help or quit |
 
@@ -221,7 +222,9 @@ Make a backup before importing additional catalogs or diary data. Large imports 
 - `nutriterm sources` shows what is installed.
 - `nutriterm download branded` downloads USDA Branded Foods. `nutriterm download dsld` fetches supplement labels from the NIH. Both are optional and can require substantial time and disk space.
 - `nutriterm import --source off foods.csv` reads a local Open Food Facts file.
-- `nutriterm import-data --help` explains how to bring in a diary export from Cronometer, MyFitnessPal or Lose It!
+- `nutriterm import-data ./export --dry-run` previews a Cronometer, MyFitnessPal or Lose It! export. Remove `--dry-run` to import it. Run `nutriterm import-data --help` for source and mode options.
+
+Keep the original files. If you imported a diary with an earlier version, preview the original export and check any warnings about dates, portions or nutrient values. Earlier entries are not automatically recalculated. The default mode skips matching entries. Preview `--mode replace` with care. It replaces earlier imports from the same source for each date and category present in the files, even if your export covers only part of that day.
 
 The bundled [October 2024 FNDDS archive](https://fdc.nal.usda.gov/fdc-datasets/FoodData_Central_survey_food_csv_2024-10-31.zip) is stored in `data/fndds.zip`. Its SHA-256 is `5ccc25ec2777a8982fbb61378a42f415316173eb11e48c9a8ba4cb19f5a4f29c`.
 
@@ -232,9 +235,13 @@ The bundled [October 2024 FNDDS archive](https://fdc.nal.usda.gov/fdc-datasets/F
 
 Search uses how often and how recently you logged a food to rank similar matches. For raw and cooked options, specify the preparation or log by ID.
 
+If the CLI cannot confidently match a name, use `nutriterm search "skim milk"` to check the descriptions, then `nutriterm log --id ID --grams 100` with the ID you chose.
+
 Check the serving before you log it. The interactive picker remembers the last serving you used for that food. Large or unclear household measures default to 100 g. Use `nutriterm edit ID --qty 2` to double a single serving, or `--grams 150` to set a new total weight.
 
 To save a recipe, press `/`, choose **+ Create custom food…** and press `r`. Tab to **Ingredients** and press `a` to add a food. Each ingredient starts at 100 g. Select a row with `↑` or `↓`, press Enter, type the grams and press Enter again. Press `F10` to save, then search for the recipe by name.
+
+To remove a saved recipe from search, run `nutriterm recipe delete ID` with its numeric ID. Existing diary entries keep their original recipe details.
 
 In the nutrient view, a dash in the amount column means no entry reported a value. A measured zero appears as zero. A fraction such as `5/6` means five of the six entries reported that nutrient. The displayed total covers those five. Run `nutriterm --json nutrients` for coverage counts and unreported nutrient IDs.
 
