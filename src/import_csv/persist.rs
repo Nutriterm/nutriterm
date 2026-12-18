@@ -688,7 +688,9 @@ fn write_all(
         write_food_details(tx, synthetic_id, food)?;
     }
 
-    // ── daily_meals (idempotent on PK) ─────────────────────────
+    // Give known meals their normal positions, even if an export lists
+    // Dinner before Lunch. Leave existing day layouts in place and put
+    // additional meal groups after the configured slots.
     let mut meal_count = 0;
     for m in &parsed.daily_meals {
         let external_id = if mode == ImportMode::Append {
@@ -701,8 +703,18 @@ fn write_all(
                 "INSERT OR IGNORE INTO daily_meals
                     (date, meal_name, sort_order, updated_at,
                      import_source, import_batch_id, import_external_id)
-                 VALUES (?1, ?2, 0, ?3, ?4, ?5, ?6){}",
-                revive_tombstone(mode, "daily_meals", &with_provenance(&["updated_at"]))
+                 VALUES (?1, ?2, COALESCE(
+                     (SELECT sort_order FROM meals WHERE name=?2 COLLATE NOCASE),
+                     (SELECT COALESCE(MAX(sort_order), -1) + 1 FROM (
+                         SELECT sort_order FROM meals UNION ALL
+                         SELECT sort_order FROM daily_meals WHERE date=?1 AND deleted_at IS NULL
+                     ))
+                 ), ?3, ?4, ?5, ?6){}",
+                revive_tombstone(
+                    mode,
+                    "daily_meals",
+                    &with_provenance(&["sort_order", "updated_at"])
+                )
             ),
             params![m.date, m.meal_name, now, src, batch_id, external_id],
         )?;

@@ -36,6 +36,20 @@ fn cron(rows: &str) -> nutriterm::import_csv::ParsedImport {
 }
 
 #[test]
+fn imported_meals_follow_the_diary_layout_instead_of_alphabetical_order() {
+    let mut db = Database::open_in_memory().unwrap();
+    let rows = format!("{BREAD}{MILK}{}", MILK.replace("Lunch", "Dinner"));
+    let day = "2026-02-03".parse().unwrap();
+    for mode in [ImportMode::Skip, ImportMode::Replace] {
+        persist_import(&mut db, ImportSource::Cronometer, mode, &cron(&rows)).unwrap();
+        assert_eq!(
+            db.get_daily_meals(day).unwrap(),
+            ["Breakfast", "Lunch", "Dinner"]
+        );
+    }
+}
+
+#[test]
 fn csv_before_or_after_catalog_has_same_units_and_real_portions() {
     for first in [true, false] {
         let mut db = Database::open_in_memory().unwrap();
