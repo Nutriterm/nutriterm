@@ -1301,7 +1301,7 @@ fn test_profile_set_and_show_roundtrip() {
             "--height-cm",
             "165",
             "--activity",
-            "moderate",
+            "custom",
             "--weight-goal=-0.25",
             "--calorie-target",
             "1800",
@@ -1320,7 +1320,7 @@ fn test_profile_set_and_show_roundtrip() {
     assert_eq!(v["age"], 33);
     assert_eq!(v["sex"], "female");
     assert_eq!(v["height_cm"], 165.0);
-    assert_eq!(v["activity_level"], "moderate");
+    assert_eq!(v["activity_level"], "custom");
     assert_eq!(v["weight_goal_kg_per_week"], -0.25);
     assert_eq!(v["calorie_target"], 1800);
     assert_eq!(v["additional_activity_kcal"], 150.0);

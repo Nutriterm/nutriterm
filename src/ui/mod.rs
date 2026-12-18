@@ -638,6 +638,9 @@ fn render_status_bar(f: &mut Frame, app: &App, area: Rect) {
         InputMode::CalendarMonthPicker => "↑/↓:select  Enter:confirm  Esc:cancel".into(),
         InputMode::CalendarYearPicker => "↑/↓:select  Enter:confirm  Esc:cancel".into(),
         InputMode::Options => "↑/↓:navigate  Space/Enter:toggle  Esc:close".into(),
+        InputMode::NutrientTargets if !app.target_filter.is_empty() => {
+            "↑/↓:nav  Enter:edit  Del:revert  Backspace:filter  Esc:back".into()
+        }
         InputMode::NutrientTargets => "↑/↓ PgUp/PgDn:nav  Enter:edit  d:revert  D:revert all  Esc:back".into(),
         InputMode::NutrientTargetEdit => "0-9:value  Tab:switch field  Enter:save  Esc:cancel".into(),
         InputMode::ActivityInput => match app.activity_input_focus {
@@ -1999,7 +2002,7 @@ fn render_nutrient_targets(f: &mut Frame, app: &App, area: Rect) {
             if is_editing {
                 format!("[{}{}]", app.input_buffer, unit)
             } else {
-                v.map(|v| format!("{:.0}{}", v, unit))
+                v.map(|v| format!("{v}{unit}"))
                     .unwrap_or_else(|| "-".to_string())
             }
         };
@@ -2124,12 +2127,9 @@ fn render_nutrient_sidebar(f: &mut Frame, app: &App, area: Rect) {
     };
     let profile = app.db.get_profile().unwrap_or_default();
     let sex = profile.sex.as_deref().unwrap_or("male");
-    let age = profile.age.unwrap_or(30);
-    let latest_w = app.db.latest_weight().map(|(_, w)| w);
-    let extra_today = app.daily_included_activity_kcal as f64 + app.daily_tef_kcal();
-    let budget = nutrition::daily_calorie_budget(&profile, latest_w, extra_today);
+    let budget = app.budget_on(app.selected_date, &profile);
     let targets = app.cached_targets();
-    let target = |id| targets.effective(id, sex, age);
+    let target = |id| targets.goal(id, &profile, budget);
 
     let mut lines = vec![
         bars.line(nutrition::ENERGY_KCAL, "Energy", budget, None),
@@ -2144,18 +2144,12 @@ fn render_nutrient_sidebar(f: &mut Frame, app: &App, area: Rect) {
         Line::from(""),
         section_header("Macros", &app.theme),
         bars.target(nutrition::PROTEIN, "Protein", target(nutrition::PROTEIN)),
-        bars.line(
+        bars.target(
             nutrition::CARBOHYDRATE,
             "Carbs",
-            budget.map(|c| c * profile.carbs_pct as f64 / 400.0),
-            None,
+            target(nutrition::CARBOHYDRATE),
         ),
-        bars.line(
-            nutrition::TOTAL_FAT,
-            "Fat",
-            budget.map(|c| c * profile.fat_pct as f64 / 900.0),
-            None,
-        ),
+        bars.target(nutrition::TOTAL_FAT, "Fat", target(nutrition::TOTAL_FAT)),
         bars.target(nutrition::FIBER, "Fiber", target(nutrition::FIBER)),
     ];
     let sat = budget.map(|c| c * 0.10 / 9.0);

@@ -189,6 +189,39 @@ impl NutrientTargets {
     pub fn effective(&self, id: i64, sex: &str, age: u32) -> Option<nutrition::RdaTarget> {
         nutrition::effective_rda_with(id, sex, age, self.values.get(&id).copied())
     }
+
+    /// Resolve the active goal. The target editor still shows stored
+    /// overrides when another macro mode is selected.
+    pub fn goal(
+        &self,
+        id: i64,
+        profile: &crate::db::UserProfile,
+        budget: Option<f64>,
+    ) -> Option<nutrition::RdaTarget> {
+        use nutrition::{CARBOHYDRATE, ENERGY_KCAL, PROTEIN, TOTAL_FAT};
+        let sex = profile.sex.as_deref().unwrap_or("male");
+        let age = profile.age.unwrap_or(30);
+        let amount = |rda| nutrition::RdaTarget {
+            rda: Some(rda),
+            ul: None,
+        };
+        match id {
+            ENERGY_KCAL => budget.map(amount),
+            PROTEIN | CARBOHYDRATE | TOTAL_FAT => match profile.nutrition_mode.as_str() {
+                "macros" => {
+                    let [protein, carbs, fat] = nutrition::macro_grams(profile, budget?);
+                    Some(amount(match id {
+                        PROTEIN => protein,
+                        CARBOHYDRATE => carbs,
+                        _ => fat,
+                    }))
+                }
+                "recommended" => nutrition::get_rda(id, sex, age),
+                _ => self.effective(id, sex, age),
+            },
+            _ => self.effective(id, sex, age),
+        }
+    }
 }
 
 /// What is being moved in Moving mode.
@@ -982,6 +1015,24 @@ impl App {
             std::array::from_fn(|i| crate::food::subtotal(totals[i], counts[i], len)),
             counts[0] == len,
         )
+    }
+
+    /// Trends has its own date cursor. Reuse the loaded diary for the same
+    /// date and query the selected day's activity and macros otherwise.
+    pub fn budget_on(&self, date: NaiveDate, profile: &crate::db::UserProfile) -> Option<f64> {
+        let weight = self.db.latest_weight_on_or_before(date).map(|(_, w, _)| w);
+        let extra = if date == self.selected_date {
+            self.daily_included_activity_kcal as f64 + self.daily_tef_kcal()
+        } else {
+            let tef = if profile.tef_enabled {
+                let t = self.db.daily_macro_totals(date).ok()?;
+                nutrition::tef_kcal(t.protein, t.carbs, t.fat)
+            } else {
+                0.0
+            };
+            self.db.daily_included_activity_kcal(date) as f64 + tef
+        };
+        nutrition::daily_calorie_budget(profile, weight, extra)
     }
 
     /// Thermic Effect of Food (kcal/day) for the currently displayed day,
@@ -3340,20 +3391,14 @@ impl App {
                         // editable (daily hydration target in ml), but
                         // weight (-1) stays excluded since it's logged
                         // per-day in the diary rather than targeted.
-                        self.target_list = Self::all_chart_metric_ids()
-                            .into_iter()
-                            .filter(|&id| id != -1)
-                            .collect();
+                        self.target_list = Self::editable_target_ids();
                         self.target_cursor = 0;
                         self.target_filter.clear();
                         self.target_popup_return_mode = InputMode::Options;
                         self.input_mode = InputMode::NutrientTargets;
                     }
                     Self::OPT_RESET_TARGETS => {
-                        self.target_list = Self::all_chart_metric_ids()
-                            .into_iter()
-                            .filter(|&id| id != -1)
-                            .collect();
+                        self.target_list = Self::editable_target_ids();
                         self.target_cursor = 0;
                         self.target_filter.clear();
                         self.target_popup_return_mode = InputMode::Options;
@@ -3420,6 +3465,14 @@ impl App {
         }
     }
 
+    fn editable_target_ids() -> Vec<i64> {
+        // Weight is logged, and the calorie budget lives in Profile.
+        Self::all_chart_metric_ids()
+            .into_iter()
+            .filter(|&id| id != -1 && id != nutrition::ENERGY_KCAL)
+            .collect()
+    }
+
     fn filtered_target_list(&self) -> Vec<i64> {
         if self.target_filter.is_empty() {
             self.target_list.clone()
@@ -3437,11 +3490,16 @@ impl App {
         if let Some(revert_id) = self.target_confirm_revert {
             match key.code {
                 KeyCode::Char('y') | KeyCode::Enter => {
-                    if revert_id == -1 {
-                        self.db.delete_all_custom_targets();
+                    let ok = if revert_id == -1 {
+                        self.db.delete_all_custom_targets()
+                    } else {
+                        self.db.delete_custom_target(revert_id)
+                    };
+                    if !ok {
+                        self.set_status("Could not reset nutrient targets");
+                    } else if revert_id == -1 {
                         self.set_status("All nutrient targets reset to defaults");
                     } else {
-                        self.db.delete_custom_target(revert_id);
                         let name = Self::chart_metric_name(revert_id);
                         self.set_status(&format!("{} reset to default", name));
                     }
@@ -3495,14 +3553,16 @@ impl App {
                     self.open_target_edit_for(nid, InputMode::NutrientTargets);
                 }
             }
-            KeyCode::Char('d') => {
+            KeyCode::Delete | KeyCode::Char('d')
+                if key.code == KeyCode::Delete || self.target_filter.is_empty() =>
+            {
                 if let Some(&nid) = filtered.get(self.target_cursor) {
                     if self.db.get_custom_target(nid).is_some() {
                         self.target_confirm_revert = Some(nid);
                     }
                 }
             }
-            KeyCode::Char('D') => {
+            KeyCode::Char('D') if self.target_filter.is_empty() => {
                 self.target_confirm_revert = Some(-1);
             }
             KeyCode::Backspace => {
@@ -3529,28 +3589,14 @@ impl App {
     }
 
     fn load_target_edit_field(&mut self, nid: i64, field: u8) {
-        let val = if nid == nutrition::WATER_METRIC_ID {
-            // Water has no UL — only field 0 (RDA) is meaningful.
-            if field == 0 {
-                nutrition::water_target_ml(&self.db) as f64
-            } else {
-                0.0
-            }
-        } else {
-            let profile = self.db.get_profile().unwrap_or_default();
-            let sex = profile.sex.as_deref().unwrap_or("male");
-            let age = profile.age.unwrap_or(30);
-            let effective = nutrition::get_effective_rda(&self.db, nid, sex, age);
-            match field {
-                0 => effective.and_then(|r| r.rda).unwrap_or(0.0),
-                _ => effective.and_then(|r| r.ul).unwrap_or(0.0),
-            }
-        };
-        self.input_buffer = if val > 0.0 {
-            format!("{:.1}", val)
-        } else {
-            String::new()
-        };
+        let profile = self.db.get_profile().unwrap_or_default();
+        let sex = profile.sex.as_deref().unwrap_or("male");
+        let age = profile.age.unwrap_or(30);
+        let effective = nutrition::get_effective_rda(&self.db, nid, sex, age);
+        self.input_buffer = effective
+            .and_then(|r| if field == 0 { r.rda } else { r.ul })
+            .map(|v| v.to_string())
+            .unwrap_or_default();
         self.target_edit_field = field;
         self.target_edit_nid = nid;
         self.target_edit_dirty = false;
@@ -3563,10 +3609,7 @@ impl App {
         // Rebuild the target list if empty or missing this nid, so the
         // underlying list render has a row to highlight.
         if self.target_list.is_empty() || !self.target_list.contains(&nid) {
-            self.target_list = Self::all_chart_metric_ids()
-                .into_iter()
-                .filter(|&id| id != -1)
-                .collect();
+            self.target_list = Self::editable_target_ids();
         }
         if let Some(pos) = self.target_list.iter().position(|&id| id == nid) {
             self.target_cursor = pos;
@@ -3594,18 +3637,15 @@ impl App {
                 }
             }
             KeyCode::Left => {
-                if self.target_edit_field > 0 {
-                    if self.target_edit_dirty {
-                        self.save_current_target_field(nid);
-                    }
+                if self.target_edit_field > 0 && self.save_current_target_field(nid) {
                     self.load_target_edit_field(nid, self.target_edit_field - 1);
                 }
             }
             KeyCode::Right | KeyCode::Tab => {
-                if self.target_edit_field < 1 {
-                    if self.target_edit_dirty {
-                        self.save_current_target_field(nid);
-                    }
+                if nid != nutrition::WATER_METRIC_ID
+                    && self.target_edit_field < 1
+                    && self.save_current_target_field(nid)
+                {
                     self.load_target_edit_field(nid, self.target_edit_field + 1);
                 }
             }
@@ -3624,15 +3664,17 @@ impl App {
             | KeyCode::PageDown
             | KeyCode::Home
             | KeyCode::End => {
-                if self.target_edit_dirty {
-                    self.save_current_target_field(nid);
+                if !self.save_current_target_field(nid) {
+                    return;
                 }
                 self.target_edit_nid = 0;
                 self.input_mode = InputMode::NutrientTargets;
                 self.handle_nutrient_targets_key(key);
             }
             KeyCode::Enter => {
-                self.save_current_target_field(nid);
+                if !self.save_current_target_field(nid) {
+                    return;
+                }
                 let ret = self.target_edit_return_mode;
                 self.target_edit_nid = 0;
                 self.input_mode = ret;
@@ -3646,54 +3688,52 @@ impl App {
         }
     }
 
-    fn save_current_target_field(&mut self, nid: i64) {
-        let val: Option<f64> = self.input_buffer.parse().ok().filter(|&v: &f64| v > 0.0);
+    /// Return false to leave the editor open for correction. Only a blank
+    /// field clears an override, and visiting a default must not pin it.
+    fn save_current_target_field(&mut self, nid: i64) -> bool {
+        if !self.target_edit_dirty {
+            return true;
+        }
+        let val = if self.input_buffer.is_empty() {
+            None
+        } else {
+            let Ok(value) = self.input_buffer.parse::<f64>() else {
+                self.set_status("Invalid target. Enter a number or leave blank to clear.");
+                return false;
+            };
+            if !value.is_finite() || value < 0.0 {
+                self.set_status("Enter a finite, non-negative target.");
+                return false;
+            }
+            if nid == nutrition::WATER_METRIC_ID
+                && (value.fract() != 0.0 || !(1.0..=i32::MAX as f64).contains(&value))
+            {
+                self.set_status("Enter water in whole milliliters above zero.");
+                return false;
+            }
+            Some(value)
+        };
         let name = Self::chart_metric_name(nid);
         let unit = Self::chart_metric_unit(nid);
+        let mut fields = self.db.get_custom_target(nid).unwrap_or_default();
         let field_name = if self.target_edit_field == 0 {
+            fields.0 = val;
             "RDA"
         } else {
+            fields.1 = val;
             "UL"
         };
-
-        if nid == nutrition::WATER_METRIC_ID {
-            // Only the RDA field applies to water; UL is meaningless.
-            if self.target_edit_field != 0 {
-                return;
-            }
-            let ok = match val {
-                Some(v) => {
-                    let ml = v.round() as i32;
-                    self.db
-                        .set_setting("water_target_ml", &ml.to_string())
-                        .is_ok()
-                }
-                None => self.db.delete_setting("water_target_ml").is_ok(),
-            };
-            if !ok {
-                self.set_status(&format!("Failed to save {} {}", name, field_name));
-            } else if let Some(v) = val {
-                self.set_status(&format!("{} {} set to {:.0}{}", name, field_name, v, unit));
-            } else {
-                self.set_status(&format!("{} {} cleared", name, field_name));
-            }
-            return;
+        if !self.db.set_custom_target(nid, fields.0, fields.1) {
+            self.set_status(&format!("Failed to save {name} {field_name}"));
+            return false;
         }
-
-        let existing = self.db.get_custom_target(nid);
-        let (cur_rda, cur_ul) = existing.unwrap_or((None, None));
-        let (rda, ul) = match self.target_edit_field {
-            0 => (val, cur_ul),
-            _ => (cur_rda, val),
-        };
-        let ok = self.db.set_custom_target(nid, rda, ul);
-        if !ok {
-            self.set_status(&format!("Failed to save {} {}", name, field_name));
-        } else if let Some(v) = val {
-            self.set_status(&format!("{} {} set to {:.0}{}", name, field_name, v, unit));
+        if let Some(v) = val {
+            self.set_status(&format!("{name} {field_name} set to {v}{unit}"));
         } else {
-            self.set_status(&format!("{} {} cleared", name, field_name));
+            self.set_status(&format!("{name} {field_name} cleared"));
         }
+        self.target_edit_dirty = false;
+        true
     }
 
     fn confirm_clear_day(&mut self) {
@@ -4284,13 +4324,24 @@ impl App {
         self.load_search_portions();
     }
 
+    fn scroll_dashboard(&mut self, width: u16, height: u16, delta: isize) {
+        let limit = ui::dashboard::scroll_limit(width, height);
+        self.dashboard_scroll = self
+            .dashboard_scroll
+            .min(limit)
+            .saturating_add_signed(delta)
+            .min(limit);
+    }
+
     fn handle_dashboard_key(&mut self, key: KeyEvent) {
         match key.code {
-            KeyCode::Down => {
-                self.dashboard_scroll = self.dashboard_scroll.saturating_add(1);
-            }
-            KeyCode::Up => {
-                self.dashboard_scroll = self.dashboard_scroll.saturating_sub(1);
+            KeyCode::Down | KeyCode::Up => {
+                let (width, height) = crossterm::terminal::size().unwrap_or((80, 24));
+                self.scroll_dashboard(
+                    width,
+                    height,
+                    if key.code == KeyCode::Down { 1 } else { -1 },
+                );
             }
             KeyCode::Left => {
                 self.selected_date = self.selected_date.pred_opt().unwrap_or(self.selected_date);
@@ -4797,8 +4848,8 @@ impl App {
                         // (Esc-equivalent). Returns to the surface
                         // that opened the popup.
                         let nid = self.target_edit_nid;
-                        if self.target_edit_dirty {
-                            self.save_current_target_field(nid);
+                        if !self.save_current_target_field(nid) {
+                            return;
                         }
                         self.target_edit_nid = 0;
                         self.input_mode = if self.view == View::Profile {
@@ -4833,8 +4884,8 @@ impl App {
                     if let Some(&nid) = filtered.get(row_offset) {
                         if row_offset != self.target_cursor {
                             let cur_nid = self.target_edit_nid;
-                            if self.target_edit_dirty {
-                                self.save_current_target_field(cur_nid);
+                            if !self.save_current_target_field(cur_nid) {
+                                return;
                             }
                             let ret = self.target_edit_return_mode;
                             self.open_target_edit_for(nid, ret);
@@ -4847,8 +4898,8 @@ impl App {
                     // to list mode and dispatch Up/Down so the cursor
                     // walks. The popup stays open regardless of root.
                     let nid = self.target_edit_nid;
-                    if self.target_edit_dirty {
-                        self.save_current_target_field(nid);
+                    if !self.save_current_target_field(nid) {
+                        return;
                     }
                     let code = if matches!(mouse.kind, MouseEventKind::ScrollDown) {
                         KeyCode::Down
@@ -5110,7 +5161,7 @@ impl App {
                         }
                     }
                     InputMode::Normal if self.view == View::Dashboard => {
-                        self.dashboard_scroll = self.dashboard_scroll.saturating_sub(1);
+                        self.scroll_dashboard(term_w, term_h, -1);
                     }
                     InputMode::Normal if self.view == View::Trends => {
                         if self.chart_dropdown.is_some() {
@@ -5190,7 +5241,7 @@ impl App {
                         }
                     }
                     InputMode::Normal if self.view == View::Dashboard => {
-                        self.dashboard_scroll = self.dashboard_scroll.saturating_add(1);
+                        self.scroll_dashboard(term_w, term_h, 1);
                     }
                     InputMode::Normal if self.view == View::Trends => {
                         if self.chart_dropdown.is_some() {
@@ -5316,8 +5367,8 @@ impl App {
                     }
                 } else if self.view == View::Dashboard && self.input_mode == InputMode::Normal {
                     self.hover_nutrient = None;
-                    // Dashboard: two panels side by side at 50%/50%
-                    let half_w = term_w / 2;
+                    let half_w = ui::dashboard::left_width(term_w);
+                    self.scroll_dashboard(term_w, term_h, 0);
                     // Tab bar = 3 rows, then Borders::ALL top border = 1 row
                     let first_content_row = 4u16;
                     if mouse.row >= first_content_row
@@ -5490,11 +5541,7 @@ impl App {
                     // so we can compute the weight field's x offset.
                     // Must mirror the render in diary.rs exactly.
                     let profile = self.db.get_profile().unwrap_or_default();
-                    let latest_w = self.db.latest_weight().map(|(_, w)| w);
-                    let extra_today =
-                        self.daily_included_activity_kcal as f64 + self.daily_tef_kcal();
-                    let cal_target =
-                        crate::nutrition::daily_calorie_budget(&profile, latest_w, extra_today);
+                    let cal_target = self.budget_on(self.selected_date, &profile);
                     // Must mirror the render layout in diary.rs:
                     // " │ {cal} │ {remaining} │ {macros} │ {weight} │ {sleep}  ...⋯"
                     let ([cal, protein, carbs, fat], complete) = self.summary_labels();
@@ -5718,7 +5765,8 @@ impl App {
                 if y < first_content_row || y >= term_h.saturating_sub(1) {
                     return;
                 }
-                let half_w = term_w / 2;
+                let half_w = ui::dashboard::left_width(term_w);
+                self.scroll_dashboard(term_w, term_h, 0);
                 let line_idx = (y - first_content_row) as usize + self.dashboard_scroll;
                 let (left_map, right_map) = crate::ui::dashboard::line_nutrient_maps();
                 let nid_opt = if x < half_w {
@@ -9562,9 +9610,15 @@ mod tests {
     }
 
     #[test]
-    fn test_water_target_ml_migration_v22_moves_legacy_value() {
+    fn water_target_ignores_legacy_rows() {
         let app = test_app();
-        app.db.set_custom_target(-2, Some(9999.0), None);
+        app.db
+            .conn()
+            .execute(
+                "INSERT INTO nutrient_targets (nutrient_id, rda) VALUES (-2, 9999)",
+                [],
+            )
+            .unwrap();
         // Reading still falls back to the default because the read
         // path no longer consults nutrient_targets[-2].
         assert_eq!(app.water_target_ml(), 2500);

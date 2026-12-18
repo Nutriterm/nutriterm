@@ -860,9 +860,9 @@ enum ProfileAction {
         #[arg(long)]
         activity: Option<String>,
         /// Weight-change goal in kg/week. Negative = loss, positive = gain.
-        #[arg(long = "weight-goal", value_parser = finite_number)]
+        #[arg(long = "weight-goal", value_parser = finite_number, allow_negative_numbers = true)]
         weight_goal_kg_per_week: Option<f64>,
-        /// Override daily calorie target (ignores TDEE math).
+        /// Set the base daily calorie budget and switch activity to custom.
         #[arg(long = "calorie-target")]
         calorie_target: Option<i32>,
         /// Nutrition mode: macros | targets | recommended
@@ -878,7 +878,7 @@ enum ProfileAction {
         #[arg(long = "fat-pct")]
         fat_pct: Option<i32>,
         /// Extra daily activity calories (can be negative).
-        #[arg(long = "additional-activity-kcal", value_parser = finite_number)]
+        #[arg(long = "additional-activity-kcal", value_parser = finite_number, allow_negative_numbers = true)]
         additional_activity_kcal: Option<f64>,
         /// Enable TEF contribution to the calorie budget
         #[arg(long = "tef", conflicts_with = "no_tef")]
@@ -907,7 +907,8 @@ enum TargetsAction {
     Show,
     /// Set a custom RDA / UL for a nutrient id (see nutrition.rs for ids)
     Set {
-        /// USDA nutrient id (e.g. 1003 = protein, 1008 = energy)
+        /// USDA nutrient id (e.g. 1003 = protein), or -2 for water in ml
+        #[arg(allow_negative_numbers = true)]
         nutrient_id: i64,
         /// RDA override (in the nutrient's native unit, e.g. g for macros)
         #[arg(long, value_parser = non_negative_number)]
@@ -919,6 +920,7 @@ enum TargetsAction {
     /// Reset one or all custom targets back to defaults
     Reset {
         /// Nutrient id to reset. Omit with --all for a full reset.
+        #[arg(allow_negative_numbers = true)]
         nutrient_id: Option<i64>,
         /// Reset every custom target
         #[arg(long)]
@@ -3170,6 +3172,11 @@ fn cmd_profile(db: &Database, action: ProfileAction, json: bool) -> Result<()> {
                         "--activity must be one of: sedentary, light, moderate, active, very_active, custom"
                     ));
                 }
+                if calorie_target.is_some() && lower != "custom" {
+                    return Err(anyhow!(
+                        "Use --calorie-target with --activity custom or omit --activity."
+                    ));
+                }
                 p.activity_level = Some(lower);
             }
             if let Some(v) = weight_goal_kg_per_week {
@@ -3181,9 +3188,10 @@ fn cmd_profile(db: &Database, action: ProfileAction, json: bool) -> Result<()> {
                 p.weight_goal_kg_per_week = Some(v);
             }
             if let Some(v) = calorie_target {
-                if v < 0 {
-                    return Err(anyhow!("--calorie-target cannot be negative"));
+                if v <= 0 {
+                    return Err(anyhow!("--calorie-target must be positive"));
                 }
+                p.activity_level = Some("custom".to_string());
                 p.calorie_target = Some(v);
             }
             if let Some(v) = nutrition_mode {
@@ -3349,10 +3357,30 @@ fn cmd_targets(db: &Database, action: TargetsAction, json: bool) -> Result<()> {
             if rda.is_none() && ul.is_none() {
                 return Err(anyhow!("Pass --rda and/or --ul."));
             }
+            if nutrient_id == nutrition::ENERGY_KCAL {
+                return Err(anyhow!(
+                    "Set the calorie budget with 'nutriterm profile set --calorie-target KCAL'."
+                ));
+            }
+            if nutrient_id == nutrition::WATER_METRIC_ID
+                && (ul.is_some()
+                    || !rda.is_some_and(|ml| {
+                        ml.fract() == 0.0 && (1.0..=i32::MAX as f64).contains(&ml)
+                    }))
+            {
+                return Err(anyhow!(
+                    "Water requires --rda in whole milliliters above zero and has no --ul."
+                ));
+            }
+            let tx = db.conn().unchecked_transaction()?;
+            let (old_rda, old_ul) = db.get_custom_target(nutrient_id).unwrap_or_default();
+            let rda = rda.or(old_rda);
+            let ul = ul.or(old_ul);
             let ok = db.set_custom_target(nutrient_id, rda, ul);
             if !ok {
                 return Err(anyhow!("Failed to set target for nutrient {}", nutrient_id));
             }
+            tx.commit()?;
             if json {
                 let out = serde_json::json!({
                     "ok": true,
@@ -3371,7 +3399,9 @@ fn cmd_targets(db: &Database, action: TargetsAction, json: bool) -> Result<()> {
         }
         TargetsAction::Reset { nutrient_id, all } => {
             if all {
-                db.delete_all_custom_targets();
+                if !db.delete_all_custom_targets() {
+                    return Err(anyhow!("Failed to reset custom nutrient targets"));
+                }
                 if json {
                     print_json(serde_json::json!({"ok": true, "reset_all": true}))?;
                 } else {
@@ -3381,7 +3411,9 @@ fn cmd_targets(db: &Database, action: TargetsAction, json: bool) -> Result<()> {
             }
             let id = nutrient_id
                 .ok_or_else(|| anyhow!("Pass a nutrient id, or --all to reset everything."))?;
-            db.delete_custom_target(id);
+            if !db.delete_custom_target(id) {
+                return Err(anyhow!("Failed to reset target for nutrient {id}"));
+            }
             if json {
                 print_json(serde_json::json!({
                     "ok": true,

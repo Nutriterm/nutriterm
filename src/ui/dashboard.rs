@@ -8,16 +8,36 @@ use ratatui::Frame;
 
 use crate::app::App;
 use crate::nutrition::{
-    self, NutrientEntry, CARBOHYDRATE, CARB_BREAKDOWN, ENERGY_KCAL, ESSENTIAL_AMINO_ACIDS,
+    NutrientEntry, CARBOHYDRATE, CARB_BREAKDOWN, ENERGY_KCAL, ESSENTIAL_AMINO_ACIDS,
     EXTRA_VITAMINS, FAT_BREAKDOWN, MINERAL_NUTRIENTS, OTHER_AMINO_ACIDS, OTHER_NUTRIENTS, PROTEIN,
     TOTAL_FAT, VITAMIN_NUTRIENTS,
 };
+
+pub fn left_width(width: u16) -> u16 {
+    if width < 80 {
+        width
+    } else {
+        width.div_ceil(2)
+    }
+}
+
+/// Use the same limits for keyboard, mouse and rendering after a resize.
+pub fn scroll_limit(width: u16, height: u16) -> usize {
+    let (left, right) = line_nutrient_maps();
+    let rows = if left_width(width) == width {
+        left.len()
+    } else {
+        left.len().max(right.len())
+    };
+    // One trailing spacer, three tab rows, two borders and the status row.
+    rows.saturating_sub(1 + usize::from(height.saturating_sub(6)))
+}
 
 pub fn render(f: &mut Frame, app: &App, area: Rect) {
     // On narrow terminals (<80 cols), show only the left panel (Macros).
     // The right panel (Vitamins & Minerals) requires scrolling anyway,
     // so hiding it on narrow screens keeps the layout usable.
-    let single_col = area.width < 80;
+    let single_col = left_width(area.width) == area.width;
     let cols = if single_col {
         Layout::default()
             .direction(Direction::Horizontal)
@@ -38,16 +58,16 @@ pub fn render(f: &mut Frame, app: &App, area: Rect) {
         .db
         .nutrient_report(app.selected_date)
         .unwrap_or_default();
-    let latest_w = app.db.latest_weight().map(|(_, w)| w);
-    let extra_today = app.daily_included_activity_kcal as f64 + app.daily_tef_kcal();
-    let cal_target = nutrition::daily_calorie_budget(&profile, latest_w, extra_today);
+    let scroll = app
+        .dashboard_scroll
+        .min(scroll_limit(area.width, f.area().height));
 
     // Left column: Summary + Fat Breakdown + Carb Breakdown + Amino Acids
-    render_left_panel(f, app, cols[0], &report, sex, age, cal_target);
+    render_left_panel(f, app, cols[0], &report, &profile, scroll);
 
     // Right column: Vitamins + Carotenoids + Minerals + Other
     if !single_col {
-        render_right_panel(f, app, cols[1], &report, sex, age);
+        render_right_panel(f, app, cols[1], &report, sex, age, scroll);
     }
 }
 
@@ -60,10 +80,12 @@ fn render_left_panel(
     app: &App,
     area: Rect,
     report: &crate::db::NutrientReport,
-    sex: &str,
-    age: u32,
-    cal_target: Option<f64>,
+    profile: &crate::db::UserProfile,
+    scroll: usize,
 ) {
+    let sex = profile.sex.as_deref().unwrap_or("male");
+    let age = profile.age.unwrap_or(30);
+    let cal_target = app.budget_on(app.selected_date, profile);
     let block = Block::default()
         .title(Span::styled(
             " Macros & Amino Acids ",
@@ -88,10 +110,14 @@ fn render_left_panel(
         theme: &app.theme,
         report,
     };
-    lines.push(bars.line(ENERGY_KCAL, "Energy", cal_target, None));
-    lines.push(bars.target(PROTEIN, "Protein", targets.effective(PROTEIN, sex, age)));
-    lines.push(bars.line(CARBOHYDRATE, "Carbohydrate", None, None));
-    lines.push(bars.line(TOTAL_FAT, "Total Fat", None, None));
+    for (id, label) in [
+        (ENERGY_KCAL, "Energy"),
+        (PROTEIN, "Protein"),
+        (CARBOHYDRATE, "Carbohydrate"),
+        (TOTAL_FAT, "Total Fat"),
+    ] {
+        lines.push(bars.target(id, label, targets.goal(id, profile, cal_target)));
+    }
     lines.push(Line::from(""));
 
     // Fat Breakdown
@@ -146,7 +172,7 @@ fn render_left_panel(
         &mut lines,
     );
 
-    let visible: Vec<Line> = lines.into_iter().skip(app.dashboard_scroll).collect();
+    let visible: Vec<Line> = lines.into_iter().skip(scroll).collect();
     f.render_widget(Paragraph::new(visible), inner);
 }
 
@@ -157,6 +183,7 @@ fn render_right_panel(
     report: &crate::db::NutrientReport,
     sex: &str,
     age: u32,
+    scroll: usize,
 ) {
     let block = Block::default()
         .title(Span::styled(
@@ -227,7 +254,7 @@ fn render_right_panel(
         &mut lines,
     );
 
-    let visible: Vec<Line> = lines.into_iter().skip(app.dashboard_scroll).collect();
+    let visible: Vec<Line> = lines.into_iter().skip(scroll).collect();
     f.render_widget(Paragraph::new(visible), inner);
 }
 

@@ -30,7 +30,13 @@ fn average(slice: &[Option<f64>]) -> Option<f64> {
 }
 
 impl Series {
-    fn load(app: &App, slot: usize, start: NaiveDate, profile: &crate::db::UserProfile) -> Self {
+    fn load(
+        app: &App,
+        slot: usize,
+        start: NaiveDate,
+        profile: &crate::db::UserProfile,
+        budget: Option<f64>,
+    ) -> Self {
         let id = app.chart_metrics[slot];
         let days = app.trend_days + HISTORY as u32;
         let raw = app.cached_trend(id, days, || match id {
@@ -56,7 +62,7 @@ impl Series {
             id,
             color: metric_color(app, id),
             samples,
-            refs: metric_reference_lines(app, id, profile),
+            refs: metric_reference_lines(app, id, profile, budget),
         }
     }
     fn values(&self) -> &[Option<f64>] {
@@ -119,38 +125,32 @@ fn metric_reference_lines(
     app: &App,
     metric_id: i64,
     profile: &crate::db::UserProfile,
+    budget: Option<f64>,
 ) -> Vec<(f64, &'static str)> {
-    let sex = profile.sex.as_deref().unwrap_or("male");
-    let age = profile.age.unwrap_or(30);
-
-    match metric_id {
-        nutrition::ENERGY_KCAL => {
-            let target = profile.calorie_target.unwrap_or(2000) as f64;
-            vec![(target, "Target")]
-        }
-        nutrition::CARBOHYDRATE => vec![(275.0, "RDA")],
-        nutrition::TOTAL_FAT => vec![(78.0, "RDA")],
-        METRIC_WEIGHT => vec![],
-        METRIC_WATER => {
-            let target = nutrition::water_target_ml(&app.db) as f64;
-            vec![(target, "Target")]
-        }
-        id => {
-            // Try to look up RDA for any nutrient
-            if let Some(rda) = app.cached_targets().effective(id, sex, age) {
-                let mut lines = Vec::new();
-                if let Some(v) = rda.rda {
-                    lines.push((v, "RDA"));
+    let targets = app.cached_targets();
+    let Some(goal) = targets.goal(metric_id, profile, budget) else {
+        return Vec::new();
+    };
+    let mut lines = Vec::new();
+    if let Some(v) = goal.rda {
+        let label = match metric_id {
+            METRIC_WATER | nutrition::ENERGY_KCAL => "Target",
+            nutrition::PROTEIN | nutrition::TOTAL_FAT | nutrition::CARBOHYDRATE => {
+                if profile.nutrition_mode == "recommended" {
+                    "RDA"
+                } else {
+                    "Target"
                 }
-                if let Some(v) = rda.ul {
-                    lines.push((v, "UL"));
-                }
-                lines
-            } else {
-                vec![]
             }
-        }
+            _ if targets.is_custom(metric_id) => "Target",
+            _ => "RDA",
+        };
+        lines.push((v, label));
     }
+    if let Some(v) = goal.ul {
+        lines.push((v, "UL"));
+    }
+    lines
 }
 
 #[derive(Clone, Copy)]
@@ -311,8 +311,9 @@ pub fn render(f: &mut Frame, app: &App, area: Rect) {
     let start = Local::now().date_naive()
         - chrono::Duration::days((app.chart_scroll + app.chart_days() - 1) as i64);
     let profile = app.db.get_profile().unwrap_or_default();
+    let budget = app.budget_on(start + chrono::Duration::days(selected as i64), &profile);
     let series: Vec<_> = (0..6)
-        .map(|slot| Series::load(app, slot, start, &profile))
+        .map(|slot| Series::load(app, slot, start, &profile, budget))
         .collect();
     match layout {
         Layout::Plots { columns } => {
@@ -805,8 +806,8 @@ mod tests {
         let app = sample();
         let profile = app.db.get_profile().unwrap_or_default();
         let first = Local::now().date_naive() - chrono::Duration::days(26);
-        let water = Series::load(&app, 0, first, &profile);
-        let weight = Series::load(&app, 1, first, &profile);
+        let water = Series::load(&app, 0, first, &profile, None);
+        let weight = Series::load(&app, 1, first, &profile, None);
         assert_eq!(&weight.values()[24..], &[Some(70.), None, Some(72.)]);
         assert_eq!(&water.values()[24..], &[Some(1800.), None, Some(2200.)]);
         assert_eq!(water.rolling()[26], Some(2000.));
@@ -819,7 +820,7 @@ mod tests {
     fn upper_limit_outside_iron_trace_is_caption_only() {
         let app = sample();
         let profile = app.db.get_profile().unwrap_or_default();
-        let iron = Series::load(&app, 5, Local::now().date_naive(), &profile);
+        let iron = Series::load(&app, 5, Local::now().date_naive(), &profile, None);
         assert!(iron.refs.iter().any(|&(_, label)| label == "UL"));
         let scale = Scale::new(&[Some(16.), Some(22.)], iron.target(), false).unwrap();
         assert!(scale.high >= 22. && scale.high < 45.);

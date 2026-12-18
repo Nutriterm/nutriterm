@@ -7,6 +7,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use crate::food::{
     ClipboardEntry, DiaryEntry, Food, FoodPortion, MacroSummary, NutrientValue, DEFAULT_MEALS,
 };
+use crate::nutrition::WATER_METRIC_ID;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct DayCounts {
@@ -3191,7 +3192,7 @@ impl Database {
     pub fn all_settings(&self) -> Result<Vec<(String, String)>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT key, value FROM app_settings ORDER BY key")?;
+            .prepare("SELECT key, value FROM app_settings WHERE deleted_at IS NULL ORDER BY key")?;
         let rows = stmt
             .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
             .filter_map(|r| r.ok())
@@ -3508,6 +3509,14 @@ impl Database {
 
     /// Get custom target for a nutrient, if set. Returns (rda, ul).
     pub fn get_custom_target(&self, nutrient_id: i64) -> Option<(Option<f64>, Option<f64>)> {
+        if nutrient_id == WATER_METRIC_ID {
+            return self
+                .get_setting("water_target_ml")?
+                .parse::<i32>()
+                .ok()
+                .filter(|ml| *ml > 0)
+                .map(|ml| (Some(f64::from(ml)), None));
+        }
         self.conn
             .query_row(
                 "SELECT rda, ul FROM nutrient_targets
@@ -3520,6 +3529,17 @@ impl Database {
 
     /// Set custom target for a nutrient.
     pub fn set_custom_target(&self, nutrient_id: i64, rda: Option<f64>, ul: Option<f64>) -> bool {
+        if rda.is_none() && ul.is_none() {
+            return self.delete_custom_target(nutrient_id);
+        }
+        if nutrient_id == WATER_METRIC_ID {
+            return match (rda, ul) {
+                (Some(ml), None) if ml.fract() == 0.0 && (1.0..=i32::MAX as f64).contains(&ml) => {
+                    self.set_setting("water_target_ml", &ml.to_string()).is_ok()
+                }
+                _ => false,
+            };
+        }
         // On conflict, clear deleted_at so a previously-deleted target
         // can be re-set without resurrecting the tombstone.
         self.conn
@@ -3533,7 +3553,10 @@ impl Database {
     }
 
     /// Remove custom target for a nutrient (revert to default).
-    pub fn delete_custom_target(&self, nutrient_id: i64) {
+    pub fn delete_custom_target(&self, nutrient_id: i64) -> bool {
+        if nutrient_id == WATER_METRIC_ID {
+            return self.delete_setting("water_target_ml").is_ok();
+        }
         self.conn
             .execute(
                 "UPDATE nutrient_targets
@@ -3541,7 +3564,7 @@ impl Database {
              WHERE nutrient_id = ?1",
                 [nutrient_id],
             )
-            .ok();
+            .is_ok()
     }
 
     /// List every live custom target as (nutrient_id, rda, ul).
@@ -3554,23 +3577,37 @@ impl Database {
             "SELECT nutrient_id, rda, ul FROM nutrient_targets
              WHERE deleted_at IS NULL ORDER BY nutrient_id",
         )?;
-        let rows = stmt
-            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get(1)?, r.get(2)?)))?
-            .filter_map(|r| r.ok())
-            .collect();
+        let mut rows = Vec::new();
+        // Water is stored in app_settings. Ignore legacy nutrient_targets
+        // rows so a reset can never bring the old value back.
+        if let Some((rda, ul)) = self.get_custom_target(WATER_METRIC_ID) {
+            rows.push((WATER_METRIC_ID, rda, ul));
+        }
+        for row in stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))? {
+            let row = row?;
+            if row.0 != WATER_METRIC_ID {
+                rows.push(row);
+            }
+        }
         Ok(rows)
     }
 
     /// Remove all custom targets (revert all to defaults).
-    pub fn delete_all_custom_targets(&self) {
-        self.conn
-            .execute(
-                "UPDATE nutrient_targets
+    pub fn delete_all_custom_targets(&self) -> bool {
+        self.reset_targets().is_ok()
+    }
+
+    fn reset_targets(&self) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        self.delete_setting("water_target_ml")?;
+        tx.execute(
+            "UPDATE nutrient_targets
              SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
              WHERE deleted_at IS NULL",
-                [],
-            )
-            .ok();
+            [],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     // ── Activity Entries ─────────────────────────────────────

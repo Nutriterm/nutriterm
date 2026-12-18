@@ -36,9 +36,7 @@ pub fn render_summary(f: &mut Frame, app: &App, area: Rect) {
 
     // ── Calories + budget ──
     let profile = app.db.get_profile().unwrap_or_default();
-    let latest_w = app.db.latest_weight().map(|(_, w)| w);
-    let extra_today = app.daily_included_activity_kcal as f64 + app.daily_tef_kcal();
-    let cal_target = crate::nutrition::daily_calorie_budget(&profile, latest_w, extra_today);
+    let cal_target = app.budget_on(app.selected_date, &profile);
 
     let ([cal, protein, carbs, fat], complete) = app.summary_labels();
     let cal_spans: Vec<Span> = match cal_target.filter(|_| complete) {

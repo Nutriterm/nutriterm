@@ -44,7 +44,7 @@ pub const SELENIUM: i64 = 1103;
 pub const IODINE: i64 = 1100;
 pub const WATER: i64 = 1051;
 /// Synthetic metric ID for the daily hydration tracker. Negative so it
-/// never collides with USDA nutrient IDs. Used in `nutrient_targets`
+/// never collides with USDA nutrient IDs. Uses `app_settings.water_target_ml`
 /// so the normal RDA/UL editor + `get_effective_rda` flow can set a
 /// customizable daily water target (stored in ml, no UL).
 pub const WATER_METRIC_ID: i64 = -2;
@@ -644,9 +644,8 @@ pub fn get_rda(nutrient_id: i64, sex: &str, age: u32) -> Option<RdaTarget> {
 }
 
 pub fn water_target_ml(db: &crate::db::Database) -> i32 {
-    db.get_setting("water_target_ml")
-        .and_then(|s| s.parse::<i32>().ok())
-        .filter(|&v| v > 0)
+    db.get_custom_target(WATER_METRIC_ID)
+        .and_then(|(rda, _)| rda.map(|v| v as i32))
         .unwrap_or(DEFAULT_WATER_TARGET_ML.round() as i32)
 }
 
@@ -755,31 +754,44 @@ pub fn kcal_delta_per_day(kg_per_week: f64) -> f64 {
 /// the weight-goal deficit/surplus, and any per-day extra activities
 /// (`extra_today_kcal` — sum of *included* activity log entries).
 ///
-/// Returns `None` if the profile is missing any of: sex, age, height,
-/// or a logged weight.
+/// Automatic budgets need sex, age, height and a logged weight.
+/// An explicit calorie target does not require any of those fields.
 pub fn daily_calorie_budget(
     profile: &crate::db::UserProfile,
     latest_weight_kg: Option<f64>,
     extra_today_kcal: f64,
 ) -> Option<f64> {
-    let sex = profile.sex.as_deref()?;
-    let h = profile.height_cm?;
-    let age = profile.age?;
-    let w = latest_weight_kg?;
-    let bmr = bmr_mifflin(sex, w, h, age);
-
     let is_custom = profile.activity_level.as_deref() == Some("custom");
     let extra = profile.additional_activity_kcal.unwrap_or(0.0);
-    let base = if is_custom {
-        profile.calorie_target.map(|c| c as f64).unwrap_or(bmr)
+    let base = if let Some(cal) = profile.calorie_target.filter(|_| is_custom) {
+        f64::from(cal)
     } else {
-        tdee_for_profile(bmr, profile.activity_level.as_deref(), None)
+        let bmr = bmr_mifflin(
+            profile.sex.as_deref()?,
+            latest_weight_kg?,
+            profile.height_cm?,
+            profile.age?,
+        );
+        if is_custom {
+            bmr
+        } else {
+            tdee_for_profile(bmr, profile.activity_level.as_deref(), None)
+        }
     };
     let kcal_delta = profile
         .weight_goal_kg_per_week
         .map(kcal_delta_per_day)
         .unwrap_or(0.0);
     Some(base + extra + kcal_delta + extra_today_kcal)
+}
+
+/// Protein, carbohydrate and fat goals in grams for the active calorie budget.
+pub fn macro_grams(profile: &crate::db::UserProfile, budget: f64) -> [f64; 3] {
+    [
+        budget * f64::from(profile.protein_pct) / 400.0,
+        budget * f64::from(profile.carbs_pct) / 400.0,
+        budget * f64::from(profile.fat_pct) / 900.0,
+    ]
 }
 
 /// Quick-select preset rates in lbs/week. 9 values at 0.5 lb/week
@@ -1601,9 +1613,7 @@ mod tests {
 
     #[test]
     fn test_water_effective_rda_prefers_custom_over_default() {
-        // Legacy custom-target path still works for arbitrary
-        // nutrient_ids, even though the water target itself moved
-        // to app_settings. This guards the generic editor flow.
+        // The generic editor and water display use the same setting.
         let db = crate::db::Database::open_in_memory().unwrap();
         db.set_custom_target(WATER_METRIC_ID, Some(4000.0), None);
         let eff = get_effective_rda(&db, WATER_METRIC_ID, "female", 25).unwrap();

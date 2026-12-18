@@ -170,7 +170,7 @@ fn render_left_panel(f: &mut Frame, app: &App, area: Rect) {
 
     let profile = app.db.get_profile().unwrap_or_default();
     let is_editing = app.input_mode == InputMode::EditProfile && app.profile_editing;
-    let latest_weight = app.db.latest_weight();
+    let latest_weight = app.db.latest_weight_on_or_before(app.selected_date);
     let latest_body_fat = app.db.latest_body_fat();
     let iw = inner.width as usize;
     let sep = "─".repeat(iw);
@@ -277,7 +277,7 @@ fn render_left_panel(f: &mut Frame, app: &App, area: Rect) {
         "Weight (lbs)"
     };
     let (weight_val, weight_hint) = match &latest_weight {
-        Some((date, w)) => {
+        Some((date, w, _)) => {
             let display_w = if app.weight_unit_kg { *w } else { w * 2.20462 };
             let date_str = date.format("%b %-d").to_string();
             (format!("{:.1}", display_w), format!("  from {}", date_str))
@@ -550,7 +550,7 @@ fn render_left_panel(f: &mut Frame, app: &App, area: Rect) {
                     if is_ed {
                         format!("[{}{}]", app.input_buffer, unit)
                     } else {
-                        v.map(|val| format!("{:.0}{}", val, unit))
+                        v.map(|val| format!("{val}{unit}"))
                             .unwrap_or_else(|| "—".into())
                     }
                 };
@@ -855,8 +855,11 @@ fn render_right_panel(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(block, area);
 
     let profile = app.db.get_profile().unwrap_or_default();
-    let latest_weight = app.db.latest_weight();
-    let weight_for_calc = latest_weight.as_ref().map(|(_, w)| *w);
+    let weight_for_calc = app
+        .db
+        .latest_weight_on_or_before(app.selected_date)
+        .map(|(_, w, _)| w);
+    let budget = app.budget_on(app.selected_date, &profile);
     let iw = inner.width as usize;
     let sep = "─".repeat(iw);
 
@@ -892,8 +895,7 @@ fn render_right_panel(f: &mut Frame, app: &App, area: Rect) {
                 crate::nutrition::tdee_for_profile(bmr, Some(level), None)
             };
             let tdee = base + extra;
-            let cal_target =
-                crate::nutrition::daily_calorie_budget(&profile, Some(w), 0.0).unwrap_or(tdee);
+            let cal_target = budget.unwrap_or(tdee);
             let level_label = if is_custom {
                 if profile.calorie_target.is_some() {
                     "custom target".to_string()
@@ -958,9 +960,7 @@ fn render_right_panel(f: &mut Frame, app: &App, area: Rect) {
             // Macro gram targets (only in macros mode)
             if profile.nutrition_mode == "macros" {
                 lines.push(Line::from(""));
-                let p_g = cal_target * (profile.protein_pct as f64 / 100.0) / 4.0;
-                let c_g = cal_target * (profile.carbs_pct as f64 / 100.0) / 4.0;
-                let f_g = cal_target * (profile.fat_pct as f64 / 100.0) / 9.0;
+                let [p_g, c_g, f_g] = crate::nutrition::macro_grams(&profile, cal_target);
 
                 lines.push(Line::from(Span::styled(
                     "  DAILY MACRO TARGETS",
@@ -1009,6 +1009,9 @@ fn render_right_panel(f: &mut Frame, app: &App, area: Rect) {
             }
         }
         _ => {
+            if let Some(cal) = budget {
+                lines.push(Line::from(format!("  Daily Budget   {cal:.0} kcal/day")));
+            }
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
                 "  Set sex, age, height + log weight",
