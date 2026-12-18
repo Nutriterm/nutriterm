@@ -2133,6 +2133,18 @@ impl Database {
         gram_weight: f64,
         unit: Option<&str>,
     ) -> Result<()> {
+        self.set_serving_and_meal(entry_id, serving_qty, gram_weight, unit, None)
+    }
+
+    /// A single statement keeps a meal change and the new amount together.
+    pub(crate) fn set_serving_and_meal(
+        &self,
+        entry_id: i64,
+        serving_qty: f64,
+        gram_weight: f64,
+        unit: Option<&str>,
+        meal: Option<&str>,
+    ) -> Result<()> {
         anyhow::ensure!(
             serving_qty.is_finite()
                 && serving_qty > 0.0
@@ -2141,9 +2153,10 @@ impl Database {
             "Serving quantity and weight must be positive finite numbers"
         );
         let changed = self.conn.execute(
-            "UPDATE diary_entries SET serving_qty = ?1, gram_weight = ?2, serving_unit = ?3
+            "UPDATE diary_entries SET serving_qty = ?1, gram_weight = ?2, serving_unit = ?3,
+                                      meal = COALESCE(?5, meal)
              WHERE id = ?4 AND deleted_at IS NULL",
-            params![serving_qty, gram_weight, unit, entry_id],
+            params![serving_qty, gram_weight, unit, entry_id, meal],
         )?;
         anyhow::ensure!(changed == 1, "Diary entry #{entry_id} not found.");
         Ok(())
@@ -2540,7 +2553,7 @@ impl Database {
         ingredients: &[(i64, f64)], // (food_id, gram_weight)
         servings: f64,
     ) -> Result<i64> {
-        self.create_recipe_with_portion(name, ingredients, servings, None)
+        self.create_recipe_with_portion(name, ingredients, servings, None, None)
     }
 
     pub(crate) fn create_recipe_with_portion(
@@ -2548,7 +2561,8 @@ impl Database {
         name: &str,
         ingredients: &[(i64, f64)],
         servings: f64,
-        portion: Option<(&str, f64)>,
+        serving_label: Option<&str>,
+        serving_grams: Option<f64>,
     ) -> Result<i64> {
         anyhow::ensure!(!ingredients.is_empty(), "A recipe needs an ingredient");
         anyhow::ensure!(
@@ -2595,10 +2609,9 @@ impl Database {
              GROUP BY n.nutrient_id HAVING COUNT(*) = ?3",
             params![recipe_id, total_grams, ingredients.len() as i64],
         )?;
-        let (unit, grams, label) = match portion {
-            Some((label, grams)) => (label, grams, label),
-            None => ("serving", per_serving_grams, "1 serving"),
-        };
+        let grams = serving_grams.unwrap_or(per_serving_grams);
+        let unit = serving_label.unwrap_or("serving");
+        let label = serving_label.unwrap_or("1 serving");
         anyhow::ensure!(
             grams.is_finite() && grams > 0.0,
             "Invalid recipe serving weight"
@@ -2743,6 +2756,19 @@ impl Database {
         self.conn.execute(
             "INSERT OR REPLACE INTO weight_log (date, weight, note) VALUES (?1, ?2, ?3)",
             params![date_str, weight, note],
+        )?;
+        Ok(())
+    }
+
+    /// Update only the reading, leaving any current note intact.
+    pub(crate) fn set_weight_value(&self, date: NaiveDate, kg: f64) -> Result<()> {
+        // The TUI edits only weight. Keep a CLI note on a live row, without
+        // reviving an old note when logging after a deletion.
+        self.conn.execute(
+            "INSERT INTO weight_log (date, weight) VALUES (?1, ?2)
+             ON CONFLICT(date) DO UPDATE SET weight = excluded.weight,
+                 note = CASE WHEN deleted_at IS NULL THEN note END, deleted_at = NULL",
+            params![date.to_string(), kg],
         )?;
         Ok(())
     }

@@ -722,13 +722,61 @@ pub(crate) fn compute_search_scroll_offset(
     }
 }
 
-fn render_search_overlay(f: &mut Frame, app: &App, area: Rect) {
+pub(crate) struct SearchLayout {
+    overlay: Rect,
+    results: Rect,
+    frequent: bool,
+    visible: std::ops::Range<usize>,
+}
+
+impl SearchLayout {
+    /// The Create row follows the visible foods, or the two-line empty state.
+    pub(crate) fn index_at(&self, column: u16, row: u16, count: usize) -> Option<usize> {
+        if !self.results.contains((column, row).into()) {
+            return None;
+        }
+        let offset = usize::from(row - self.results.y);
+        if count == 0 {
+            return (offset == 2).then_some(0);
+        }
+        let i = offset.checked_sub(usize::from(self.frequent))?;
+        match i.cmp(&self.visible.len()) {
+            std::cmp::Ordering::Less => Some(self.visible.start + i),
+            std::cmp::Ordering::Equal => Some(count),
+            std::cmp::Ordering::Greater => None,
+        }
+    }
+}
+
+pub(crate) fn search_layout(app: &App, area: Rect) -> SearchLayout {
     // Scale with the terminal: ~80% of width up to 70 cols, ~80% of height.
     let width = (area.width * 4 / 5).min(70);
     let height = (area.height * 4 / 5).min(22);
     let x = (area.width.saturating_sub(width)) / 2;
     let y = (area.height.saturating_sub(height)) / 2;
-    let overlay_area = Rect::new(x, y, width, height);
+    let overlay = Rect::new(x, y, width, height);
+    // Border, input, info and spacer above results, bottom border below.
+    let results = Rect::new(
+        x + 1,
+        y + 4,
+        width.saturating_sub(2),
+        height.saturating_sub(5),
+    );
+    let frequent = app.input_buffer.len() < 2;
+    let food_rows = usize::from(results.height).saturating_sub(1 + usize::from(frequent));
+    let count = app.search_results.len();
+    let start = compute_search_scroll_offset(app.search_cursor, count, food_rows);
+    SearchLayout {
+        overlay,
+        results,
+        frequent,
+        visible: start..(start + food_rows).min(count),
+    }
+}
+
+fn render_search_overlay(f: &mut Frame, app: &App, area: Rect) {
+    let layout = search_layout(app, area);
+    let overlay_area = layout.overlay;
 
     clear(f, app, overlay_area);
 
@@ -778,7 +826,7 @@ fn render_search_overlay(f: &mut Frame, app: &App, area: Rect) {
 
     // Results
     if inner.height > 3 {
-        let results_area = Rect::new(inner.x, inner.y + 3, inner.width, inner.height - 3);
+        let results_area = layout.results;
 
         if app.search_results.is_empty() {
             let mut lines = Vec::new();
@@ -808,16 +856,9 @@ fn render_search_overlay(f: &mut Frame, app: &App, area: Rect) {
             ]));
             f.render_widget(Paragraph::new(lines), results_area);
         } else {
-            let is_frequent = app.input_buffer.len() < 2;
-            let max_visible = results_area.height as usize;
             let result_count = app.search_results.len();
-            // Reserve rows for header + create option
-            let header_rows = if is_frequent { 1 } else { 0 };
-            let food_rows = max_visible.saturating_sub(1).saturating_sub(header_rows);
-            let scroll_offset =
-                compute_search_scroll_offset(app.search_cursor, result_count, food_rows);
             let mut lines: Vec<Line> = Vec::new();
-            if is_frequent {
+            if layout.frequent {
                 lines.push(Line::from(Span::styled(
                     "  Frequent",
                     Style::default()
@@ -829,8 +870,8 @@ fn render_search_overlay(f: &mut Frame, app: &App, area: Rect) {
                 .search_results
                 .iter()
                 .enumerate()
-                .skip(scroll_offset)
-                .take(food_rows)
+                .skip(layout.visible.start)
+                .take(layout.visible.len())
                 .map(|(i, result)| {
                     let is_selected = i == app.search_cursor;
                     let cursor = if is_selected { "▸ " } else { "  " };
@@ -2355,7 +2396,14 @@ fn render_confirm_serving(f: &mut Frame, app: &App, area: Rect) {
         // Amount input
         Line::from(vec![
             Span::styled(amount_label, Style::default().fg(app.theme.fg)),
-            Span::styled(format!("{}▏", app.search_qty_buffer), amount_style),
+            Span::styled(
+                format!("{}▏", app.search_qty_buffer),
+                if app.serving_amount_selected {
+                    app.theme.selected()
+                } else {
+                    amount_style
+                },
+            ),
             Span::styled(
                 format!("  ({}g)", crate::nutrition::format_grams(total_grams)),
                 Style::default().fg(app.theme.fg_dim),
@@ -3524,7 +3572,10 @@ fn render_recipe_editor(f: &mut Frame, app: &App, area: Rect) {
         } else {
             value.to_string()
         };
-        let val_style = if active {
+        let val_style = if active && *field == RecipeField::Servings && app.recipe_servings_selected
+        {
+            app.theme.selected()
+        } else if active {
             Style::default().fg(app.theme.accent)
         } else if value.is_empty() {
             dim

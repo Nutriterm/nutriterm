@@ -353,6 +353,7 @@ pub enum UndoAction {
     /// A diary entry's serving was edited — store old values.
     EditServing {
         entry_id: i64,
+        old_meal: String,
         old_qty: f64,
         old_gram_weight: f64,
         old_serving_unit: Option<String>,
@@ -542,8 +543,8 @@ pub struct App {
     pub pending_recipe_search_at: Option<std::time::Instant>,
     pub last_searched_recipe_input: String,
     pub search_selected_food_name: String,
-    pub search_qty_buffer: String,     // editable amount string
-    pub confirm_focus_amount: bool,    // false = unit list, true = amount input
+    pub search_qty_buffer: String, // editable amount string
+    pub serving_amount_selected: bool,
     pub editing_entry_id: Option<i64>, // Some(id) if editing existing entry, None if adding new
     pub renaming_meal_old: String,     // original name of meal being renamed
     pub deleting_meal_name: String,    // meal being confirmed for deletion
@@ -658,6 +659,7 @@ pub struct App {
     pub recipe_serving_name: String,
     pub recipe_serving_grams: String,
     pub recipe_servings: String, // number of servings the recipe makes
+    pub recipe_servings_selected: bool,
     pub recipe_ingredients: Vec<RecipeIngredient>,
     pub recipe_cursor: usize,         // cursor in ingredient list
     pub recipe_search_buffer: String, // search input when adding ingredient
@@ -669,6 +671,11 @@ pub struct App {
     // Profile editor
     pub profile_cursor: usize,
     pub profile_editing: bool,
+    profile_dirty: bool,
+    // Preserve full precision while switching units. Typing invalidates the cache.
+    height_input_cm: Option<f64>,
+    weight_input_kg: Option<f64>,
+    weight_dirty: bool,
     pub profile_target_col: u8,  // 0=RDA, 1=UL (for inline target editing)
     pub height_feet_buf: String, // feet part when editing imperial height
     pub height_inches_buf: String, // inches part when editing imperial height
@@ -795,7 +802,7 @@ impl App {
             last_searched_recipe_input: String::new(),
             search_selected_food_name: String::new(),
             search_qty_buffer: String::from("1"),
-            confirm_focus_amount: false,
+            serving_amount_selected: false,
             editing_entry_id: None,
             renaming_meal_old: String::new(),
             deleting_meal_name: String::new(),
@@ -868,6 +875,7 @@ impl App {
             recipe_serving_name: String::new(),
             recipe_serving_grams: String::new(),
             recipe_servings: String::from("1"),
+            recipe_servings_selected: true,
             recipe_ingredients: Vec::new(),
             recipe_cursor: 0,
             recipe_search_buffer: String::new(),
@@ -877,6 +885,10 @@ impl App {
             recipe_field: RecipeField::Name,
             profile_cursor: 0,
             profile_editing: false,
+            profile_dirty: false,
+            height_input_cm: None,
+            weight_input_kg: None,
+            weight_dirty: true,
             profile_target_col: 0,
             height_feet_buf: String::new(),
             height_inches_buf: String::new(),
@@ -1297,16 +1309,18 @@ impl App {
             }
             UndoAction::EditServing {
                 entry_id,
+                old_meal,
                 old_qty,
                 old_gram_weight,
                 old_serving_unit,
             } => {
                 if self
-                    .check_write(self.db.set_serving(
+                    .check_write(self.db.set_serving_and_meal(
                         entry_id,
                         old_qty,
                         old_gram_weight,
                         old_serving_unit.as_deref(),
+                        Some(&old_meal),
                     ))
                     .is_none()
                 {
@@ -1738,20 +1752,7 @@ impl App {
                         self.input_mode = InputMode::AddMealInput;
                     }
                     Some(DiaryRow::WeightEntry) => {
-                        self.input_mode = InputMode::WeightInput;
-                        self.weight_unit_focus = false;
-                        self.weight_unit_open = false;
-                        self.input_buffer = self
-                            .db
-                            .get_weight(self.selected_date)
-                            .map(|w| {
-                                if self.weight_unit_kg {
-                                    format!("{:.1}", w)
-                                } else {
-                                    format!("{:.1}", w * 2.20462)
-                                }
-                            })
-                            .unwrap_or_default();
+                        self.open_weight_input();
                     }
                     Some(DiaryRow::NoteEntry) => {
                         self.input_buffer =
@@ -3737,6 +3738,7 @@ impl App {
                 self.recipe_serving_name.clear();
                 self.recipe_serving_grams.clear();
                 self.recipe_servings = String::from("1");
+                self.recipe_servings_selected = true;
                 self.recipe_ingredients.clear();
                 self.recipe_cursor = 0;
                 self.recipe_field = RecipeField::Name;
@@ -3809,6 +3811,10 @@ impl App {
                     self.recipe_serving_grams.push(c);
                 }
                 RecipeField::Servings if c.is_ascii_digit() || c == '.' => {
+                    if self.recipe_servings_selected {
+                        self.recipe_servings.clear();
+                        self.recipe_servings_selected = false;
+                    }
                     self.recipe_servings.push(c);
                 }
                 _ => {}
@@ -3824,6 +3830,7 @@ impl App {
                     self.recipe_serving_grams.pop();
                 }
                 RecipeField::Servings => {
+                    self.recipe_servings_selected = false;
                     self.recipe_servings.pop();
                 }
                 RecipeField::Ingredients => {}
@@ -3974,21 +3981,21 @@ impl App {
         let servings = self.recipe_servings.trim().parse().unwrap_or(0.0);
         let serving_name = self.recipe_serving_name.trim();
         let serving_grams = self.recipe_serving_grams.trim();
-        let portion = if serving_name.is_empty() || serving_grams.is_empty() {
-            None
-        } else {
-            Some((serving_name, serving_grams.parse().unwrap_or(0.0)))
-        };
+        let label = (!serving_name.is_empty()).then_some(serving_name);
+        let grams = (!serving_grams.is_empty()).then(|| serving_grams.parse().unwrap_or(0.0));
         let ingredients: Vec<(i64, f64)> = self
             .recipe_ingredients
             .iter()
             .map(|i| (i.food_id, i.gram_weight))
             .collect();
 
-        match self
-            .db
-            .create_recipe_with_portion(&self.recipe_name, &ingredients, servings, portion)
-        {
+        match self.db.create_recipe_with_portion(
+            &self.recipe_name,
+            &ingredients,
+            servings,
+            label,
+            grams,
+        ) {
             Ok(_) => {
                 self.rebuild_search_index();
                 self.set_status(&format!("Created recipe: {}", self.recipe_name));
@@ -4239,7 +4246,7 @@ impl App {
                 self.search_qty_buffer = entry.gram_weight.to_string();
             }
 
-            self.confirm_focus_amount = false;
+            self.serving_amount_selected = true;
             self.input_mode = InputMode::ConfirmServing;
         }
     }
@@ -4553,7 +4560,7 @@ impl App {
             self.search_selected_food_name = description;
             self.load_search_portions();
             self.apply_last_serving_defaults(food_id);
-            self.confirm_focus_amount = false;
+            self.serving_amount_selected = true;
             self.input_mode = InputMode::ConfirmServing;
         }
     }
@@ -4569,12 +4576,12 @@ impl App {
                     self.search_portions.clear();
                     self.search_portion_idx = 0;
                     self.search_qty_buffer.clear();
-                    self.confirm_focus_amount = false;
+                    self.serving_amount_selected = false;
                     self.input_mode = InputMode::Normal;
                 } else {
                     self.input_mode = InputMode::Search;
                     self.search_selected_food_id = None;
-                    self.confirm_focus_amount = false;
+                    self.serving_amount_selected = false;
                 }
             }
             // Up/Down scroll the unit list
@@ -4590,12 +4597,16 @@ impl App {
                 self.search_portion_idx = (self.search_portion_idx + 1) % total_portions;
                 self.update_qty_from_portion();
             }
-            // Typing always edits the amount
-            KeyCode::Char(c) if c.is_ascii_digit() || c == '.' => {
-                self.search_qty_buffer.push(c);
-            }
-            KeyCode::Backspace => {
-                self.search_qty_buffer.pop();
+            KeyCode::Char('0'..='9' | '.') | KeyCode::Backspace => {
+                if self.serving_amount_selected {
+                    self.search_qty_buffer.clear();
+                    self.serving_amount_selected = false;
+                }
+                if let KeyCode::Char(c) = key.code {
+                    self.search_qty_buffer.push(c);
+                } else {
+                    self.search_qty_buffer.pop();
+                }
             }
             // Tab to cycle meal
             KeyCode::Tab => {
@@ -4626,6 +4637,7 @@ impl App {
     }
 
     fn update_qty_from_portion(&mut self) {
+        self.serving_amount_selected = true;
         if self.is_custom_grams_mode() {
             // Custom grams — default to 100g
             self.search_qty_buffer = "100".to_string();
@@ -5505,7 +5517,6 @@ impl App {
                     let before_weight = format!("{}{} │ ", cal_part, macro_part);
                     let weight_x = before_weight.width() as u16;
 
-                    let weight_val = self.db.get_weight(self.selected_date);
                     let weight_entry = self.db.latest_weight_on_or_before(self.selected_date);
                     let today = chrono::Local::now().date_naive();
                     let weight_span_w: u16 = if let Some((entry_date, w, written_on)) = weight_entry
@@ -5527,18 +5538,7 @@ impl App {
                     let weight_x_end = weight_x + weight_span_w;
 
                     if x >= weight_x && x < weight_x_end {
-                        self.input_mode = InputMode::WeightInput;
-                        self.weight_unit_focus = false;
-                        self.weight_unit_open = false;
-                        self.input_buffer = weight_val
-                            .map(|w| {
-                                if self.weight_unit_kg {
-                                    format!("{:.1}", w)
-                                } else {
-                                    format!("{:.1}", w * 2.20462)
-                                }
-                            })
-                            .unwrap_or_default();
+                        self.open_weight_input();
                         return;
                     }
 
@@ -5734,17 +5734,10 @@ impl App {
                 }
             }
             InputMode::Search => {
-                // Search overlay is centered, results start at inner.y + 3
-                let overlay_h = term_h.min(22);
-                let oy = (term_h.saturating_sub(overlay_h)) / 2;
-                let results_start = oy + 1 + 3; // border + input + info + blank
-
-                if y >= results_start {
-                    let idx = (y - results_start) as usize;
-                    if idx < self.search_results.len() {
-                        self.search_cursor = idx;
-                        self.load_search_portions();
-                    }
+                let layout = crate::ui::search_layout(self, Rect::new(0, 0, term_w, term_h));
+                if let Some(idx) = layout.index_at(x, y, self.search_results.len()) {
+                    self.search_cursor = idx;
+                    self.load_search_portions();
                 }
             }
             InputMode::ConfirmServing => {
@@ -5927,6 +5920,7 @@ impl App {
 
     fn update_search(&mut self) {
         if self.input_buffer.len() < 2 {
+            self.search_cursor = 0;
             self.load_frequent_foods();
             return;
         }
@@ -6038,15 +6032,20 @@ impl App {
             return;
         }
         if let Some(entry_id) = self.editing_entry_id {
-            let result = self
-                .db
-                .set_serving(entry_id, qty, gram_weight, serving_unit.as_deref());
+            let result = self.db.set_serving_and_meal(
+                entry_id,
+                qty,
+                gram_weight,
+                serving_unit.as_deref(),
+                Some(&self.search_meal),
+            );
             if self.check_write(result).is_none() {
                 return;
             }
             if let Some(old_entry) = self.diary_entries.iter().find(|e| e.id == entry_id) {
                 self.push_undo(UndoAction::EditServing {
                     entry_id,
+                    old_meal: old_entry.meal.clone(),
                     old_qty: old_entry.serving_qty,
                     old_gram_weight: old_entry.gram_weight,
                     old_serving_unit: old_entry.serving_unit.clone(),
@@ -6075,7 +6074,7 @@ impl App {
         self.search_results.clear();
         self.search_selected_food_id = None;
         self.editing_entry_id = None;
-        self.confirm_focus_amount = false;
+        self.serving_amount_selected = false;
         self.refresh_diary();
     }
 
@@ -6154,6 +6153,33 @@ impl App {
         }
     }
 
+    fn open_weight_input(&mut self) {
+        self.input_mode = InputMode::WeightInput;
+        self.weight_unit_focus = false;
+        self.weight_unit_open = false;
+        self.weight_dirty = false;
+        self.show_weight_value(self.db.get_weight(self.selected_date));
+    }
+
+    fn show_weight_value(&mut self, kg: Option<f64>) {
+        self.weight_input_kg = kg;
+        self.input_buffer = kg
+            .map(|w| format!("{:.1}", if self.weight_unit_kg { w } else { w * 2.20462 }))
+            .unwrap_or_default();
+    }
+
+    fn weight_value_kg(&self) -> Result<Option<f64>> {
+        if self.weight_input_kg.is_some() {
+            return Ok(self.weight_input_kg);
+        }
+        let value = optional_number(
+            &self.input_buffer,
+            |v: &f64| v.is_finite() && *v > 0.0,
+            "Enter a positive weight",
+        )?;
+        Ok(value.map(|v| if self.weight_unit_kg { v } else { v / 2.20462 }))
+    }
+
     fn handle_weight_input_key(&mut self, key: KeyEvent) {
         // State 3: dropdown open
         if self.weight_unit_open {
@@ -6168,13 +6194,19 @@ impl App {
                     self.weight_unit_cursor = 1;
                 }
                 KeyCode::Enter => {
-                    self.weight_unit_kg = self.weight_unit_cursor == 0;
-                    self.check_write(
-                        self.db
-                            .set_setting_bool("weight_unit_kg", self.weight_unit_kg),
-                    );
                     self.weight_unit_open = false;
                     self.weight_unit_focus = false;
+                    let use_kg = self.weight_unit_cursor == 0;
+                    if use_kg != self.weight_unit_kg {
+                        let Some(kg) = self.check_write(self.weight_value_kg()) else {
+                            return;
+                        };
+                        let result = self.db.set_setting_bool("weight_unit_kg", use_kg);
+                        if self.check_write(result).is_some() {
+                            self.weight_unit_kg = use_kg;
+                            self.show_weight_value(kg);
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -6208,28 +6240,38 @@ impl App {
                 self.input_buffer.clear();
             }
             KeyCode::Char(c) if c.is_ascii_digit() || c == '.' => {
+                self.weight_dirty = true;
+                self.weight_input_kg = None;
                 self.input_buffer.push(c);
             }
             KeyCode::Backspace => {
+                self.weight_dirty = true;
+                self.weight_input_kg = None;
                 self.input_buffer.pop();
             }
             KeyCode::Right | KeyCode::Tab => {
                 self.weight_unit_focus = true;
             }
             KeyCode::Enter => {
-                if self.input_buffer.trim().is_empty() {
-                    self.diary_write(self.db.delete_weight(self.selected_date));
-                    self.set_status("⚖ Weight cleared");
-                } else if let Ok(val) = self.input_buffer.parse::<f64>() {
-                    if val > 0.0 {
-                        let kg = if self.weight_unit_kg {
-                            val
-                        } else {
-                            val / 2.20462
-                        };
-                        self.diary_write(self.db.log_weight(self.selected_date, kg, None));
+                if self.weight_dirty {
+                    let Some(value) = self.check_write(self.weight_value_kg()) else {
+                        return;
+                    };
+                    if let Some(kg) = value {
+                        let result = self.db.set_weight_value(self.selected_date, kg);
+                        if self.diary_write(result).is_none() {
+                            return;
+                        }
                         let unit = if self.weight_unit_kg { "kg" } else { "lbs" };
-                        self.set_status(&format!("⚖ Weight: {:.1}{}", val, unit));
+                        self.set_status(&format!("⚖ Weight: {}{}", self.input_buffer, unit));
+                    } else {
+                        if self
+                            .diary_write(self.db.delete_weight(self.selected_date))
+                            .is_none()
+                        {
+                            return;
+                        }
+                        self.set_status("⚖ Weight cleared");
                     }
                 }
                 self.input_mode = InputMode::Normal;
@@ -6692,6 +6734,7 @@ impl App {
     fn start_profile_edit(&mut self, field: ProfileField) {
         self.input_mode = InputMode::EditProfile;
         self.profile_editing = true;
+        self.profile_dirty = false;
         self.profile_unit_focus = false;
         self.profile_unit_open = false;
         let profile = self.db.get_profile().unwrap_or_default();
@@ -6699,26 +6742,8 @@ impl App {
             ProfileField::Sex | ProfileField::NutritionMode => String::new(),
             ProfileField::Age => profile.age.map(|a| a.to_string()).unwrap_or_default(),
             ProfileField::Height => {
-                if self.height_unit_cm {
-                    profile
-                        .height_cm
-                        .map(|h| format!("{:.0}", h))
-                        .unwrap_or_default()
-                } else {
-                    // Split into feet/inches buffers
-                    if let Some(h) = profile.height_cm {
-                        let total_in = h / 2.54;
-                        let feet = (total_in / 12.0).floor() as u32;
-                        let inches = (total_in % 12.0).round() as u32;
-                        self.height_feet_buf = feet.to_string();
-                        self.height_inches_buf = inches.to_string();
-                    } else {
-                        self.height_feet_buf.clear();
-                        self.height_inches_buf.clear();
-                    }
-                    self.height_field = 0;
-                    self.height_feet_buf.clone() // input_buffer not used for imperial
-                }
+                self.show_height_value(profile.height_cm);
+                return;
             }
             ProfileField::Activity => String::new(), // toggle-only, not text-edited
             ProfileField::CalorieTarget => profile
@@ -7010,7 +7035,8 @@ impl App {
         } else {
             eff.and_then(|r| r.ul)
         };
-        self.input_buffer = val.map(|v| format!("{:.0}", v)).unwrap_or_default();
+        self.input_buffer = val.map(|v| v.to_string()).unwrap_or_default();
+        self.profile_dirty = false;
         self.input_mode = InputMode::EditProfile;
         self.profile_editing = true;
     }
@@ -7127,25 +7153,68 @@ impl App {
         )
     }
 
+    fn show_height_value(&mut self, cm: Option<f64>) {
+        self.height_input_cm = cm;
+        self.height_field = 0;
+        self.input_buffer.clear();
+        self.height_feet_buf.clear();
+        self.height_inches_buf.clear();
+        if let Some(cm) = cm {
+            if self.height_unit_cm {
+                self.input_buffer = cm.to_string();
+            } else {
+                // Round before splitting so inches can never display as 12.
+                let total_inches = (cm / 2.54).round() as u32;
+                self.height_feet_buf = (total_inches / 12).to_string();
+                self.height_inches_buf = (total_inches % 12).to_string();
+            }
+        }
+    }
+
+    fn height_value_cm(&self) -> Result<Option<f64>> {
+        if self.height_input_cm.is_some() {
+            return Ok(self.height_input_cm);
+        }
+        const RANGE_ERROR: &str = "Enter a height between 50 and 300 cm";
+        if self.height_unit_cm {
+            return optional_number(
+                &self.input_buffer,
+                |v| (50.0..=300.0).contains(v),
+                RANGE_ERROR,
+            );
+        }
+        if self.height_feet_buf.is_empty() && self.height_inches_buf.is_empty() {
+            return Ok(None);
+        }
+        let feet = self
+            .height_feet_buf
+            .parse::<u32>()
+            .map_err(|_| anyhow::anyhow!("Enter feet"))?;
+        let inches = optional_number(
+            &self.height_inches_buf,
+            |v: &u32| *v < 12,
+            "Enter inches from 0 to 11",
+        )?
+        .unwrap_or(0);
+        let cm = (f64::from(feet) * 12.0 + f64::from(inches)) * 2.54;
+        anyhow::ensure!((50.0..=300.0).contains(&cm), RANGE_ERROR);
+        Ok(Some(cm))
+    }
+
     fn toggle_profile_unit(&mut self) {
         let field = ProfileField::ALL[self.profile_cursor];
         match field {
             ProfileField::Height => {
-                if self.height_unit_cm {
-                    if let Ok(cm) = self.input_buffer.parse::<f64>() {
-                        let total_in = cm / 2.54;
-                        let feet = (total_in / 12.0).floor() as u32;
-                        let inches = (total_in % 12.0).round() as u32;
-                        self.input_buffer = format!("{}'{}\"", feet, inches);
-                    }
-                } else if let Some(inches) = parse_feet_inches(&self.input_buffer) {
-                    self.input_buffer = format!("{:.0}", inches * 2.54);
+                let Some(cm) = self.check_write(self.height_value_cm()) else {
+                    self.profile_unit_focus = false;
+                    return;
+                };
+                let metric = !self.height_unit_cm;
+                let result = self.db.set_setting_bool("height_unit_cm", metric);
+                if self.check_write(result).is_some() {
+                    self.height_unit_cm = metric;
+                    self.show_height_value(cm);
                 }
-                self.height_unit_cm = !self.height_unit_cm;
-                self.check_write(
-                    self.db
-                        .set_setting_bool("height_unit_cm", self.height_unit_cm),
-                );
             }
             ProfileField::WeightGoal => {
                 if let Ok(v) = self.input_buffer.parse::<f64>() {
@@ -7233,6 +7302,16 @@ impl App {
             return;
         }
 
+        if key.code == KeyCode::Enter {
+            if !self.profile_dirty || self.save_profile_field() {
+                self.input_mode = InputMode::Normal;
+                self.profile_editing = false;
+                self.profile_unit_focus = false;
+                self.input_buffer.clear();
+            }
+            return;
+        }
+
         // State 1: imperial height split fields
         let is_imperial_height = self.profile_cursor < ProfileField::ALL.len()
             && matches!(ProfileField::ALL[self.profile_cursor], ProfileField::Height)
@@ -7255,6 +7334,8 @@ impl App {
                     }
                 }
                 KeyCode::Char(c) if c.is_ascii_digit() => {
+                    self.profile_dirty = true;
+                    self.height_input_cm = None;
                     if self.height_field == 0 {
                         self.height_feet_buf.push(c);
                     } else {
@@ -7262,6 +7343,8 @@ impl App {
                     }
                 }
                 KeyCode::Backspace => {
+                    self.profile_dirty = true;
+                    self.height_input_cm = None;
                     if self.height_field == 0 {
                         self.height_feet_buf.pop();
                     } else {
@@ -7271,19 +7354,6 @@ impl App {
                             self.height_inches_buf.pop();
                         }
                     }
-                }
-                KeyCode::Enter => {
-                    // Convert feet+inches to cm and save
-                    let feet: f64 = self.height_feet_buf.parse().unwrap_or(0.0);
-                    let inches: f64 = self.height_inches_buf.parse().unwrap_or(0.0);
-                    let total_inches = feet * 12.0 + inches;
-                    if total_inches > 0.0 {
-                        let mut profile = self.db.get_profile().unwrap_or_default();
-                        profile.height_cm = Some(total_inches * 2.54);
-                        self.check_write(self.db.save_profile(&profile));
-                    }
-                    self.input_mode = InputMode::Normal;
-                    self.profile_editing = false;
                 }
                 _ => {}
             }
@@ -7301,27 +7371,37 @@ impl App {
                 self.profile_unit_focus = true;
             }
             KeyCode::Char(c) => {
+                self.profile_dirty = true;
+                self.height_input_cm = None;
                 self.input_buffer.push(c);
             }
             KeyCode::Backspace => {
+                self.profile_dirty = true;
+                self.height_input_cm = None;
                 self.input_buffer.pop();
-            }
-            KeyCode::Enter => {
-                self.save_profile_field();
-                self.input_mode = InputMode::Normal;
-                self.profile_editing = false;
-                self.profile_unit_focus = false;
-                self.input_buffer.clear();
             }
             _ => {}
         }
     }
 
-    fn save_profile_field(&mut self) {
+    fn save_profile_field(&mut self) -> bool {
+        if self.check_write(self.try_save_profile_field()).is_some() {
+            self.set_status("Profile updated");
+            true
+        } else {
+            false
+        }
+    }
+
+    fn try_save_profile_field(&self) -> Result<()> {
         // Handle inline target editing (cursor 6-8 in targets mode)
         if self.is_on_inline_target() {
             let nid = INLINE_TARGET_IDS[self.profile_cursor - 6];
-            let parsed: Option<f64> = self.input_buffer.trim().parse().ok();
+            let parsed = optional_number(
+                &self.input_buffer,
+                |v: &f64| v.is_finite() && *v > 0.0,
+                "Enter a positive target or clear the field",
+            )?;
             // Get existing custom target or start fresh
             let existing = self.db.get_custom_target(nid);
             let (mut rda, mut ul) = existing.unwrap_or((None, None));
@@ -7331,71 +7411,72 @@ impl App {
                 ul = parsed;
             }
             if rda.is_some() || ul.is_some() {
-                self.db.set_custom_target(nid, rda, ul);
+                anyhow::ensure!(
+                    self.db.set_custom_target(nid, rda, ul),
+                    "Target update failed"
+                );
             } else {
                 self.db.delete_custom_target(nid);
+                anyhow::ensure!(
+                    self.db.get_custom_target(nid).is_none(),
+                    "Target reset failed"
+                );
             }
-            return;
+            return Ok(());
         }
 
-        let mut profile = self.db.get_profile().unwrap_or_default();
+        let mut profile = self.db.get_profile()?;
         let field = ProfileField::ALL[self.profile_cursor];
         let val = self.input_buffer.trim().to_string();
 
         match field {
             ProfileField::Sex => profile.sex = if val.is_empty() { None } else { Some(val) },
-            ProfileField::Age => profile.age = val.parse::<u32>().ok().map(|a| a.clamp(0, 120)),
-            ProfileField::Height => {
-                if self.height_unit_cm {
-                    profile.height_cm = val.parse().ok();
-                } else {
-                    profile.height_cm = parse_feet_inches(&val).map(|inches| inches * 2.54);
-                }
+            ProfileField::Age => {
+                profile.age =
+                    optional_number(&val, |_: &u32| true, "Enter a whole number for age")?
+                        .map(|a| a.min(120));
             }
+            ProfileField::Height => profile.height_cm = self.height_value_cm()?,
             ProfileField::Activity => {
                 // Activity level is set via the cycle handler; nothing to save here.
             }
-            ProfileField::CalorieTarget => profile.calorie_target = val.parse().ok(),
+            ProfileField::CalorieTarget => {
+                profile.calorie_target = optional_number(
+                    &val,
+                    |v: &i32| *v >= 0,
+                    "Enter a non-negative whole number of calories",
+                )?;
+            }
             ProfileField::AdditionalActivity => {
-                if val.is_empty() {
-                    profile.additional_activity_kcal = None;
-                } else if let Ok(v) = val.parse::<f64>() {
-                    // Negative values allowed (sedentary day below the preset baseline).
-                    profile.additional_activity_kcal = Some(v);
-                }
+                profile.additional_activity_kcal = optional_number(
+                    &val,
+                    |v: &f64| v.is_finite(),
+                    "Enter a valid activity offset",
+                )?;
             }
             ProfileField::WeightGoal => {
-                if val.is_empty() {
-                    profile.weight_goal_kg_per_week = None;
-                } else if let Ok(v) = val.parse::<f64>() {
-                    // Stored internally as kg/week regardless of display unit.
-                    let kg = if self.weight_unit_kg { v } else { v / 2.20462 };
-                    // Clamp to a sane range: ±2 kg/week.
-                    profile.weight_goal_kg_per_week = Some(kg.clamp(-2.0, 2.0));
-                }
+                profile.weight_goal_kg_per_week =
+                    optional_number(&val, |v: &f64| v.is_finite(), "Enter a valid weekly goal")?
+                        .map(|v| {
+                            let kg = if self.weight_unit_kg { v } else { v / 2.20462 };
+                            kg.clamp(-2.0, 2.0)
+                        });
             }
             ProfileField::NutritionMode => {} // handled via cycle, not text edit
-            ProfileField::ProteinPct => {
-                if let Ok(v) = val.parse::<i32>() {
-                    profile.protein_pct = v.clamp(0, 100);
-                }
-            }
-            ProfileField::CarbsPct => {
-                if let Ok(v) = val.parse::<i32>() {
-                    profile.carbs_pct = v.clamp(0, 100);
-                }
-            }
-            ProfileField::FatPct => {
-                if let Ok(v) = val.parse::<i32>() {
-                    profile.fat_pct = v.clamp(0, 100);
+            ProfileField::ProteinPct | ProfileField::CarbsPct | ProfileField::FatPct => {
+                let pct = val
+                    .parse::<i32>()
+                    .ok()
+                    .filter(|v| (0..=100).contains(v))
+                    .ok_or_else(|| anyhow::anyhow!("Enter a percentage from 0 to 100"))?;
+                match field {
+                    ProfileField::ProteinPct => profile.protein_pct = pct,
+                    ProfileField::CarbsPct => profile.carbs_pct = pct,
+                    _ => profile.fat_pct = pct,
                 }
             }
         }
-
-        match self.db.save_profile(&profile) {
-            Ok(_) => self.set_status("Profile updated"),
-            Err(e) => self.set_status(&format!("Error: {}", e)),
-        }
+        self.db.save_profile(&profile)
     }
 
     /// The database has already updated the index in the same transaction.
@@ -7442,6 +7523,23 @@ const TREND_WINDOWS: [usize; 5] = [7, 14, 27, 42, 90];
 
 fn grams_label(grams: f64) -> String {
     format!("{}g", nutrition::format_grams(grams))
+}
+
+fn optional_number<T: std::str::FromStr>(
+    raw: &str,
+    valid: impl FnOnce(&T) -> bool,
+    message: &'static str,
+) -> Result<Option<T>> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let value = raw
+        .parse()
+        .ok()
+        .filter(valid)
+        .ok_or_else(|| anyhow::anyhow!(message))?;
+    Ok(Some(value))
 }
 
 fn default_trend_chart_metrics() -> [i64; 6] {
@@ -7493,20 +7591,6 @@ pub(crate) fn save_trend_chart_zoom(db: &crate::db::Database, zoom: usize) {
 }
 
 /// Number of days in a given month.
-/// Parse a height string in feet/inches format.
-/// Accepts: "5'10", "5'10\"", "5' 10", or just total inches like "70".
-fn parse_feet_inches(s: &str) -> Option<f64> {
-    let s = s.trim().trim_end_matches('"');
-    if let Some(pos) = s.find('\'') {
-        let feet: f64 = s[..pos].trim().parse().ok()?;
-        let inches: f64 = s[pos + 1..].trim().parse().unwrap_or(0.0);
-        Some(feet * 12.0 + inches)
-    } else {
-        // Plain number — treat as total inches if imperial
-        s.parse::<f64>().ok()
-    }
-}
-
 pub fn days_in_month(year: i32, month: u32) -> u32 {
     if month == 12 {
         NaiveDate::from_ymd_opt(year + 1, 1, 1)
