@@ -158,7 +158,9 @@ To keep these colors, run `nutriterm info` to locate your usual configuration an
 <details>
 <summary><strong>Recreate the full desktop</strong></summary>
 
-The desktop screenshot shows Nutriterm in Kitty with JetBrains Mono, [Sakura Mochi](https://github.com/OldJobobo/omarchy-sakura-mochi-theme) by OldJobobo and the [Neon Smoke Orb wallpaper](https://github.com/OldJobobo/omarchy-sakura-mochi-theme/blob/master/backgrounds/5-neon-smoke-orb.jpg). The diary is fictional. The desktop uses i3, Picom, Polybar, gVim and CAVA. See [credits](CREDITS.md).
+The desktop screenshot shows Nutriterm in Kitty with JetBrains Mono, [Sakura Mochi](https://github.com/OldJobobo/omarchy-sakura-mochi-theme) by OldJobobo and Nutriterm’s [Shade wallpaper](docs/shade.png). The diary is fictional. The desktop uses i3, Picom, Polybar, gVim and CAVA. See [credits](CREDITS.md).
+
+The diary window is 91% opaque. To use the same wallpaper framing on a 4K X11 desktop, run `xwallpaper --clear --trim 1295x728+27+123 --zoom docs/shade.png` from the repository root. This sets your desktop wallpaper.
 
 For the full desktop setup, use this palette in `kitty.conf` and the `terminal` preset below. You can adjust the transparency and padding in Kitty.
 
