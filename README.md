@@ -1,7 +1,7 @@
 <!-- Modified for Nutriterm 1.0 from v0.6.1 on 2026-12-20. -->
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/broth-dark.svg">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Nutriterm/nutriterm/main/docs/broth-dark.svg">
     <img src="docs/broth-light.svg" alt="Nutriterm" width="420">
   </picture>
 </p>
@@ -65,6 +65,12 @@ brew tap nutriterm/tap && brew install nutriterm/tap/nutriterm
 
 ```sh
 brew tap nutriterm/tap && brew install --cask nutriterm/tap/nutriterm-app
+```
+
+**Terminal app with Cargo**, on Linux or a Mac. You need [Rust and a C compiler](BUILDING.md#terminal-and-cli).
+
+```sh
+cargo install nutriterm --locked
 ```
 
 **Desktop app with Scoop**, on Windows:

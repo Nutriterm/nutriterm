@@ -8,9 +8,11 @@ authors = ["Richly Labs Inc. <contact@nutriterm.com>"]
 description = "A terminal-based TUI calorie and nutrition tracker"
 license = "AGPL-3.0-only"
 readme = "README.md"
-publish = false
+homepage = "https://nutriterm.com"
+repository = "https://github.com/Nutriterm/nutriterm"
 keywords = ["nutrition", "calorie", "tracker", "tui", "terminal"]
 categories = ["command-line-utilities"]
+# crates.io takes at most 10 MB, so the pictures stay on GitHub.
 include = [
     "/src/**/*.rs",
     "/data/activity_catalog.json",
@@ -18,16 +20,6 @@ include = [
     "/data/supplements.json",
     "/Cargo.lock",
     "/README.md",
-    "/docs/blossom.png",
-    "/docs/broth-dark.svg",
-    "/docs/broth-light.svg",
-    "/docs/default.png",
-    "/docs/demo.gif",
-    "/docs/desktop.png",
-    "/docs/diary.png",
-    "/docs/focus.png",
-    "/docs/search.png",
-    "/docs/traces.png",
     "/scripts/package.py",
     "/scripts/check_archive.py",
     "/config.example.toml",

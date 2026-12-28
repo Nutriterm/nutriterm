@@ -85,7 +85,7 @@ impl Method {
         if within("Cellar") {
             Self::Managed("brew upgrade nutriterm")
         } else if within(".cargo") {
-            Self::Managed("cargo install --path . --locked")
+            Self::Managed("cargo install nutriterm --locked")
         } else if path.starts_with("/usr/bin") || path.starts_with("/nix") {
             Self::Managed("your package manager")
         } else {
@@ -382,7 +382,7 @@ mod tests {
             ),
             (
                 "/home/me/.cargo/bin/nutriterm",
-                Some("cargo install --path . --locked"),
+                Some("cargo install nutriterm --locked"),
             ),
             ("/usr/bin/nutriterm", Some("your package manager")),
             ("/nix/store/abc/bin/nutriterm", Some("your package manager")),

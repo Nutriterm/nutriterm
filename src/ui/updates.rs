@@ -235,7 +235,7 @@ mod tests {
                 newer: true,
             })
         };
-        for tool in ["cargo install --path . --locked", "your package manager"] {
+        for tool in ["cargo install nutriterm --locked", "your package manager"] {
             app.updates.method = Method::Managed(tool);
             app.updates.status = newer();
             let screen = draw(&app, MIN_COLS, MIN_ROWS).join("\n");
