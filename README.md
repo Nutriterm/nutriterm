@@ -15,7 +15,7 @@ Available for the terminal, desktop (Windows, macOS and Linux), web and phone (A
 
 [![Nutriterm in the terminal, on the desktop and on a phone](docs/showcase/nutriterm.png)](docs/showcase/nutriterm.png)
 
-<p align="center"><a href="docs/showcase/diary.png">Diary close-up</a> &nbsp;·&nbsp; <a href="docs/demo.gif">Short demo</a> &nbsp;·&nbsp; <a href="TERMINAL.md#match-your-terminal">Theme setup</a></p>
+<p align="center"><a href="docs/showcase/diary.png">Diary close-up</a> &nbsp;·&nbsp; <a href="https://nutriterm.com/assets/demo.mp4">Short demo</a> &nbsp;·&nbsp; <a href="TERMINAL.md#match-your-terminal">Theme setup</a></p>
 
 Search **13,324 foods and supplements** offline, log a serving and see how it changes your daily totals. Save meals you make often so you can log them again in seconds.
 
