@@ -55,6 +55,25 @@ curl -fsSL https://github.com/Nutriterm/nutriterm/releases/latest/download/insta
 
 The [script](https://github.com/Nutriterm/nutriterm/blob/main/install.sh) checks every download against the release's checksums. It works in your home folder without `sudo`, and running it again updates Nutriterm.
 
+**Terminal app with Homebrew**, on a Mac or Linux:
+
+```sh
+brew tap nutriterm/tap && brew install nutriterm/tap/nutriterm
+```
+
+**Desktop app with Homebrew**, on a Mac:
+
+```sh
+brew tap nutriterm/tap && brew install --cask nutriterm/tap/nutriterm-app
+```
+
+**Desktop app with Scoop**, on Windows:
+
+```powershell
+scoop bucket add nutriterm https://github.com/Nutriterm/scoop-bucket
+scoop install nutriterm/nutriterm
+```
+
 **Prefer to download it yourself?** Choose your device below. You can run the terminal, desktop and Android packages without Git, Rust or a server.
 
 | App | What You Need |
