@@ -7,7 +7,7 @@
 </p>
 
 <p align="center"><strong>An open-source, offline, self-hostable nutrition tracker.</strong><br>
-Available for the terminal, desktop (Windows, macOS and Linux) and phone (Android and iPhone).</p>
+Available for the terminal, desktop (Windows, macOS and Linux), web and phone (Android and iPhone).</p>
 
 <p align="center">
   <a href="https://nutriterm.com/">Website</a> · <a href="TERMINAL.md">Terminal</a> · <a href="desktop/README.md">Desktop</a> · <a href="docs/phones.md">Phone</a> · <a href="web/README.md">Web</a> · <a href="docs/self-hosting.md">Self-Hosting</a>
