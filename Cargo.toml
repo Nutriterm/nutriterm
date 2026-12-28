@@ -24,6 +24,8 @@ include = [
     "/scripts/check_archive.py",
     "/config.example.toml",
     "/LICENSE",
+    "/LICENSE-APACHE",
+    "/LICENSING.md",
     "/NOTICE",
     "/CREDITS.md",
     "/DISCLAIMER.md",
