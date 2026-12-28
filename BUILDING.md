@@ -19,8 +19,8 @@ Download **one** source archive from the [release page](https://github.com/Nutri
 
 | Archive | Open A Terminal In The Folder Containing |
 | --- | --- |
-| `nutriterm-1.0.0-source.tar.gz` | `Cargo.toml`, `src`, `desktop` and `self-host` |
-| `nutriterm-mobile-1.0.0-source.tar.gz` | `package.py`, `gradlew` and `ios`. Follow `android/README.md` or `ios/README.md` there. |
+| `nutriterm-1.0.1-source.tar.gz` | `Cargo.toml`, `src`, `desktop` and `self-host` |
+| `nutriterm-mobile-1.0.1-source.tar.gz` | `package.py`, `gradlew` and `ios`. Follow `android/README.md` or `ios/README.md` there. |
 
 The commands below start at the **full application source root**. Use Terminal on macOS, a Linux shell or Git Bash on Windows. The first build downloads dependencies. For a clone, [install Git](https://git-scm.com/install/) first and use the matching revision.
 

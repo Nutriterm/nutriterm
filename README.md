@@ -90,28 +90,28 @@ scoop install nutriterm/nutriterm
 | Browser | An existing [web host and browser key](web/README.md#open-your-diary), or start your own with the [Linux kit](docs/self-hosting.md#linux-kit) or [Docker Compose](docs/self-hosting.md#docker-compose) |
 | Self-Hosting | [Sync only](docs/self-hosting.md#sync-only) · [Connect a phone](docs/self-hosting.md#phone) · [Back up and recover](docs/self-hosting.md#backup-and-recovery) |
 
-[Release notes](RELEASE.md) · [All downloads](https://github.com/Nutriterm/nutriterm/releases/tag/v1.0.0) · [Source and prerequisites](BUILDING.md)
+[Release notes](RELEASE.md) · [All downloads](https://github.com/Nutriterm/nutriterm/releases/tag/v1.0.1) · [Source and prerequisites](BUILDING.md)
 
 <details>
 <summary><strong>Which File Do I Need?</strong></summary>
 
 | Your Device | File |
 | --- | --- |
-| Linux terminal, x86-64 with glibc 2.34+ | [`nutriterm-1.0.0-x86_64-unknown-linux-gnu.tar.gz`](https://github.com/Nutriterm/nutriterm/releases/download/v1.0.0/nutriterm-1.0.0-x86_64-unknown-linux-gnu.tar.gz) |
-| Mac terminal, Apple silicon | [`nutriterm-1.0.0-aarch64-apple-darwin.tar.gz`](https://github.com/Nutriterm/nutriterm/releases/download/v1.0.0/nutriterm-1.0.0-aarch64-apple-darwin.tar.gz) |
-| Ubuntu 22.04+ or Debian 12+ desktop | [`nutriterm-desktop_1.0.0_amd64.deb`](https://github.com/Nutriterm/nutriterm/releases/download/v1.0.0/nutriterm-desktop_1.0.0_amd64.deb) |
-| Fedora desktop | [`nutriterm-desktop-1.0.0-1.x86_64.rpm`](https://github.com/Nutriterm/nutriterm/releases/download/v1.0.0/nutriterm-desktop-1.0.0-1.x86_64.rpm) |
-| Other Linux desktop, x86-64 with glibc 2.34+ | [`Nutriterm-1.0.0-Linux-x64`](https://github.com/Nutriterm/nutriterm/releases/download/v1.0.0/Nutriterm-1.0.0-Linux-x64) |
-| Mac desktop, Apple silicon | [`Nutriterm-1.0.0-macOS-arm64.zip`](https://github.com/Nutriterm/nutriterm/releases/download/v1.0.0/Nutriterm-1.0.0-macOS-arm64.zip) |
-| Windows desktop, x64 | [`Nutriterm-1.0.0-Windows-x64-Setup.exe`](https://github.com/Nutriterm/nutriterm/releases/download/v1.0.0/Nutriterm-1.0.0-Windows-x64-Setup.exe) |
-| Windows portable, x64 | [`Nutriterm-1.0.0-Windows-x64.zip`](https://github.com/Nutriterm/nutriterm/releases/download/v1.0.0/Nutriterm-1.0.0-Windows-x64.zip) |
-| Android 10+ | [`Nutriterm-1.0.0-Android.apk`](https://github.com/Nutriterm/nutriterm/releases/download/v1.0.0/Nutriterm-1.0.0-Android.apk) |
-| Linux server, x86-64 with glibc 2.34+ | [`nutriterm-server-1.0.0-x86_64-unknown-linux-gnu.tar.gz`](https://github.com/Nutriterm/nutriterm/releases/download/v1.0.0/nutriterm-server-1.0.0-x86_64-unknown-linux-gnu.tar.gz) |
-| Docker on x86-64 or ARM64 | [`nutriterm-docker-1.0.0.tar.gz`](https://github.com/Nutriterm/nutriterm/releases/download/v1.0.0/nutriterm-docker-1.0.0.tar.gz) |
-| Full application source, including Docker Compose | [`nutriterm-1.0.0-source.tar.gz`](https://github.com/Nutriterm/nutriterm/releases/download/v1.0.0/nutriterm-1.0.0-source.tar.gz) |
-| Android and iPhone source | [`nutriterm-mobile-1.0.0-source.tar.gz`](https://github.com/Nutriterm/nutriterm/releases/download/v1.0.0/nutriterm-mobile-1.0.0-source.tar.gz) |
+| Linux terminal, x86-64 with glibc 2.34+ | [`nutriterm-1.0.1-x86_64-unknown-linux-gnu.tar.gz`](https://github.com/Nutriterm/nutriterm/releases/download/v1.0.1/nutriterm-1.0.1-x86_64-unknown-linux-gnu.tar.gz) |
+| Mac terminal, Apple silicon | [`nutriterm-1.0.1-aarch64-apple-darwin.tar.gz`](https://github.com/Nutriterm/nutriterm/releases/download/v1.0.1/nutriterm-1.0.1-aarch64-apple-darwin.tar.gz) |
+| Ubuntu 22.04+ or Debian 12+ desktop | [`nutriterm-desktop_1.0.1_amd64.deb`](https://github.com/Nutriterm/nutriterm/releases/download/v1.0.1/nutriterm-desktop_1.0.1_amd64.deb) |
+| Fedora desktop | [`nutriterm-desktop-1.0.1-1.x86_64.rpm`](https://github.com/Nutriterm/nutriterm/releases/download/v1.0.1/nutriterm-desktop-1.0.1-1.x86_64.rpm) |
+| Other Linux desktop, x86-64 with glibc 2.34+ | [`Nutriterm-1.0.1-Linux-x64`](https://github.com/Nutriterm/nutriterm/releases/download/v1.0.1/Nutriterm-1.0.1-Linux-x64) |
+| Mac desktop, Apple silicon | [`Nutriterm-1.0.1-macOS-arm64.zip`](https://github.com/Nutriterm/nutriterm/releases/download/v1.0.1/Nutriterm-1.0.1-macOS-arm64.zip) |
+| Windows desktop, x64 | [`Nutriterm-1.0.1-Windows-x64-Setup.exe`](https://github.com/Nutriterm/nutriterm/releases/download/v1.0.1/Nutriterm-1.0.1-Windows-x64-Setup.exe) |
+| Windows portable, x64 | [`Nutriterm-1.0.1-Windows-x64.zip`](https://github.com/Nutriterm/nutriterm/releases/download/v1.0.1/Nutriterm-1.0.1-Windows-x64.zip) |
+| Android 10+ | [`Nutriterm-1.0.1-Android.apk`](https://github.com/Nutriterm/nutriterm/releases/download/v1.0.1/Nutriterm-1.0.1-Android.apk) |
+| Linux server, x86-64 with glibc 2.34+ | [`nutriterm-server-1.0.1-x86_64-unknown-linux-gnu.tar.gz`](https://github.com/Nutriterm/nutriterm/releases/download/v1.0.1/nutriterm-server-1.0.1-x86_64-unknown-linux-gnu.tar.gz) |
+| Docker on x86-64 or ARM64 | [`nutriterm-docker-1.0.1.tar.gz`](https://github.com/Nutriterm/nutriterm/releases/download/v1.0.1/nutriterm-docker-1.0.1.tar.gz) |
+| Full application source, including Docker Compose | [`nutriterm-1.0.1-source.tar.gz`](https://github.com/Nutriterm/nutriterm/releases/download/v1.0.1/nutriterm-1.0.1-source.tar.gz) |
+| Android and iPhone source | [`nutriterm-mobile-1.0.1-source.tar.gz`](https://github.com/Nutriterm/nutriterm/releases/download/v1.0.1/nutriterm-mobile-1.0.1-source.tar.gz) |
 
-To check a download, compare it with the list on [nutriterm.com](https://nutriterm.com/checksums). The same list is in [`SHA256SUMS`](https://github.com/Nutriterm/nutriterm/releases/download/v1.0.0/SHA256SUMS).
+To check a download, compare it with the list on [nutriterm.com](https://nutriterm.com/checksums). The same list is in [`SHA256SUMS`](https://github.com/Nutriterm/nutriterm/releases/download/v1.0.1/SHA256SUMS).
 
 Intel Macs, ARM Linux and older Linux releases have no other package. There you can try [building from source](BUILDING.md), or use a browser to open [Nutriterm Web](web/README.md) on a supported host.
 
@@ -124,7 +124,7 @@ Intel Macs, ARM Linux and older Linux releases have no other package. There you 
 [Install the build tools](BUILDING.md#install-the-build-tools) and [Git](https://git-scm.com/install/), then get the source. Android and iPhone have [their own archive](BUILDING.md#open-the-source-folder).
 
 ```sh
-git clone --branch v1.0.0 https://github.com/Nutriterm/nutriterm.git &&
+git clone --branch v1.0.1 https://github.com/Nutriterm/nutriterm.git &&
 cd nutriterm
 ```
 

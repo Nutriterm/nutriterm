@@ -1,7 +1,7 @@
 <!-- Modified for Nutriterm 1.0 from v0.6.1 on 2026-12-20. -->
 # Nutriterm For The Terminal
 
-**1.0.0**
+**1.0.1**
 
 Search 13,324 foods and supplements offline. The interactive diary and [command line](#command-line) use the same data. [Sync](#connect-your-server) is optional.
 
@@ -41,7 +41,7 @@ The terminal app runs in Ubuntu on Windows. The desktop app runs directly on Win
 
 ### Install It By Hand
 
-1. Download the archive for your computer and `SHA256SUMS` from the [release page](https://github.com/Nutriterm/nutriterm/releases/tag/v1.0.0) into the same folder. The checksums are on [nutriterm.com](https://nutriterm.com/checksums) too.
+1. Download the archive for your computer and `SHA256SUMS` from the [release page](https://github.com/Nutriterm/nutriterm/releases/tag/v1.0.1) into the same folder. The checksums are on [nutriterm.com](https://nutriterm.com/checksums) too.
 2. Open a terminal in that folder. Use the block for your computer to check the archive and extract it into a new directory.
 3. [Check the version](#check-the-version) before opening your diary.
 
@@ -50,28 +50,28 @@ In WSL2, run `mkdir -p ~/nutriterm-download && cd ~/nutriterm-download && explor
 **Linux x86-64**
 
 ```sh
-archive=nutriterm-1.0.0-x86_64-unknown-linux-gnu.tar.gz &&
+archive=nutriterm-1.0.1-x86_64-unknown-linux-gnu.tar.gz &&
 sha256sum --ignore-missing -c SHA256SUMS &&
-mkdir nutriterm-terminal-1.0.0 &&
-tar -xzf "$archive" -C nutriterm-terminal-1.0.0 &&
-cd "nutriterm-terminal-1.0.0/${archive%.tar.gz}"
+mkdir nutriterm-terminal-1.0.1 &&
+tar -xzf "$archive" -C nutriterm-terminal-1.0.1 &&
+cd "nutriterm-terminal-1.0.1/${archive%.tar.gz}"
 ```
 
 **macOS On Apple Silicon**
 
 ```sh
-archive=nutriterm-1.0.0-aarch64-apple-darwin.tar.gz &&
+archive=nutriterm-1.0.1-aarch64-apple-darwin.tar.gz &&
 shasum -a 256 --ignore-missing -c SHA256SUMS &&
-mkdir nutriterm-terminal-1.0.0 &&
-tar -xzf "$archive" -C nutriterm-terminal-1.0.0 &&
-cd "nutriterm-terminal-1.0.0/${archive%.tar.gz}"
+mkdir nutriterm-terminal-1.0.1 &&
+tar -xzf "$archive" -C nutriterm-terminal-1.0.1 &&
+cd "nutriterm-terminal-1.0.1/${archive%.tar.gz}"
 ```
 
 The Mac program is signed and notarized. macOS may need internet access to check it on first launch. If macOS blocks it, compare the checksum again and get a fresh copy from the original source. A program you build yourself isn’t notarized.
 
 ### Check The Version
 
-From the extracted folder, run `./nutriterm --version`. Check for `1.0.0`.
+From the extracted folder, run `./nutriterm --version`. Check for `1.0.1`.
 
 - **Open your usual diary** with `./nutriterm`. [Continue to first launch](#first-launch).
 - **Install the command** to run `nutriterm` from any folder. [Follow the steps below](#add-nutriterm-to-your-path).
@@ -95,7 +95,7 @@ command -v nutriterm &&
 nutriterm --version
 ```
 
-Check that the path ends in `.local/bin/nutriterm` under your home folder and the version is `1.0.0`. For this session only, you can skip the install and use `export PATH="$PWD:$PATH"` from the extracted directory.
+Check that the path ends in `.local/bin/nutriterm` under your home folder and the version is `1.0.1`. For this session only, you can skip the install and use `export PATH="$PWD:$PATH"` from the extracted directory.
 
 To keep the command on your PATH in new terminals, add this line once to `~/.bashrc` for Bash or `~/.zshrc` for Zsh. Then open a new terminal and check `command -v nutriterm` again.
 

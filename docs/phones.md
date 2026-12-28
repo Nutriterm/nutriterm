@@ -1,6 +1,6 @@
 # Nutriterm On Your Phone
 
-**1.0.0** · [Android 10+](#android) · [iPhone with iOS 16+](#iphone)
+**1.0.1** · [Android 10+](#android) · [iPhone with iOS 16+](#iphone)
 
 You can [log your first meal](#first-launch) offline. [Sync](#sync-with-your-server) is optional.
 
@@ -12,7 +12,7 @@ You can [log your first meal](#first-launch) offline. [Sync](#sync-with-your-ser
 
 You need **Android 10 or newer** and about **1 GB free**.
 
-1. On the phone, download [`Nutriterm-1.0.0-Android.apk`](https://github.com/Nutriterm/nutriterm/releases/download/v1.0.0/Nutriterm-1.0.0-Android.apk).
+1. On the phone, download [`Nutriterm-1.0.1-Android.apk`](https://github.com/Nutriterm/nutriterm/releases/download/v1.0.1/Nutriterm-1.0.1-Android.apk).
 2. Open it and choose **Install**. If Android asks, allow your browser or file manager to install this app. Follow your device’s policy if installation is restricted.
 3. Turn off **Allow from this source** in Settings if you enabled it. Open Nutriterm.
 
@@ -23,7 +23,7 @@ You can check the file’s checksum and signing certificate on [nutriterm.com](h
 iPhones can’t install an app from a GitHub download. You can build it yourself on a Mac with your own Apple account.
 
 1. On the Mac, install [Xcode](https://developer.apple.com/xcode/) with support for the phone’s iOS version. Open it once and finish installing any components. You also need [XcodeGen](https://github.com/yonaskolb/XcodeGen) and Python 3.11 or newer. With [Homebrew](https://brew.sh), run `brew install xcodegen python`.
-2. Download and extract [`nutriterm-mobile-1.0.0-source.tar.gz`](https://github.com/Nutriterm/nutriterm/releases/download/v1.0.0/nutriterm-mobile-1.0.0-source.tar.gz).
+2. Download and extract [`nutriterm-mobile-1.0.1-source.tar.gz`](https://github.com/Nutriterm/nutriterm/releases/download/v1.0.1/nutriterm-mobile-1.0.1-source.tar.gz).
 3. Connect the iPhone to the Mac and unlock it. Complete pairing and follow [Apple’s Developer Mode steps](https://developer.apple.com/documentation/xcode/enabling-developer-mode-on-a-device) if prompted. Reconnect after restarting.
 4. Follow `ios/README.md` in the source to choose your team, then build and run.
 

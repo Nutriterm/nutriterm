@@ -53,10 +53,10 @@ If glibc is too old, use [Docker](#docker-compose).
 <details>
 <summary><strong>Install The Kit By Hand</strong></summary>
 
-Download `nutriterm-server-1.0.0-x86_64-unknown-linux-gnu.tar.gz` and `SHA256SUMS` from the [release page](https://github.com/Nutriterm/nutriterm/releases/tag/v1.0.0) into a new folder. The checksums are on [nutriterm.com](https://nutriterm.com/checksums) too. Open a terminal there as a regular user.
+Download `nutriterm-server-1.0.1-x86_64-unknown-linux-gnu.tar.gz` and `SHA256SUMS` from the [release page](https://github.com/Nutriterm/nutriterm/releases/tag/v1.0.1) into a new folder. The checksums are on [nutriterm.com](https://nutriterm.com/checksums) too. Open a terminal there as a regular user.
 
 ```sh
-kit=nutriterm-server-1.0.0-x86_64-unknown-linux-gnu &&
+kit=nutriterm-server-1.0.1-x86_64-unknown-linux-gnu &&
 sha256sum --ignore-missing -c SHA256SUMS &&
 tar -xzf "$kit.tar.gz" &&
 cd "$kit" &&
@@ -81,18 +81,18 @@ cd "$kit" &&
 curl -fsSL https://github.com/Nutriterm/nutriterm/releases/latest/download/install.sh | sh -s -- --docker
 ```
 
-It puts a small Docker kit in `~/nutriterm-docker-1.0.0`, starts Web and Sync and prints where your two key files are. The images are downloaded, so nothing compiles. [Open your diary](#open-your-diary) with those files.
+It puts a small Docker kit in `~/nutriterm-docker-1.0.1`, starts Web and Sync and prints where your two key files are. The images are downloaded, so nothing compiles. [Open your diary](#open-your-diary) with those files.
 
 Everywhere this guide says `self-host`, use the kit’s folder instead. Its README covers backups and upgrades.
 
 <details>
 <summary><strong>Start The Docker Kit By Hand</strong></summary>
 
-Download [`nutriterm-docker-1.0.0.tar.gz`](https://github.com/Nutriterm/nutriterm/releases/download/v1.0.0/nutriterm-docker-1.0.0.tar.gz) and open a terminal in the same folder.
+Download [`nutriterm-docker-1.0.1.tar.gz`](https://github.com/Nutriterm/nutriterm/releases/download/v1.0.1/nutriterm-docker-1.0.1.tar.gz) and open a terminal in the same folder.
 
 ```sh
-tar -xzf nutriterm-docker-1.0.0.tar.gz &&
-cd nutriterm-docker-1.0.0 &&
+tar -xzf nutriterm-docker-1.0.1.tar.gz &&
+cd nutriterm-docker-1.0.1 &&
 docker compose up -d &&
 sh transfer.sh browser-key &&
 sh transfer.sh pair webhost
@@ -104,7 +104,7 @@ sh transfer.sh pair webhost
 
 Compose can build the images itself. You don’t need Rust, Go or Node on your computer.
 
-1. Download the full application source, [`nutriterm-1.0.0-source.tar.gz`](https://github.com/Nutriterm/nutriterm/releases/download/v1.0.0/nutriterm-1.0.0-source.tar.gz). Extract it and open a terminal in the folder with `Cargo.toml` and `self-host`.
+1. Download the full application source, [`nutriterm-1.0.1-source.tar.gz`](https://github.com/Nutriterm/nutriterm/releases/download/v1.0.1/nutriterm-1.0.1-source.tar.gz). Extract it and open a terminal in the folder with `Cargo.toml` and `self-host`.
 2. Build and start both services. The first run downloads and compiles everything. It took about five minutes on a 12-thread test machine, and a small server needs longer.
 
    ```sh

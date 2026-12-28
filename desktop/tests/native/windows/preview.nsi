@@ -3,6 +3,10 @@ Unicode true
 !include "FileFunc.nsh"
 !define MUI_ICON "icon.ico"
 !define MUI_UNICON "icon.ico"
+; Windows and WinGet read the version from the list of installed apps.
+!ifndef VERSION
+  !error "Pass the version, such as makensis -DVERSION=1.0.0"
+!endif
 !define APP_ID "com.richlylabs.nutriterm.local"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_ID}"
 Name "Nutriterm"
@@ -90,9 +94,18 @@ Section
     File /r "licenses"
     WriteINIStr "$INSTDIR\NutritermLocal.ini" "app" "id" "${APP_ID}"
     WriteUninstaller "$INSTDIR\Uninstall.exe"
-    ; Keep silent test installs entirely inside their disposable directory.
-    IfSilent complete
+    ; Only our own tests pass this. It keeps their copies out of the Start menu
+    ; and the list of installed apps.
+    ${GetParameters} $0
+    ClearErrors
+    ${GetOptions} $0 "/UNREGISTERED" $1
+    IfErrors 0 complete
     WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayName" "Nutriterm"
+    WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayVersion" "${VERSION}"
+    WriteRegStr HKCU "${UNINSTALL_KEY}" "Publisher" "Richly Labs Inc."
+    WriteRegStr HKCU "${UNINSTALL_KEY}" "URLInfoAbout" "https://nutriterm.com"
+    ${GetSize} "$INSTDIR" "/S=0K" $0 $1 $2
+    WriteRegDWORD HKCU "${UNINSTALL_KEY}" "EstimatedSize" "$0"
     WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayIcon" '"$INSTDIR\nutriterm-desktop.exe"'
     WriteRegStr HKCU "${UNINSTALL_KEY}" "InstallLocation" "$INSTDIR"
     WriteRegStr HKCU "${UNINSTALL_KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'

@@ -2,7 +2,7 @@
   "name": "nutriterm-renderer",
   "private": true,
   "license": "AGPL-3.0-only",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "scripts": {
     "build": "node local-desktop/build.cjs"
   },

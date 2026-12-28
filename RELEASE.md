@@ -1,3 +1,13 @@
+# Nutriterm 1.0.1
+
+A small update. Your diary keeps the same format and 1.0.1 syncs with 1.0.0, so you can update your devices in any order.
+
+- **Windows** — A silent install, such as one by a package manager, now adds Nutriterm to the Start menu and Installed apps.
+- **Desktop and web** — **Escape** closes a dialog even when a save finishes at that moment.
+- **More ways to install** — The terminal app is now on Homebrew and crates.io, and the desktop app is on Homebrew and Scoop. The [README](README.md#install-from-a-release) has each command.
+
+The phone apps are the same as in 1.0.0.
+
 # Nutriterm 1.0
 
 Take the diary you started in the terminal to your desktop, phone or browser. Keep a single copy on one device, or run [Nutriterm Sync](docs/self-hosting.md) on your own server and review what moves between them.

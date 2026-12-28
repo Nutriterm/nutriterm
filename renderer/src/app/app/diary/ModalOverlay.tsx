@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { formClosed } from "@/lib/unsaved";
 import { usePhone } from "../usePhone";
 import { SheetControls } from "./SheetControls";
@@ -126,17 +126,20 @@ export function ModalOverlay({
     };
   }, [phone]);
 
+  // One listener for as long as the dialog is open. Replacing it on a new
+  // onClose lost an Escape pressed just as a save finished.
+  const onKey = useEffectEvent((e: KeyboardEvent) => {
+    const panel = panelRef.current;
+    if (!panel || !isTopmost(panel)) return;
+    if (e.key === "Escape") {
+      if (!e.defaultPrevented) onClose?.();
+    } else if (e.key === "Tab") trapTab(e, panel);
+  });
   useEffect(() => {
-    function onKey(e: KeyboardEvent) {
-      const panel = panelRef.current;
-      if (!panel || !isTopmost(panel)) return;
-      if (e.key === "Escape") {
-        if (!e.defaultPrevented) onClose?.();
-      } else if (e.key === "Tab") trapTab(e, panel);
-    }
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
-  }, [onClose]);
+    const listen = (e: KeyboardEvent) => onKey(e);
+    document.addEventListener("keydown", listen);
+    return () => document.removeEventListener("keydown", listen);
+  }, []);
 
   useEffect(() => {
     const panel = panelRef.current;

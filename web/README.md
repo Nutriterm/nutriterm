@@ -1,6 +1,6 @@
 # Nutriterm Web
 
-**1.0.0** · [Upgrade guide](../docs/migrate.md) · [Run sync](../docs/self-hosting.md)
+**1.0.1** · [Upgrade guide](../docs/migrate.md) · [Run sync](../docs/self-hosting.md)
 
 Open one private diary from any browser that can reach your web host. Every tab sees the same diary. The browser needs a connection to that host while you use it.
 

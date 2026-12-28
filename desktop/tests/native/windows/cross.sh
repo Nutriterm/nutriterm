@@ -30,7 +30,9 @@ else
 fi
 python3 scripts/desktop_notices.py --target x86_64-pc-windows-gnu \
     --loader preview-windows/WebView2Loader.dll --output preview-windows/licenses
-(cd preview-windows; makensis -V2 preview.nsi >&2)
+app_version=$(sed -n 's/^version = "\(.*\)"/\1/p' desktop/src-tauri/Cargo.toml | head -n 1)
+test -n "$app_version"
+(cd preview-windows; makensis -V2 "-DVERSION=$app_version" preview.nsi >&2)
 cp preview-windows/Nutriterm-Setup-x64.exe /out/
 # Package only the files the installer would copy. The sidecar test ZIP
 # below is for automation and must never be sent to users.

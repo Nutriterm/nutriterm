@@ -1,6 +1,6 @@
 # Nutriterm Sync
 
-**1.0.0** · [Upgrade guide](../docs/migrate.md) · [Terminal](../docs/tui-sync.md) · [Desktop](../desktop/README.md) · [Phones](../docs/phones.md) · [Web](../web/README.md)
+**1.0.1** · [Upgrade guide](../docs/migrate.md) · [Terminal](../docs/tui-sync.md) · [Desktop](../desktop/README.md) · [Phones](../docs/phones.md) · [Web](../web/README.md)
 
 **One installation serves one person.** Every paired device can read and edit the entire diary. The server operator can read it too. The terminal, desktop and phone apps work offline. The browser needs its web host.
 

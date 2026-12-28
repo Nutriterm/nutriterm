@@ -1,6 +1,6 @@
 # Nutriterm Desktop
 
-**1.0.0** · [Upgrade guide](../docs/migrate.md) · [Web companion](../web/README.md)
+**1.0.1** · [Upgrade guide](../docs/migrate.md) · [Web companion](../web/README.md)
 
 Keep a diary on your computer and [connect your own server](#sync--backups) if you want to share it. Install the app on [Linux](#linux), [macOS](#macos) or [Windows](#windows). The terminal app is a separate download.
 
@@ -25,30 +25,30 @@ It checks the download, installs the app for your user without `sudo` and adds i
 
 ### Install A Package By Hand
 
-1. Download the file for your system from the [release page](https://github.com/Nutriterm/nutriterm/releases/tag/v1.0.0). You can compare its checksum on [nutriterm.com](https://nutriterm.com/checksums).
+1. Download the file for your system from the [release page](https://github.com/Nutriterm/nutriterm/releases/tag/v1.0.1). You can compare its checksum on [nutriterm.com](https://nutriterm.com/checksums).
 2. Open a terminal in the download folder and run the matching command. Stay online so the package manager can add WebKitGTK and its other dependencies.
 3. Open **Nutriterm** from the application menu or run `nutriterm-desktop`.
 
 **Ubuntu 22.04 or Debian 12 on x86-64**, or newer
 
 ```sh
-sudo apt install ./nutriterm-desktop_1.0.0_amd64.deb
+sudo apt install ./nutriterm-desktop_1.0.1_amd64.deb
 ```
 
 **Fedora on x86-64**
 
 ```sh
-sudo dnf install ./nutriterm-desktop-1.0.0-1.x86_64.rpm
+sudo dnf install ./nutriterm-desktop-1.0.1-1.x86_64.rpm
 ```
 
 **Another Linux on x86-64** with glibc 2.34 or newer. Install WebKitGTK 4.1 and Zenity from your distribution first. Keep this name and folder, so the app can update itself.
 
 ```sh
-install -Dm755 Nutriterm-1.0.0-Linux-x64 ~/.local/bin/nutriterm-desktop
+install -Dm755 Nutriterm-1.0.1-Linux-x64 ~/.local/bin/nutriterm-desktop
 ~/.local/bin/nutriterm-desktop
 ```
 
-The licenses for that file are a separate download, `Nutriterm-1.0.0-Linux-x64-licenses.tar.gz`.
+The licenses for that file are a separate download, `Nutriterm-1.0.1-Linux-x64-licenses.tar.gz`.
 
 For a separate test diary, run `nutriterm-desktop --data-dir "$(mktemp -d)"`. The `nutriterm` command opens the terminal interface.
 
@@ -62,7 +62,7 @@ curl -fsSL https://github.com/Nutriterm/nutriterm/releases/latest/download/insta
 
 Start it with `open ~/Applications/Nutriterm.app`, then [log your first meal](#first-launch).
 
-**By hand** — Open `Nutriterm-1.0.0-macOS-arm64.zip` in Finder. Drag **Nutriterm.app** to **Applications** and open it there.
+**By hand** — Open `Nutriterm-1.0.1-macOS-arm64.zip` in Finder. Drag **Nutriterm.app** to **Applications** and open it there.
 
 The app is signed and notarized. If macOS rejects it, check the download and signature before trying again.
 
@@ -74,7 +74,7 @@ For a separate diary, quit the app and run this. If you used the command above, 
 
 ## Windows
 
-1. Download [`Nutriterm-1.0.0-Windows-x64-Setup.exe`](https://github.com/Nutriterm/nutriterm/releases/download/v1.0.0/Nutriterm-1.0.0-Windows-x64-Setup.exe).
+1. Download [`Nutriterm-1.0.1-Windows-x64-Setup.exe`](https://github.com/Nutriterm/nutriterm/releases/download/v1.0.1/Nutriterm-1.0.1-Windows-x64-Setup.exe).
 2. Open it, choose the installation folder and launch **Nutriterm** from Start. The app and its installer are signed by Richly Labs Inc.
 
    Windows can still show **Windows protected your PC** for a new release. Choose **More info**, check that the publisher includes Richly Labs Inc. and choose **Run anyway**.
@@ -88,18 +88,18 @@ For a separate diary, quit the app and run this. If you used the command above, 
 2. Run the command for your file.
 
    ```powershell
-   Get-FileHash -Algorithm SHA256 .\Nutriterm-1.0.0-Windows-x64-Setup.exe
+   Get-FileHash -Algorithm SHA256 .\Nutriterm-1.0.1-Windows-x64-Setup.exe
    ```
 
    ```powershell
-   Get-FileHash -Algorithm SHA256 .\Nutriterm-1.0.0-Windows-x64.zip
+   Get-FileHash -Algorithm SHA256 .\Nutriterm-1.0.1-Windows-x64.zip
    ```
 
 3. Compare the entire hash with the one on [nutriterm.com](https://nutriterm.com/checksums). Don’t open the file if they differ.
 
 ### Portable
 
-Extract `Nutriterm-1.0.0-Windows-x64.zip` into a new folder and open `nutriterm-desktop.exe`. Keep the DLL and licenses beside it. It needs WebView2 too.
+Extract `Nutriterm-1.0.1-Windows-x64.zip` into a new folder and open `nutriterm-desktop.exe`. Keep the DLL and licenses beside it. It needs WebView2 too.
 
 To try a fresh diary, open PowerShell in that folder and run
 
