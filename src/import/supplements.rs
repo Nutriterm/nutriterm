@@ -1,7 +1,7 @@
 use anyhow::Result;
 use rusqlite::{params, Connection};
 
-use super::{catalog_names, rebuild_fts};
+use super::{begin_import, catalog_names, rebuild_fts};
 
 const SUPPLEMENTS_JSON: &str = include_str!("../../data/supplements.json");
 // Stable catalog IDs, indexed by supp_N. Never compact this range when
@@ -41,7 +41,7 @@ pub(crate) fn correct_dfe_labels(conn: &Connection) -> Result<()> {
 
 /// Import the built-in curated supplement list into the database.
 pub fn import_builtin(conn: &Connection) -> Result<()> {
-    let tx = conn.unchecked_transaction()?;
+    let tx = begin_import(conn)?;
     let (count, skipped) = insert_builtin(&tx)?;
     rebuild_fts(&tx)?;
     tx.commit()?;

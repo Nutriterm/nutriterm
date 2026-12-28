@@ -1,0 +1,5 @@
+/data/
+/private/
+/nutriterm-sync
+*.token
+*.backup.json

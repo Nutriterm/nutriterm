@@ -1,0 +1,28 @@
+[package]
+name = "nutriterm-web"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.89"
+license = "AGPL-3.0-only"
+publish = false
+
+[[bin]]
+name = "nutriterm-web"
+path = "src/main.rs"
+
+[dependencies]
+nutriterm = { path = ".." }
+anyhow = "1"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+clap = { version = "4", features = ["derive"] }
+flate2 = "1"
+getrandom = "0.3"
+rusqlite = "0.41"
+rustix = { version = "1", features = ["fs", "process"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2"
+tar = { version = "0.4", default-features = false }
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }

@@ -1,0 +1,334 @@
+#!/usr/bin/env bash
+# Nutriterm Web and Sync · Linux
+set -euo pipefail
+umask 077
+
+usage() {
+  cat <<'HELP'
+./start                     Start Web and Sync on this machine
+./start web                 Start Web alone with sync disabled
+./start sync                Start Sync alone
+./start --home              Let devices on your home network connect, too
+
+./start backup [DATE] [FILE]  Save the web diary, Sync and keys to a new file
+./start restore FILE        Bring that backup back into an empty data folder
+./start backup-sync FILE    Save only the records that reached Sync
+./start restore-sync FILE   Bring those records back into an empty data folder
+
+./start pair NAME           Create a new private device file
+./start devices             List paired devices
+./start revoke NAME         Block a device from future syncs
+./start service-file        Print a systemd service for starting at boot
+./start help                Show this guide
+
+Stop Nutriterm with Ctrl+C before a full backup. With a DATE, the web
+diary comes from its automatic backup of that day.
+Files live in ~/NutritermServer unless you set NUTRITERM_SERVER_HOME.
+Set NUTRITERM_WEB_PORT or NUTRITERM_PORT to change the two local ports.
+Add --home to web, sync or service-file as well, or set NUTRITERM_LISTEN=0.0.0.0.
+Set NUTRITERM_WEB_BARCODE_DOWNLOADS=1 to allow optional barcode downloads in Web.
+Set NUTRITERM_WEB_UPDATES=0 to stop Web from installing updates.
+Set NUTRITERM_SYNC_BACKUPS=0 to stop Sync from keeping daily backups.
+Nutriterm is licensed under GNU AGPLv3 only. See LICENSING.md and BUILDING.md.
+See README.md for setup and OPERATIONS.md for backups, upgrades and services.
+HELP
+}
+die() { printf '%s\n' "$*" >&2; exit 1; }
+need() {
+  local tool
+  for tool; do
+    command -v "$tool" >/dev/null || die "Install $tool first. README.md lists what this kit needs."
+  done
+}
+(( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 403 )) || die "Nutriterm needs Bash 4.3 or newer."
+
+# The setting outlives this process, so an update starts the same way.
+words=()
+for word; do
+  if [[ $word == --home ]]; then export NUTRITERM_LISTEN=0.0.0.0; else words+=("$word"); fi
+done
+set -- ${words[@]+"${words[@]}"}
+listen=${NUTRITERM_LISTEN:-127.0.0.1}
+[[ $listen == 127.0.0.1 || $listen == 0.0.0.0 ]] ||
+  die "Set NUTRITERM_LISTEN to 0.0.0.0 for your home network, or leave it out."
+
+mode=${1:-both}
+day=
+if [[ $mode == backup && ${2:-} =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+  day=$2
+  set -- backup "${@:3}"
+fi
+case "$mode" in
+  help|-h|--help) usage; exit 0 ;;
+  web|sync|both|devices|service-file) (( $# <= 1 )) || die "See ./start help" ;;
+  pair|revoke) [[ $# == 2 && $2 =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$ ]] ||
+    die "Use a device name with 1–48 letters, digits, underscores or hyphens, starting with a letter or digit." ;;
+  backup) [[ $# == 1 || ( $# == 2 && -n $2 && $2 != -* ) ]] || die "Specify one filename. See ./start help"
+    [[ ${2:-} != *.json ]] ||
+      die "A full backup is a .tar.gz file. For a .json copy of the synced records alone, use ./start backup-sync." ;;
+  restore|backup-sync|restore-sync) [[ $# == 2 && -n $2 && $2 != -* ]] ||
+    die "Specify a filename. See ./start help" ;;
+  *) usage >&2; exit 1 ;;
+esac
+
+kit=$(cd -- "$(dirname -- "$0")" && pwd -P)
+# A terminal that was open in this folder during an update is still in the old one.
+if [[ $kit =~ ^(.*/)\.([^/]+)\.(previous|next)$ && -x ${BASH_REMATCH[1]}${BASH_REMATCH[2]}/start ]]; then
+  die "Nutriterm was updated. Run cd $(printf %q "${BASH_REMATCH[1]}${BASH_REMATCH[2]}") and try again."
+fi
+store=${NUTRITERM_SERVER_HOME:-"$HOME/NutritermServer"}
+[[ $store == /* && $store != / ]] || die "Choose an absolute path for NUTRITERM_SERVER_HOME."
+store=${store%/}
+web_port=${NUTRITERM_WEB_PORT:-8175}
+sync_port=${NUTRITERM_PORT:-8174}
+for port in "$web_port" "$sync_port"; do
+  [[ $port =~ ^[1-9][0-9]{0,4}$ && $port -le 65535 ]] || die "Choose a port from 1 to 65535."
+done
+
+# A browser can install a signed release here. With an outside address that
+# takes the operator's word, since more people may hold a browser key.
+updates=${NUTRITERM_WEB_UPDATES:-}
+if [[ -z $updates ]]; then
+  [[ -n ${NUTRITERM_WEB_ORIGIN:-} ]] || updates=1
+fi
+[[ $updates == 1 ]] || updates=0
+
+if [[ $mode == service-file ]]; then
+  for value in "$kit" "$store" "${NUTRITERM_WEB_ORIGIN:-}" "${NUTRITERM_SOURCE_URL:-}"; do
+    [[ $value != *[\"\'\\%\$\`]* && $value != *$'\n'* ]] ||
+      die "A service needs paths and addresses without quotes, backslashes, % or \$."
+  done
+  printf '[Unit]\nDescription=Nutriterm Web and Sync\n\n[Service]\n'
+  printf 'Environment="%s"\n' "NUTRITERM_SERVER_HOME=$store" \
+    "NUTRITERM_WEB_PORT=$web_port" "NUTRITERM_PORT=$sync_port"
+  [[ $listen == 127.0.0.1 ]] || printf 'Environment="NUTRITERM_LISTEN=%s"\n' "$listen"
+  # Normal launches inherit the flag. Pin its value for future service starts.
+  if [[ ${NUTRITERM_WEB_BARCODE_DOWNLOADS:-} == 1 ]]; then
+    printf 'Environment="NUTRITERM_WEB_BARCODE_DOWNLOADS=1"\n'
+  else
+    printf 'Environment="NUTRITERM_WEB_BARCODE_DOWNLOADS=0"\n'
+  fi
+  printf 'Environment="NUTRITERM_WEB_UPDATES=%s"\n' "$updates"
+  [[ ${NUTRITERM_SYNC_BACKUPS:-} != 0 ]] || printf 'Environment="NUTRITERM_SYNC_BACKUPS=0"\n'
+  [[ -z ${NUTRITERM_WEB_ORIGIN:-} ]] ||
+    printf 'Environment="%s"\n' "NUTRITERM_WEB_ORIGIN=$NUTRITERM_WEB_ORIGIN" \
+      "NUTRITERM_SOURCE_URL=${NUTRITERM_SOURCE_URL:-}"
+  printf 'ExecStart="%s/start"\nRestart=on-failure\n\n[Install]\nWantedBy=default.target\n' "$kit"
+  exit 0
+fi
+
+if [[ ! -d $store ]]; then
+  case "$mode" in
+    devices|revoke|backup|backup-sync)
+      die "There is no Nutriterm data in $store. Set NUTRITERM_SERVER_HOME if you use another folder." ;;
+    *) mkdir -m 700 -- "$store" ;;
+  esac
+fi
+[[ -O $store && ! -L $store && $(stat -c %a -- "$store") == 700 ]] ||
+  die "Use a private folder you own with permissions 700 for NUTRITERM_SERVER_HOME."
+export NUTRITERM_SYNC_DATA="$store/sync"
+server="$kit/nutriterm-sync"
+web="$kit/nutriterm-web"
+
+# The launcher and both services hold this lock until the last one exits.
+lock() {
+  need flock
+  exec 9>>"$store/run.lock"
+  flock -n 9 || die "$1"
+}
+
+# Hold the lock, copy to an unfinished name, verify against the live
+# folder, then rename. The final name never holds a partial backup, and an
+# existing file is never replaced. Follow links, so a diary moved to another
+# disk is saved rather than the link to it.
+backup() {
+  need tar gzip flock sha256sum
+  local dest folder here part saved current copies="$store/diary/automatic-backups"
+  # The automatic backups stay where they are. One can stand in for the diary.
+  local -a files=(.) archive=(tar -C "$store" --format=gnu --sort=name --exclude=./run.lock
+    --exclude=./diary/automatic-backups --exclude=./sync/automatic-backups --dereference)
+  if [[ -n $day ]]; then
+    [[ -s "$copies/$day/diary.sqlite3" ]] || die "There is no automatic backup from $day. The web diary has:
+$(ls -- "$copies" 2>/dev/null || echo "none yet")"
+    archive+=(--exclude='./diary/diary.sqlite3*' --transform='s|^diary[.]sqlite3$|./diary/diary.sqlite3|')
+    files+=(-C "$copies/$day" diary.sqlite3)
+  fi
+  [[ -s "$store/diary/diary.sqlite3" || -s "$store/sync/diary.json" ]] ||
+    die "There is no diary in $store yet. Start Nutriterm once before backing it up."
+  dest=${1:-"$HOME/nutriterm-backup-$(date +%Y-%m-%d-%H%M%S).tar.gz"}
+  folder=$(cd -- "$(dirname -- "$dest")" 2>/dev/null && pwd -P) ||
+    die "Choose an existing folder for the backup."
+  dest="${folder%/}/$(basename -- "$dest")"
+  here=$(cd -- "$store" && pwd -P)
+  [[ $folder/ != "$here"/* ]] || die "Save the backup outside $store."
+  [[ ! -e $dest && ! -L $dest ]] || die "$dest already exists. Choose a new filename."
+  lock "Nutriterm is running. Stop it first with Ctrl+C in its window, or stop its service, then run this again."
+  if [[ -e "$store/sync/serve.lock" ]]; then
+    exec 8>>"$store/sync/serve.lock"
+    flock -n 8 || die "Sync is running from this folder. Stop it first, then run this again."
+  fi
+  part=$(mktemp -- "$dest.unfinished.XXXXXX")
+  # shellcheck disable=SC2064
+  trap "rm -f -- $(printf %q "$part")" EXIT
+  # Some tar builds refuse to compare through a linked diary directory.
+  # Read the finished gzip stream back and compare it to a fresh, ordered
+  # archive of the same files, without writing another copy to disk.
+  if ! { "${archive[@]}" -czf "$part" "${files[@]}" &&
+         saved=$(gzip -dc -- "$part" | sha256sum) &&
+         current=$("${archive[@]}" -cf - "${files[@]}" | sha256sum) &&
+         [[ $saved == "$current" ]] && sync -- "$part"; }; then
+    die "The backup failed. Your diary is unchanged. Check the free space and try again."
+  fi
+  mv -nT -- "$part" "$dest"
+  [[ ! -e $part ]] || die "$dest already exists. Choose a new filename."
+  trap - EXIT
+  printf 'Saved everything in %s to\n%s\n' "$store" "$dest"
+  [[ -z $day ]] || echo "The web diary in it is from $day."
+  echo "It holds your diary and keys. Keep it private, with a copy on another disk."
+}
+
+# Unpack beside the data folder and rename into place at the end. Restoring
+# starts Sync as a new server: a device that synced after this backup must
+# review a fresh merge, not mistake older records for new changes. A failed
+# restore leaves its clearly named copy behind instead of deleting folders.
+restore() {
+  need tar gzip
+  local file=$1 members staging unfinished
+  [[ -f $file && -r $file ]] || die "Cannot read $file."
+  [[ $(head -c 1 -- "$file") != "{" ]] ||
+    die "This file holds only synced records. Use ./start restore-sync."
+  empty "$file" restore
+  members=$(tar -tzf "$file" 2>/dev/null) || die "$file is damaged or isn't a Nutriterm backup. Nothing was restored."
+  grep -qxF -e ./diary/diary.sqlite3 -e ./sync/diary.json <<< "$members" ||
+    die "$file isn't a Nutriterm backup. Nothing was restored."
+  staging=$(mktemp -d -- "$store.restoring.XXXXXX") ||
+    die "Restoring needs to write beside $store. Choose a data folder inside one you can write to."
+  unfinished="Your backup and $store are unchanged. An unfinished copy is in $staging."
+  tar -xzpf "$file" -C "$staging" --exclude=./sync --exclude='./*.token' \
+    --exclude=./webhost.setup --exclude=./diary/sync.json \
+    --exclude=./diary/web-updates.json --exclude=./diary/desktop-updates.json \
+    --exclude=./diary/web-barcodes.json --exclude=./diary/desktop-barcodes.json \
+    --exclude=./diary/web-assistants.json ||
+    die "The restore stopped early. $unfinished"
+  if grep -qxF ./sync/diary.json <<< "$members"; then
+    tar -xzOf "$file" ./sync/diary.json | NUTRITERM_SYNC_DATA="$staging/sync" "$server" restore - ||
+      die "The synced records in this backup can't be read. $unfinished"
+  fi
+  mv -T -- "$staging" "$store" || die "Could not move the restored diary into place. $unfinished"
+  printf 'Restored your web diary and synced records to %s\n' "$store"
+  echo "Run ./start and unlock with browser.key from that folder."
+  echo "Then pair the web diary and each device again. Their old device files no longer work."
+}
+
+empty() {
+  local found
+  found=$(shopt -s nullglob dotglob; printf '%s\n' "$store"/*)
+  [[ -z $found ]] || die "$store already has data, and restoring never replaces it.
+To open the backup beside it, use another folder and ports in this terminal, then try again.
+  export NUTRITERM_SERVER_HOME=\"\$HOME/RecoveredNutriterm\" NUTRITERM_WEB_PORT=8375 NUTRITERM_PORT=8374
+  ./start $2 $(printf %q "$1") && ./start"
+}
+
+case "$mode" in
+  pair)
+    "$server" pair "$2" "$store/$2.token"
+    printf 'Private device file  %s\n' "$store/$2.token"
+    exit 0 ;;
+  devices|revoke) exec "$server" "$@" ;;
+  backup) backup "${@:2}"; exit 0 ;;
+  restore) restore "$2"; exit 0 ;;
+  backup-sync)
+    "$server" backup "$2"
+    printf 'Saved the synced records to %s\n' "$2"
+    echo "Entries that haven't synced, the web diary's own copy and keys are not in this file."
+    echo "For everything, stop Nutriterm and use ./start backup."
+    exit 0 ;;
+  restore-sync)
+    empty "$2" restore-sync
+    "$server" restore "$2"
+    echo "Restored the synced records. Run ./start, then pair the web diary and each device again."
+    exit 0 ;;
+esac
+
+[[ $mode != both || $web_port != "$sync_port" ]] || die "Choose different ports for Web and Sync."
+[[ $mode == sync ]] || "$web" --version >/dev/null 2>&1 ||
+  die "Nutriterm Web can't run here. It needs x86-64 Linux with glibc 2.34 or newer and libgcc, such as Ubuntu 22.04."
+lock "Nutriterm is already using this folder. Stop it before restarting."
+export NUTRITERM_SYNC_LISTEN="$listen:$sync_port"
+address=127.0.0.1
+args=(--assets "$kit/assets" --key-file "$store/browser.key" --data-dir "$store/diary" --port "$web_port")
+[[ -z ${NUTRITERM_WEB_ORIGIN:-} ]] || args+=(--origin "$NUTRITERM_WEB_ORIGIN")
+[[ $updates == 0 ]] || args+=(--kit "$kit")
+if [[ $listen == 0.0.0.0 ]]; then
+  args+=(--home-network)
+  # A service can start before the network does.
+  address=$("$server" address 2>/dev/null) || address="ADDRESS-OF-THIS-COMPUTER"
+fi
+printf 'Nutriterm @VERSION@  ·  Press Ctrl+C to stop\nData folder  %s\n' "$store"
+printf 'GNU AGPLv3 only  ·  Source and build instructions in LICENSING.md and BUILDING.md\n'
+if [[ $mode != sync ]]; then
+  [[ -e "$store/browser.key" ]] || "$web" keygen "$store/browser.key"
+  printf 'Choose browser key  %s\n' "$store/browser.key"
+fi
+[[ $mode == web ]] || printf 'Sync address  http://%s:%s\n' "$address" "$sync_port"
+if [[ $listen == 0.0.0.0 ]]; then
+  [[ $mode == sync ]] || printf 'Web address  http://%s:%s\n' "$address" "$web_port"
+  echo "Plain HTTP isn’t encrypted. Others on your network could read your diary."
+fi
+if [[ $mode == sync ]]; then
+  exec "$server" serve
+fi
+if [[ $mode == both ]]; then
+  # A first launch creates one device file for this web diary. Replacing a
+  # missing or revoked credential later requires an explicit pair command.
+  devices=$("$server" devices)
+  if [[ ! -e "$store/webhost.setup" && ! -e "$store/webhost.token" ]] &&
+     ! grep -qx webhost <<< "$devices"; then
+    "$server" pair webhost "$store/webhost.token"
+    devices=$("$server" devices)
+  fi
+  touch "$store/webhost.setup"
+  if [[ -f "$store/webhost.token" ]] && grep -qx webhost <<< "$devices"; then
+    printf 'For self-hosted setup  %s\n' "$store/webhost.token"
+  else
+    echo "To create a new web device file, run ./start pair NAME with a fresh name."
+  fi
+  args+=(--sync-server "http://127.0.0.1:$sync_port")
+fi
+
+children=()
+stop() {
+  trap - EXIT INT TERM HUP
+  if (( ${#children[@]} )); then
+    kill -TERM "${children[@]}" 2>/dev/null || true
+    wait || true
+  fi
+}
+trap stop EXIT
+trap 'exit 0' INT TERM HUP
+if [[ $mode == both ]]; then
+  "$server" serve &
+  children+=("$!")
+fi
+"$web" "${args[@]}" &
+children+=("$!")
+status=0
+wait -n || status=$?
+(( status == 75 )) || exit "$status"
+
+# Web found a newer kit, checked it and left it beside this one. Bash keeps
+# reading this copy of the script while the folder around it is replaced.
+stop
+children=()
+trap 'exit 0' INT TERM HUP
+exec 9>&-
+echo "Installing the update. A full backup comes first."
+if "$kit/start" backup; then
+  # Moving the kits is the one moment not to stop.
+  trap '' INT TERM HUP
+  "$web" activate "$kit" || echo "The update wasn't installed. Starting Nutriterm @VERSION@ again." >&2
+  trap - INT TERM HUP
+else
+  echo "The update wasn't installed because the backup failed. Starting Nutriterm @VERSION@ again." >&2
+fi
+exec "$kit/start" "$mode"

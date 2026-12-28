@@ -7,10 +7,27 @@
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 
 use crate::app::App;
+
+/// Reflow whole paragraphs, including on 60-column terminals. Count the
+/// actual rows so the last paragraph can always be scrolled into view.
+pub(super) fn lines(width: u16) -> Vec<Line<'static>> {
+    let mut lines = vec![];
+    for group in crate::legal::LEGAL_PANEL_LINES.split(|s| s.is_empty()) {
+        if !lines.is_empty() {
+            lines.push(Line::default());
+        }
+        lines.extend(
+            super::wrap_words(&group.join(" "), width.into())
+                .into_iter()
+                .map(Line::from),
+        );
+    }
+    lines
+}
 
 pub fn render(f: &mut Frame, app: &App, area: Rect) {
     let width = area.width.clamp(48, 68);
@@ -45,24 +62,11 @@ pub fn render(f: &mut Frame, app: &App, area: Rect) {
         ])
         .split(inner);
 
-    let body_style = Style::default().fg(app.theme.fg);
-    let lines: Vec<Line<'static>> = crate::legal::LEGAL_PANEL_LINES
-        .iter()
-        .map(|s| {
-            Line::from(vec![
-                Span::raw("  "),
-                Span::styled(s.to_string(), body_style),
-            ])
-        })
-        .collect();
-
-    let content_height = chunks[0].height as usize;
-    let max_scroll = lines.len().saturating_sub(content_height) as u16;
-    let scroll = app.legal_scroll.min(max_scroll);
-    let content = Paragraph::new(lines)
-        .scroll((scroll, 0))
-        .wrap(Wrap { trim: false });
-    f.render_widget(content, chunks[0]);
+    let text = chunks[0].inner(ratatui::layout::Margin::new(2, 0));
+    let lines = lines(text.width);
+    let end = (lines.len() as u16).saturating_sub(text.height);
+    let scroll = app.legal_scroll.min(end);
+    f.render_widget(Paragraph::new(lines).scroll((scroll, 0)), text);
 
     let sep = "─".repeat(inner.width as usize);
     f.render_widget(
@@ -90,5 +94,6 @@ pub fn render(f: &mut Frame, app: &App, area: Rect) {
         ),
         Span::styled(": back to Options", Style::default().fg(app.theme.fg_dim)),
     ]);
+    super::popup::hints(app, chunks[2], &footer);
     f.render_widget(Paragraph::new(footer), chunks[2]);
 }

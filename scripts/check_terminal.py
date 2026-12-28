@@ -45,9 +45,13 @@ def exercise(cmd, env, mode):
     try:
         if mode in ("quit", "palette"):
             if mode == "quit":
+                wait_for(master, b"Continue")
+                os.write(master, b"\r")
                 wait_for(master, b"acknowledge")
                 os.write(master, b"\r")
             screen = wait_for(master, b"help")
+            if mode == "quit" and b"catppuccin" not in screen:
+                raise RuntimeError("expected Catppuccin on first launch")
             if mode == "palette":
                 if b"terminal" not in screen or b"38;2;" in screen or b"48;2;" in screen:
                     raise RuntimeError("expected a terminal palette with no RGB escapes")

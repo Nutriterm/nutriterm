@@ -1,0 +1,114 @@
+.options { display: contents; }
+
+@media (max-width: 760px) {
+  .backdrop {
+    position: fixed;
+    z-index: 1; /* Over the date beside it too. */
+    inset: 0;
+    background: color-mix(in srgb, var(--background) 80%, transparent);
+    backdrop-filter: blur(5px);
+    touch-action: none;
+  }
+  .options {
+    position: fixed;
+    z-index: 1;
+    inset: auto max(7px, env(safe-area-inset-right)) calc(env(safe-area-inset-bottom) + 7px) max(7px, env(safe-area-inset-left));
+    display: block;
+    visibility: hidden;
+    max-width: 600px;
+    max-height: calc(100dvh - var(--top) - 14px);
+    margin-inline: auto;
+    padding: 0 17px 17px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    border: 1px solid var(--border);
+    border-radius: var(--sheet-radius);
+    background: var(--sheet, var(--surface));
+  }
+  .options[data-open] {
+    visibility: visible;
+    outline: none;
+    animation: rise .2s ease-out;
+  }
+  .title {
+    padding: 28px 52px 18px 2px;
+    font: 600 19px/1.3 var(--title-font);
+    letter-spacing: var(--title-spacing);
+  }
+  .options > div > button,
+  .options > div > div > button {
+    display: flex;
+    align-items: center;
+    justify-content: start;
+    gap: 12px;
+    width: 100%;
+    height: auto;
+    min-height: 50px;
+    padding: 6px 4px;
+    border: 0;
+    border-top: 1px solid var(--border);
+    border-radius: 0;
+    background: none;
+    font-size: 15px;
+    font-weight: 500;
+    text-align: left;
+  }
+  .options > div > button:hover:enabled,
+  .options > div > div > button:hover { color: var(--accent); background: none; }
+  .options > div > button > svg,
+  .options > div > div > button > svg { flex: none; width: 19px; height: 19px; color: var(--accent); }
+  .options > div > button[data-add-food] {
+    justify-content: center;
+    margin-bottom: 10px;
+    border: 0;
+    border-radius: var(--control-radius);
+    background: var(--accent);
+    color: var(--background);
+    font-weight: 600;
+  }
+  .options > div > button[data-add-food] > svg { color: inherit; }
+  .options > div > button[data-half] {
+    display: inline-flex;
+    justify-content: center;
+    width: calc(50% - 5px);
+    margin-top: 10px;
+    border: 1px solid var(--border);
+    border-radius: var(--control-radius);
+  }
+  .options > div > button[data-half] + button[data-half] { margin-left: 10px; }
+  /* What the day menu holds unfolds under its row. */
+  .options > div > div > button + div {
+    position: static;
+    width: auto;
+    margin: 0 0 8px 31px;
+    padding: 0;
+    border: 0;
+    background: none;
+    box-shadow: none;
+  }
+  .options > div > div > button + div > :first-child { display: none; }
+  .options > div > div > button + div :is(button, a) {
+    display: flex;
+    align-items: center;
+    min-height: 44px;
+    padding: 6px 4px;
+    font-size: 14px;
+    color: var(--foreground);
+  }
+  .more {
+    order: 2;
+    display: grid;
+    place-items: center;
+    flex: none;
+    width: 44px;
+    height: 44px;
+    margin-right: -10px;
+    border-radius: 50%;
+    color: var(--foreground);
+  }
+  .more:hover { color: var(--accent); }
+}
+@keyframes rise { from { opacity: .4; translate: 0 24px; } }
+@media (prefers-reduced-motion: reduce) {
+  .options[data-open] { animation: none; }
+}

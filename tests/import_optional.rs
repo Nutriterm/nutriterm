@@ -128,7 +128,7 @@ fn loseit_extra_files_reported_and_thousands_normalized_in_the_diary() {
 }
 
 #[test]
-fn still_reject_unknown_files_and_ambiguous_quantities_before_replacing() {
+fn still_reject_misspelled_files_and_ambiguous_quantities_before_replacing() {
     let source = ImportSource::Loseit;
     let mut db = Database::open_in_memory().unwrap();
     let good = parse(source, &[("food-logs.csv", FOOD)]);
@@ -137,7 +137,7 @@ fn still_reject_unknown_files_and_ambiguous_quantities_before_replacing() {
     for bad in [
         parse(
             source,
-            &[("food-logs.csv", &changed), ("unrecognized.csv", "x")],
+            &[("food-log.csv", &changed), ("notes.csv", "Date,Body\n")],
         ),
         parse(
             source,

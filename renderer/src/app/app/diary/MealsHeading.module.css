@@ -1,0 +1,52 @@
+/* Only a phone draws any of this. */
+.heading, .tool, .add { display: inline-flex; align-items: center; gap: 6px; min-height: 44px; }
+.heading svg { color: var(--text-dim); }
+.heading:hover { color: var(--accent); }
+.tool {
+  padding: 0 7px;
+  color: var(--accent);
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.tool:last-of-type { margin-right: -5px; }
+.tool[aria-pressed="true"] { text-decoration: underline; text-underline-offset: 4px; }
+
+.title { font: 600 19px/1.3 var(--title-font); letter-spacing: var(--title-spacing); }
+.meals { margin: 14px 0 12px; }
+.meals li {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  min-height: 52px;
+  border-top: 1px solid var(--border);
+}
+.move { display: grid; place-items: center; width: clamp(36px, 11.3vw, 44px); height: 44px; color: var(--text-dim); }
+.move[data-step="-1"] svg { rotate: 180deg; }
+.move:hover:enabled { color: var(--accent); }
+.move:disabled { opacity: .3; }
+.name { flex: 1; min-width: 34%; padding-left: 6px; }
+.meals .name button {
+  max-width: 100%;
+  min-height: 44px;
+  font: 500 15px/1.35 var(--body-font);
+  letter-spacing: normal;
+  text-align: left;
+  text-transform: none;
+  color: var(--foreground);
+  overflow-wrap: anywhere;
+}
+.meals .name > span { flex-wrap: wrap; max-width: 100%; }
+.meals .name input { max-width: 100%; text-transform: none; letter-spacing: normal; }
+.meals li > :is(button, span:last-child > button) { flex: none; min-height: 44px; }
+.meals li > span:last-child > button { width: 40px; font-size: 20px; color: var(--text-dim); }
+.add {
+  justify-content: center;
+  width: 100%;
+  min-height: 48px;
+  border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent);
+  border-radius: var(--control-radius);
+  color: var(--accent);
+  font-weight: 600;
+}
+.add:hover { background: color-mix(in srgb, var(--accent) 9%, transparent); }

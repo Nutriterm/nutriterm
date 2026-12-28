@@ -1,0 +1,231 @@
+/* The food dialogs on a phone. Tailwind classes lay them out on a computer. */
+@media (max-width: 760px) {
+  .field { position: relative; margin-bottom: 4px; }
+  .field input { padding-left: 42px; border-radius: min(14px, calc(var(--control-radius) * 1.4)); }
+  .codeLabel { display: block; margin-bottom: 7px; font-size: 13px; font-weight: 600; }
+  .code { margin-bottom: 14px; }
+  .code > span { display: none; }
+  .code input { padding: 0 14px; font: 16px var(--mono-font); letter-spacing: .04em; }
+  .scan { display: flex; flex-direction: column; gap: 8px; margin-bottom: 8px; }
+  .scan > button { order: 1; }
+  .scan > div { margin: 0; }
+  .scan > div video { max-height: 32vh; border-radius: var(--tile-radius); }
+  .scan > button ~ p { order: 1; }
+  .scan p { font-size: 13px; }
+  .report { min-height: 44px; font-size: 14px; color: var(--accent); }
+
+  .links { display: flex; justify-content: space-between; gap: 4px; margin-bottom: 6px; }
+  .links button {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 44px;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--accent);
+  }
+  .links button:hover { color: var(--foreground); }
+
+  .heading { min-height: 40px; margin: 0 2px; }
+  .heading > span {
+    display: flex;
+    flex: 1;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 10px;
+    font: 600 16px/1.3 var(--title-font);
+    letter-spacing: var(--title-spacing);
+    text-transform: none;
+    color: var(--foreground);
+  }
+  .heading > span > span { margin: 0; font: 400 13px var(--body-font); letter-spacing: 0; color: var(--text-dim); }
+
+  .results { height: auto; max-height: none; min-height: 0; padding: 0; overflow: visible; }
+  .results[data-rows="true"] {
+    border: 1px solid var(--border);
+    border-radius: var(--tile-radius);
+    background: color-mix(in srgb, var(--foreground) 3%, transparent);
+    overflow: clip;
+  }
+  .results section { margin: 0; }
+  .results h3 { padding: 14px 15px 4px; }
+  .results > *, .results section > * { margin: 0; }
+
+  /* A food that is logged often: its name opens it, its amount logs it. */
+  .frequent { gap: 0; padding: 0; border-bottom: 1px solid var(--border); }
+  .frequent:last-child { border: 0; }
+  .frequent > button { min-height: 60px; border-radius: 0; }
+  .frequent > button:first-child { padding: 9px 4px 9px 15px; }
+  .frequent > button:first-child > span:first-child { font-size: 15px; white-space: normal; overflow-wrap: anywhere; }
+  .frequent > button:first-child > span + span { margin-top: 3px; font-size: 13px; white-space: normal; }
+  .frequent > button:first-child > span + span > span { color: inherit; font-family: inherit; }
+  .frequent > button + button {
+    max-width: 46%;
+    min-width: 76px;
+    padding: 6px 14px 6px 10px;
+    border: 0;
+    font-size: 14px;
+    text-align: right;
+    overflow-wrap: anywhere;
+  }
+
+  .food {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 3px 10px;
+    min-height: 60px;
+    padding: 9px 15px;
+    border: 0;
+    border-radius: 0;
+    box-shadow: 0 1px var(--border);
+  }
+  .food > :first-child > :first-child { font-size: 15px; white-space: normal; overflow-wrap: anywhere; }
+  .food > [data-food-macros] { grid-row: 2; font: 13px var(--body-font); }
+  .food > [data-food-macros] > span { width: auto; margin-right: 8px; }
+  .food > :last-child { display: block; grid-column: 2; grid-row: 1 / 3; align-self: center; opacity: 1; font-size: 20px; }
+
+  .label { display: none; }
+  .meals {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(70px, 1fr));
+    gap: 4px;
+    margin-bottom: 15px;
+  }
+  .meals button {
+    --meal-tint: var(--accent);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    min-width: 0;
+    min-height: 60px;
+    padding: 6px 3px;
+    border-color: transparent;
+    border-radius: min(14px, calc(var(--control-radius) * 1.4));
+    background: none;
+    font-size: 12px;
+    line-height: 1.25;
+    overflow-wrap: anywhere;
+    color: var(--text-dim);
+  }
+  :global([data-theme="sakura-glass"]) .meals [data-meal="breakfast"] { --meal-tint: var(--chart-3); }
+  :global([data-theme="sakura-glass"]) .meals [data-meal="lunch"] { --meal-tint: var(--chart-2); }
+  :global([data-theme="sakura-glass"]) .meals [data-meal="snacks"] { --meal-tint: var(--chart-4); }
+  .meals button[aria-pressed="true"] {
+    border-color: color-mix(in srgb, var(--meal-tint) 40%, transparent);
+    background: color-mix(in srgb, var(--meal-tint) 10%, transparent);
+    color: var(--meal-tint);
+    font-weight: 600;
+  }
+
+  .portion {
+    margin-bottom: 13px;
+    padding: 0 15px 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--tile-radius);
+    background: color-mix(in srgb, var(--foreground) 3%, transparent);
+  }
+  .unit, .amount, .energy { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .unit { min-height: 53px; border-bottom: 1px solid var(--border); font-size: 15px; font-weight: 600; }
+  .unit > div { max-width: 60%; }
+  .unit > div > button {
+    min-height: 44px;
+    padding: 0 0 0 12px;
+    border: 0;
+    background: none;
+    font-size: 14px;
+    font-weight: 400;
+    color: var(--accent);
+  }
+  .unit > div > button > :last-child { color: inherit; }
+  .unit [role="listbox"] { left: auto; min-width: min(230px, 70vw); font-weight: 400; }
+  .unit [role="option"] { min-height: 44px; }
+  .amount { padding: 16px 0 6px; }
+  .amount > button {
+    display: grid;
+    flex: none;
+    place-items: center;
+    width: 46px;
+    height: 46px;
+    border: 1px solid color-mix(in srgb, var(--accent) 22%, transparent);
+    border-radius: 50%;
+    background: color-mix(in srgb, var(--accent) 10%, transparent);
+    color: var(--accent);
+  }
+  .amount > span { display: flex; align-items: baseline; justify-content: center; min-width: 0; color: var(--text-dim); }
+  .portion .amount input[data-long] {
+    width: 4.6ch;
+    min-width: 0;
+    min-height: 50px;
+    padding: 0;
+    border: 0;
+    background: none;
+    font: 700 32px var(--mono-font);
+    letter-spacing: -.03em;
+    text-align: center;
+    color: var(--foreground);
+  }
+  .portion .amount input[data-long="true"] { width: 9ch; font-size: 23px; }
+  .energy { min-height: 44px; font-size: 13px; color: var(--text-dim); }
+  .energy button { display: flex; align-items: center; gap: 7px; min-height: 44px; text-align: left; overflow-wrap: anywhere; }
+  .energy button svg { flex: none; color: var(--accent); }
+  .energy strong { margin-left: auto; font-size: 16px; font-weight: 600; white-space: nowrap; color: var(--good); }
+  .macros { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); padding-top: 12px; border-top: 1px solid var(--border); }
+  .macros > span { display: grid; gap: 3px; font-size: 12px; font-weight: 600; }
+  .macros > span + span { padding-left: 13px; border-left: 1px solid var(--border); }
+  .macros > :nth-child(1) { color: var(--chart-2); }
+  .macros > :nth-child(2) { color: var(--chart-3); }
+  .macros > :nth-child(3) { color: var(--chart-4); }
+  :global([data-theme="sakura-glass"]) .macros > :nth-child(2) { color: var(--chart-5); }
+  .macros b { font-size: 15px; font-weight: 600; color: var(--foreground); }
+
+  /* A food that is in the diary already. */
+  .logged { display: grid; align-content: start; gap: 14px; }
+  .logged .meals { margin: 0; }
+  .logged > :first-child > div > span { margin-bottom: 7px; font: 600 13px/1.4 var(--body-font); color: var(--foreground); }
+  .logged > :first-child > div > div > button {
+    min-height: 46px;
+    padding-inline: 12px;
+    border-radius: min(12px, calc(var(--control-radius) * 1.2));
+    border-color: var(--border-field);
+    font-size: 16px;
+  }
+  .logged [role="option"] { min-height: 44px; }
+  .logged:has([role="listbox"]) { padding-bottom: 180px; } /* Room for the list. */
+
+  .breakdown { border-top: 1px solid transparent; }
+  .breakdown > summary {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    min-height: 48px;
+    font-size: 15px;
+    font-weight: 600;
+    list-style: none;
+    cursor: pointer;
+  }
+  .breakdown > summary::-webkit-details-marker { display: none; }
+  .breakdown[open] > summary svg { rotate: 180deg; }
+  .breakdown dl { display: grid; grid-template-columns: minmax(0, 1fr) auto; font-size: 14px; }
+  .breakdown :is(dt, dd) { padding: 8px 0; border-top: 1px solid var(--border); }
+  .breakdown dt { overflow-wrap: anywhere; }
+  .breakdown dd { font: 13px/1.6 var(--mono-font); color: var(--text-dim); }
+
+  /* Quick Add and Create Food are forms, one field under another. */
+  .form :is(label, legend, :global(.uppercase)) {
+    font: 600 13px/1.4 var(--body-font);
+    letter-spacing: 0;
+    text-transform: none;
+    color: var(--foreground);
+  }
+  .hint { padding-bottom: 0; border: 0; }
+  .form p { font-size: 13px; }
+  .form summary { min-height: 44px; display: flex; align-items: center; font-size: 14px; }
+
+  /* Which meal it goes to is chosen on the sheet's own name. */
+  div:has(> .pick) { padding-right: 24px; }
+  .pick { position: absolute; inset: -8px 0; width: 100%; opacity: 0; cursor: pointer; }
+  .pick + svg { position: absolute; right: 0; bottom: 4px; color: var(--text-dim); pointer-events: none; }
+  .pick:focus-visible + svg { outline: 2px solid var(--accent); outline-offset: 3px; }
+}

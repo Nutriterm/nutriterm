@@ -1,0 +1,195 @@
+# Operating Nutriterm
+
+Run these commands in the extracted kit folder with the same regular Linux account. The launcher prints the paths to files you select in the browser. **Never paste a key or device file’s contents into a command or message.**
+
+[Start at boot](#keep-it-running) · [Pair clients](#clients-and-pairing) · [Replace a key](#manage-device-files) · [Back up or restore](#back-up-restore-and-upgrade) · [Upgrade](#upgrade)
+
+## Where Your Data Lives
+
+The launcher creates `~/NutritermServer` with owner-only access. The server operator can read these files. Keep them and their backups private.
+
+| Folder | Contents |
+| --- | --- |
+| `diary` | Web diary, local edits and pairing |
+| `sync` | Latest synced records and device registry |
+
+Each folder can contain changes missing from the other. A [full backup](#full-backup) saves both.
+
+### Change The Folder Or Ports
+
+Keep each installation separate from the desktop and terminal data folders. Use an absolute path with an existing parent. If the folder already exists, it must belong to you with permissions `700`. Set the same variables in **every terminal**.
+
+```sh
+export NUTRITERM_SERVER_HOME="$HOME/SecondNutritermServer"
+export NUTRITERM_WEB_PORT=8275
+export NUTRITERM_PORT=8274
+./start
+```
+
+If a port is busy, choose a free one and open the printed address. Only one launcher can run per folder. To change the Sync port after pairing, disconnect in Settings, restart with the new port and pair again.
+
+## Keep It Running
+
+Closing the terminal stops Nutriterm. To start at boot, create a service for your user. This requires systemd, which Ubuntu, Debian and Fedora use.
+
+1. Stop the launcher. Set any custom folder or port variables in this terminal.
+2. To allow [extra barcodes](docs/self-hosting.md#extra-barcodes-in-web), also run `export NUTRITERM_WEB_BARCODE_DOWNLOADS=1`. To turn downloads back off later, unset it, create the file again and restart the service. For [your home network](docs/self-hosting.md#home-network), run `export NUTRITERM_LISTEN=0.0.0.0` first.
+3. Create and start the service. This writes `~/.config/systemd/user/nutriterm.service`. If that file already exists, save any changes you want to keep first.
+
+   ```sh
+   mkdir -p ~/.config/systemd/user &&
+   ./start service-file > ~/.config/systemd/user/nutriterm.service &&
+   systemctl --user daemon-reload &&
+   systemctl --user enable --now nutriterm &&
+   loginctl enable-linger
+   ```
+
+The last line keeps the service running while you’re signed out. If it answers **Access denied**, run `sudo loginctl enable-linger "$USER"` instead. Leave the extracted kit in place. The service starts Nutriterm from that folder, and updates from the browser keep it.
+
+- **Check** — Run `systemctl --user status nutriterm`.
+- **Move the kit or upgrade by hand** — Run the same block in the new kit folder, then `systemctl --user restart nutriterm`.
+- **Turn it off** — Run `systemctl --user disable --now nutriterm` and delete `~/.config/systemd/user/nutriterm.service`.
+
+## Clients And Pairing
+
+Back up existing diaries before merging them. Start with an empty second diary if possible. Logging the same meal independently creates two entries. Review the proposed changes before applying them. Automatic sync pauses for conflicts and removals. **Disconnect** keeps the local diary.
+
+| Client | How To Connect |
+| --- | --- |
+| App on this computer | Use `http://127.0.0.1:8174` for Sync. |
+| [Your home network](docs/self-hosting.md#home-network) | Start with `./start --home` and use the addresses it prints. On another device, `127.0.0.1` points to that device itself. |
+| [Phone away from home](docs/self-hosting.md#phone) | Use a private HTTPS address for Sync, then [pair in the app](docs/phones.md#first-launch). |
+| [Another computer](docs/self-hosting.md#another-computer) with SSH | Use a tunnel. |
+| Browser | Open Web on this computer, at home or through the SSH tunnel on port 8175. Web must be reachable even in Standalone mode. |
+
+### Pair The Terminal Client
+
+Download the matching terminal app separately. If the desktop already uses the same local diary folder, the terminal shares its pairing. Otherwise, create a fresh device file on this computer.
+
+```sh
+./start pair terminal &&
+nutriterm sync connect --server http://127.0.0.1:8174 --token-file "$HOME/NutritermServer/terminal.token" &&
+nutriterm sync preview
+```
+
+For a custom folder, replace the token path with the one the launcher prints. Check the preview and run the apply command it prints. Use `nutriterm sync now` for later changes.
+
+### What Sync Shares
+
+Sync includes meals, food logs, recipes, custom foods, templates, notes, activities, measurements, targets and profile. Appearance, import history and optional catalogs stay local. Use matching app versions and matching optional foods. A complete snapshot can be up to 32 MiB.
+
+### Serve The Browser Diary Over HTTPS
+
+For an existing HTTPS proxy, set `NUTRITERM_WEB_ORIGIN` to the exact browser address, such as `https://diary.example.org`. Set the source link below before running `./start`. The page then answers only at that address, and updates from the browser are off until you [allow them](#upgrade). Keep the original `Host`, `Origin` and `Authorization` headers in the proxy.
+
+## Source For Remote Users
+
+Keep the matching source archive available alongside this kit. See [Licensing](LICENSING.md) and [Building Nutriterm](BUILDING.md) for details. The [Apache 2.0 license](LICENSE-APACHE) and [notices](NOTICE) for earlier releases are included.
+
+When serving other users, set `NUTRITERM_SOURCE_URL` to a direct HTTPS download of the full source for the running build, including your changes and build scripts. Use a URL without credentials, query parameters or fragments. The web host requires this setting with `NUTRITERM_WEB_ORIGIN` and shows the link on the unlock page. It does not download the source itself. Check that the people using your version can download it free of charge.
+
+The Sync API links to `GET /source.zip`. A paired client can download that server’s source using its existing authorization. This zip covers the sync server only. Use the full source archive for the web companion and launcher.
+
+## Manage Device Files
+
+List paired devices, then create a file for a new device. Replace `kitchen` with a unique name.
+
+```sh
+./start devices
+./start pair kitchen
+```
+
+The launcher creates `kitchen.token` in the data folder. [Transfer the file privately](docs/self-hosting.md#create-a-device-key).
+
+- **Lost device** — Run `./start revoke kitchen` to block future syncs. The device may still have a local copy.
+- **Lost or revoked device file** — Use a fresh name for its replacement. For Web, disconnect the previous pairing before selecting the new file.
+- **Browser unlock key** — Stop the launcher. Move `browser.key` to a private location outside the data folder. Run `./start` and select the new key to unlock the same diary. For a permissions error, check that you own the file and only you can read it.
+
+## Back Up, Restore And Upgrade
+
+### Full Backup
+
+Stop Nutriterm with **Ctrl+C** or `systemctl --user stop nutriterm`. Run the backup command in the kit folder.
+
+```sh
+./start backup
+```
+
+The launcher saves the web diary, unsynced edits, synced copy and keys in a `.tar.gz` file, then compares it with the original. It refuses to run while Nutriterm is open and never replaces a file.
+
+The file goes in your home folder unless you add a path. Keep a private copy on another disk. Restart with `./start` or `systemctl --user start nutriterm`.
+
+### Daily Backups
+
+The web diary and Sync also keep up to five daily backups by themselves. `./start backup 2026-03-06` takes the web diary from that day, or lists the days there are.
+
+To stop them, turn off **Automatic backups** in the web diary’s **Sync settings** and set `NUTRITERM_SYNC_BACKUPS=0` before you start Sync.
+
+### Restore It
+
+Choose an empty data folder. Replace `DATE` with the date and time in your backup filename.
+
+- **On this computer** — Use a new folder and two free ports to open the backup beside your current diary.
+- **On a new computer with no diary** — Skip the three `export` lines. Open [the usual address](http://127.0.0.1:8175) and skip the move below.
+
+```sh
+export NUTRITERM_SERVER_HOME="$HOME/RecoveredNutriterm"
+export NUTRITERM_WEB_PORT=8375
+export NUTRITERM_PORT=8374
+./start restore "$HOME/nutriterm-backup-DATE.tar.gz" &&
+./start
+```
+
+The separate copy opens at [http://127.0.0.1:8375](http://127.0.0.1:8375). Unlock with the same `browser.key` you used before. There’s a copy in the new folder. Check a few days in Standalone before pairing.
+
+If the restore stops early, your backup and original folder stay unchanged. The message names the unfinished folder, which you can delete.
+
+### Use The Restored Copy From Now On
+
+Stop both launches with **Ctrl+C**. For a service, use `systemctl --user stop nutriterm`. Open a **fresh terminal** in the kit folder and adjust any custom paths. These commands keep the previous folder under an unused name and move the restored one to the original path.
+
+```sh
+test -d "$HOME/RecoveredNutriterm" &&
+test ! -e "$HOME/NutritermServer-old" &&
+mv -T "$HOME/NutritermServer" "$HOME/NutritermServer-old" &&
+mv -T "$HOME/RecoveredNutriterm" "$HOME/NutritermServer" &&
+./start
+```
+
+For a service use `systemctl --user start nutriterm` in place of the last line. If a move fails, check both folders before starting Nutriterm. Return to the original address and unlock with `browser.key`. Keep using your original ports.
+
+### Pair After Recovery
+
+The restored copy counts as a new server. **Old device files no longer work.**
+
+1. Pair the web diary with the new `webhost.token`.
+2. [Create a fresh file](#manage-device-files) for each device and pair it again.
+3. Review each first transfer. Unsynced web edits can appear as conflicts. Choose **Keep all from web diary** to keep them. Entries deleted after the backup can come back.
+
+### Synced Records Only
+
+Run `./start backup-sync "$HOME/synced.json"` while Nutriterm is open. It saves only records that reached Sync. It leaves out the web diary, unsynced edits and keys. If nothing has synced, it stops without saving a file.
+
+To recover, select an empty data folder and run `./start restore-sync "$HOME/synced.json"`. Run `./start` and pair the web diary to see the records.
+
+### Upgrade
+
+**From the browser** — Open **Settings → Updates**, check for updates and choose **Download and install**. The server checks the publisher’s signature and tries the new programs before it stops anything. Then it saves a full backup to your home folder, replaces the files in this folder and restarts. Unlock again with the same `browser.key`. A service keeps working, because the folder keeps its name even when that name has an older version in it.
+
+- **When it’s available** — You need the kit you downloaded, in a folder that belongs to the account running it, with nothing else kept inside.
+- **To turn it off** — Set `NUTRITERM_WEB_UPDATES=0` before `./start` or before you create the service file.
+- **With your own web address** — It’s off if you use `NUTRITERM_WEB_ORIGIN`. To allow it, set `NUTRITERM_WEB_UPDATES=1` and use `{version}` in `NUTRITERM_SOURCE_URL` where the version number goes.
+- **To go back** — The version it replaced is in a hidden folder beside this one, named like this folder with a dot in front and `.previous` at the end. Stop Nutriterm, rename that folder and [restore the backup](#restore-it) into an empty data folder.
+
+**From a terminal** — If you used the one-command install, stop Nutriterm and run that command again. It saves a full backup before it replaces `~/nutriterm-server`.
+
+**By hand**
+
+1. Stop the old launcher or service. Extract the new kit beside the old one.
+2. Keep the same data folder selected and run `./start backup` from the **new** kit folder. An earlier kit’s backup command can miss the Standalone web diary and unsynced edits.
+3. Check the full backup. Run `./start`, or follow [Keep It Running](#keep-it-running) from the new folder for a service.
+4. Keep the old kit and backup until you’ve checked the diary.
+
+## Included Software
+
+The launcher uses the original **nutriterm-web** and **nutriterm-sync** executables and the **assets** directory. Run `./start help` or `./nutriterm-web --help` for options. [License](LICENSE), [notices](NOTICE), [credits](CREDITS.md), [Rust components](THIRD_PARTY_NOTICES.md), [Rust licenses](THIRD_PARTY_LICENSES.txt), [Rust copyright](RUST-COPYRIGHT.html), [Go license](GO-LICENSE), [renderer licenses](RENDERER-LICENSES.txt) and font licenses in **assets/fonts** and **assets/media** accompany this package.

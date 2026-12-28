@@ -1,0 +1,128 @@
+.field {
+  display: grid;
+  min-width: 0;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+}
+.field[data-inline] {
+  grid-template-columns: auto minmax(0, 1fr);
+  flex: 1;
+}
+.field .control {
+  display: flex;
+  align-items: stretch;
+  color: var(--foreground);
+  border: 1px solid var(--border-field, var(--border));
+  border-radius: var(--control-radius, 8px);
+  background: var(--background);
+}
+.field .control:focus-within { border-color: var(--accent); }
+.field .control:has([aria-invalid=true]) { border-color: var(--danger); }
+.field .control input {
+  width: 0;
+  min-width: 0;
+  flex: 1;
+  color: inherit;
+  font: 13px/1.3 var(--mono-font);
+  font-variant-numeric: tabular-nums;
+  background: transparent;
+  border: none;
+  outline: none;
+  box-shadow: none;
+  padding: 7px 0 7px 9px;
+}
+.field .control button {
+  display: grid;
+  place-items: center;
+  background: transparent;
+  min-height: 32px;
+  width: 32px;
+  border: 0;
+  color: var(--text-dim);
+  padding: 0;
+}
+.field .control button:hover { color: var(--accent); }
+.calendar {
+  width: min(340px, 100%);
+  max-height: calc(100dvh - 32px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  font-size: 14px;
+  padding: 16px;
+  color: var(--foreground);
+  background: var(--surface);
+  border-radius: var(--panel-radius, 14px);
+}
+.prompt {
+  color: var(--accent);
+  font: 12px var(--mono-font);
+  text-align: center;
+}
+.nav, .actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+}
+.nav { margin: 10px 0 4px; }
+.nav strong { font-weight: 600; text-align: center; }
+.actions { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border); }
+.calendar :is(.nav,.actions,.days) button {
+  display: grid;
+  place-items: center;
+  margin: 0;
+  min-height: 0;
+  padding: 0;
+  font-weight: 500;
+  border: 0;
+  color: var(--foreground);
+  background: transparent;
+  font-size: 13px;
+  cursor: pointer;
+}
+.calendar .nav button {
+  width: 30px;
+  height: 30px;
+  font-size: 18px;
+}
+.calendar .actions button { padding: 7px 10px; }
+.calendar .days button { border-radius: 50%; }
+.calendar .days button[aria-current=date], .calendar .actions button:last-child { color: var(--accent); }
+.calendar button:enabled:hover {
+  color: var(--accent);
+  background: var(--surface-light);
+}
+.calendar .days button[aria-pressed=true] { background: var(--accent); color: var(--background); }
+.calendar button:focus-visible, .field button:focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; }
+.calendar .days button:focus-visible { outline-offset: 0; }
+.calendar button:disabled { opacity: .35; cursor: default; }
+@media (max-height: 470px) {
+  .calendar { width: min(300px, 100%); padding: 10px; }
+  .prompt { display: none; }
+  .calendar .days button { aspect-ratio: auto; min-height: 28px; }
+  .nav, .actions { margin-top: 4px; }
+}
+@media (max-width: 760px) {
+  .field .control button { width: 44px; min-height: 44px; }
+  .field.field .control input {
+    min-height: 44px;
+    padding: 0 0 0 9px;
+    border: 0;
+    border-radius: 0;
+    background: none;
+    font-size: 16px;
+  }
+  .calendar.calendar { padding: 24px 17px 17px; }
+  .prompt {
+    display: flex;
+    align-items: center;
+    min-height: 40px;
+    padding-right: 52px;
+    font: 600 18px var(--title-font);
+    text-align: left;
+    color: inherit;
+  }
+  .calendar .nav button { width: 44px; height: 44px; font-size: 20px; }
+  .calendar .actions button { min-height: 44px; padding-inline: 14px; font-size: 14px; }
+}

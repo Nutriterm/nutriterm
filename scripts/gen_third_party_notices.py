@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Modified for Nutriterm 1.0 from v0.6.1 on 2026-12-20.
 """Generate THIRD_PARTY_NOTICES.md from `cargo metadata`.
 
 Usage:
@@ -22,16 +23,15 @@ def main() -> None:
 
     out = []
     out.append("# Third-Party Notices")
+    out.append("<!-- Modified for Nutriterm 1.0 from v0.6.1 on 2026-12-20. -->")
     out.append("")
     out.append(
-        "This file lists the open source software bundled with or used to build "
-        "nutriterm and the licenses under which it is distributed. It is provided "
-        "to satisfy the attribution requirements of the Apache License 2.0 and the "
-        "licenses of the individual components."
+        "This list covers the Rust dependencies selected for this build. "
+        "Each component keeps its own license."
     )
     out.append("")
     out.append(
-        "Nutriterm itself is licensed under the [Apache License 2.0](LICENSE). The "
+        "The application is licensed under [GNU AGPLv3 only](LICENSE). The "
         "inclusion of a dependency in this list does not imply that the dependency "
         "endorses nutriterm or that nutriterm is affiliated with the dependency's "
         "authors."

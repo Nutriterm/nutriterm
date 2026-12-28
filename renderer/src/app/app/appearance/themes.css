@@ -1,0 +1,538 @@
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url("/fonts/jetbrains-mono-400.woff2") format("woff2");
+  font-weight: 400;
+  font-display: swap;
+}
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url("/fonts/jetbrains-mono-500.woff2") format("woff2");
+  font-weight: 500 600;
+  font-display: swap;
+}
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url("/fonts/jetbrains-mono-700.woff2") format("woff2");
+  font-weight: 700 800;
+  font-display: swap;
+}
+@font-face {
+  font-family: "VT323";
+  src: url("/fonts/vt323.woff2") format("woff2");
+  font-display: swap;
+}
+
+
+/* Only authenticated product views and the miniature theme samples. */
+:is([data-nutriterm], [data-swatch]) {
+  --background: #0c0e10;
+  --foreground: #e4e7ea;
+  --surface: #16191c;
+  /* Panels can show the canvas through them. Floating menus, dialogs and
+     drag previews always use the solid surface so they stay legible. */
+  --panel: var(--surface);
+  --canvas: none;
+  --surface-light: #202529;
+  --border: #30373d;
+  --border-field: #6c7981;
+  --text-dim: #a0aab5;
+  --text-faint: #8c99a5;
+  --accent: #6ac5b1;
+  --label: var(--foreground);
+  --bar: #5fb3a1;
+  --good: #57cf88;
+  --warn: #d9b25f;
+  --danger: #f48682;
+  --chart-1: #5fb3a1;
+  --chart-2: #719ef6;
+  --chart-3: #d9b25f;
+  --chart-4: #ec7974;
+  --chart-5: #bd9bdf;
+  --chart-6: #71c6d8;
+  --tone-rose: #f581b2;
+  --tone-amber: #efb65c;
+  --tone-mint: #78d4aa;
+  --tone-sky: #81cbef;
+  --tone-violet: #c1a1fb;
+  --tile-shadow: 0 1px 2px #0005, 0 8px 20px #0004;
+  --sans: var(--font-geist-sans, system-ui), sans-serif;
+  --mono-font: "JetBrains Mono", ui-monospace, monospace;
+  --pixel: "VT323", var(--mono-font);
+  --serif: Georgia, "Liberation Serif", serif;
+  --body-font: var(--sans);
+  --title-font: var(--body-font);
+  --body-size: 14px;
+  --title-size: 22px;
+  --title-weight: 650;
+  --title-spacing: 0;
+  --dialog-size: 19px;
+  --section-size: 13px;
+  --meal-size: 15px;
+  --stat-size: 18px;
+  --kcal-size: 20px;
+  --card-radius: 8px;
+  --control-radius: 6px;
+  --meter-radius: 10px;
+  --tile-padding: 12px 16px 14px;
+  --gutter: 16px;
+  --entry-line: 1.45rem;
+  --nav-height: 34px;
+  --glow: none;
+  --bleed: none;
+  --prefix: "";
+  --lines: repeating-linear-gradient(transparent 0 2px, rgb(0 0 0 / .22) 2px 3px);
+  --grid: linear-gradient(90deg, currentColor 1px, transparent 1px), linear-gradient(currentColor 1px, transparent 1px);
+  --grain: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+  --pattern: none;
+  --texture-opacity: 0;
+  --pattern-size: auto;
+  color-scheme: dark;
+}
+
+:is([data-nutriterm][data-theme="classic"], [data-swatch="classic"],
+    [data-nutriterm][data-theme="classic-light"], [data-swatch="classic-light"]) {
+  --title-size: 25px;
+  --title-spacing: -.025em;
+  --section-size: 15px;
+}
+:is([data-nutriterm][data-theme="classic"], [data-swatch="classic"]) {
+  --tile-shadow: inset 0 1px #ffffff05, 0 4px 16px #0002;
+  --canvas: radial-gradient(ellipse 70% 310px at top right, #24565329, transparent);
+  --surface-light: #232b30;
+  --border: #333d43;
+  --chart-1: #75cfb6;
+  --chart-2: #84b7ff;
+}
+
+/*! Sakura uses the terminal palette from the Nutriterm demo.
+ * Adapted from https://github.com/OldJobobo/omarchy-sakura-mochi-theme
+ * MIT License
+ *
+ * Copyright (c) 2026 OldJobobo
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ */
+:is([data-nutriterm][data-theme="sakura-crt"], [data-swatch="sakura-crt"]) {
+  --background: #090e0b;
+  --surface: #101813;
+  --surface-light: #172219;
+  --border: #27382b;
+  --border-field: #657e62;
+  --text-dim: #9bae99;
+  --text-faint: #8ea886;
+  --foreground: #d6e8d0;
+  --label: #a7e997;
+  --accent: #f47fad;
+  --good: #9be28f;
+  --bar: #9be28f;
+  --danger: #ff7189;
+  --warn: #e89a36;
+  --chart-1: #f47faa;
+  --chart-2: #9be28f;
+  --chart-3: #82d6e1;
+  --chart-4: #c3a5fb;
+  --chart-5: #efc575;
+  --chart-6: #fa9a81;
+  --lines: repeating-linear-gradient(transparent 0 2px, #00000024 2px 3px);
+  --pattern: var(--lines);
+  --texture-opacity: 1;
+  --body-font: var(--mono-font);
+  --body-size: 13px;
+  --bleed: 0 0 2px rgb(155 226 143 / .2);
+  --prefix: "» ";
+  --tile-shadow: 0 1px 2px #0008, 0 8px 22px #0006;
+  --card-radius: 7px;
+}
+
+:is([data-nutriterm][data-theme="sakura-glass"], [data-swatch="sakura-glass"]) {
+  --background: #100f1a;
+  --surface: #211c2a;
+  --surface-light: #342b40;
+  --panel: linear-gradient(135deg, #292335cf, #181624d9);
+  --border: #514358;
+  --border-field: #94849b;
+  --foreground: #fcf0f6;
+  --text-dim: #cebfcf;
+  --text-faint: #b7a7bd;
+  --label: #ffc4df;
+  --accent: #ff99c3;
+  --good: #91e5bf;
+  --bar: #91e5bf;
+  --danger: #ff968c;
+  --warn: #f3c281;
+  --chart-1: #ff99c3;
+  --chart-2: #91e5bf;
+  --chart-3: #f3c281;
+  --chart-4: #bda7ff;
+  --chart-5: #91d7fa;
+  --chart-6: #ff968c;
+  --body-font: var(--mono-font);
+  --body-size: 13px;
+  --title-font: var(--sans);
+  --title-weight: 600;
+  --title-spacing: -.015em;
+  --title-size: 26px;
+  --section-size: 16px;
+  --meal-size: 17px;
+  --card-radius: 15px;
+  --control-radius: 9px;
+  --tile-shadow: inset 0 1px #fff1, 0 6px 22px #09071747;
+  --canvas:
+    var(--petals, none) top right / min(45vw, 420px) auto no-repeat,
+    radial-gradient(ellipse 38% 370px at 86% 2%, #a33f736b, transparent),
+    radial-gradient(ellipse 50% 500px at 10% 610px, #28887950, transparent),
+    radial-gradient(ellipse 50% 460px at 80% 95%, #744da644, transparent);
+}
+
+/* The petals sit behind the panels. No backdrop filter or full-screen
+   blend layer is needed when scrolling the diary. */
+[data-nutriterm][data-theme="sakura-glass"][data-texture="auto"] {
+  --petals: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 400 200' fill='%23ff9ac6' fill-opacity='.27'%3E%3Cdefs%3E%3Cpath id='p' d='M0 0Q-20-12-7-24L0-19 6-24Q19-11 0 0'/%3E%3Cg id='b'%3E%3Cuse href='%23p'/%3E%3Cuse href='%23p' transform='rotate(72)'/%3E%3Cuse href='%23p' transform='rotate(144)'/%3E%3Cuse href='%23p' transform='rotate(216)'/%3E%3Cuse href='%23p' transform='rotate(288)'/%3E%3Ccircle r='3' fill='%23ffdfab'/%3E%3C/g%3E%3C/defs%3E%3Cuse href='%23b' transform='translate(258 22) rotate(-19) scale(.85)'/%3E%3Cuse href='%23b' transform='translate(299 47) rotate(26) scale(.52)'/%3E%3Cuse href='%23b' transform='translate(376 102) rotate(4) scale(1.5)'/%3E%3Cuse href='%23p' transform='translate(198 48) rotate(55) scale(.48)'/%3E%3Cuse href='%23p' transform='translate(65 37) rotate(-81) scale(.38)'/%3E%3Cuse href='%23p' transform='translate(115 113) rotate(38) scale(.52)'/%3E%3C/svg%3E");
+}
+
+/* Use darker accents on light backgrounds, including custom color choices. */
+:is([data-nutriterm][data-theme="paper"], [data-swatch="paper"],
+    [data-nutriterm][data-theme="citrus"], [data-swatch="citrus"],
+    [data-nutriterm][data-theme="classic-light"], [data-swatch="classic-light"]) {
+  color-scheme: light;
+  --tone-rose: #a72958;
+  --tone-amber: #8c540a;
+  --tone-mint: #176749;
+  --tone-sky: #1f5f8f;
+  --tone-violet: #654197;
+  --lines: repeating-linear-gradient(transparent 0 2px, #0000000f 2px 3px);
+}
+
+:is([data-nutriterm][data-theme="classic-light"], [data-swatch="classic-light"]) {
+  --background: #edf2f5;
+  --surface: #ffffff;
+  --surface-light: #e6eef0;
+  --border: #ccd9df;
+  --border-field: #788c97;
+  --foreground: #172933;
+  --text-dim: #4c626e;
+  --text-faint: #546775;
+  --accent: #08665d;
+  --bar: #08665d;
+  --good: #176844;
+  --warn: #8f590a;
+  --danger: #af4039;
+  --chart-1: #08665d;
+  --chart-2: #305ba4;
+  --chart-3: #8f590a;
+  --chart-4: #af4039;
+  --chart-5: #744899;
+  --chart-6: #14667a;
+  --tile-shadow: 0 1px 2px #102f3d06, 0 4px 16px #102f3d08;
+  --canvas: radial-gradient(ellipse 70% 310px at top right, #c5e6e875, transparent);
+}
+
+:is([data-nutriterm][data-theme="paper"], [data-swatch="paper"]) {
+  --background: #f3f0e6;
+  --surface: #fffdf5;
+  --surface-light: #ebe6d7;
+  --foreground: #26352e;
+  --border: #d2cfbc;
+  --border-field: #827e6f;
+  --text-dim: #525f54;
+  --text-faint: #626758;
+  --label: #183f35;
+  --accent: #9f3d1c;
+  --good: #226746;
+  --bar: #275e4a;
+  --danger: #af2239;
+  --warn: #8e5407;
+  --chart-1: #28654c;
+  --chart-2: #ac4728;
+  --chart-3: #83630d;
+  --chart-4: #365f8b;
+  --chart-5: #804477;
+  --chart-6: #116a71;
+  --title-font: var(--serif);
+  --title-size: 29px;
+  --section-size: 18px;
+  --meal-size: 20px;
+  --kcal-size: 23px;
+  --tile-shadow: 0 2px 0 #dcd8c9, 0 8px 24px #3c332408;
+  --title-spacing: -.025em;
+  --canvas: linear-gradient(90deg, #8e6c4309, transparent 32%);
+  --card-radius: 3px;
+  --control-radius: 3px;
+  --meter-radius: 0;
+  --pattern: var(--grain);
+  --texture-opacity: .04;
+  --gutter: 20px;
+  --entry-line: 1.65rem;
+}
+
+:is([data-nutriterm][data-theme="citrus"], [data-swatch="citrus"]) {
+  --background: #fff8ec;
+  --surface: #ffffff;
+  --surface-light: #ffedd4;
+  --foreground: #242d2c;
+  --border: #eadbc6;
+  --border-field: #8e7d68;
+  --text-dim: #5f5549;
+  --text-faint: #706252;
+  --label: #173e37;
+  --accent: #a13d0a;
+  --good: #116342;
+  --bar: #147058;
+  --danger: #ae2140;
+  --warn: #804f00;
+  --chart-1: #aa4208;
+  --chart-2: #00705c;
+  --chart-3: #825700;
+  --chart-4: #a82d58;
+  --chart-5: #225c9a;
+  --chart-6: #7147a4;
+  --title-size: 27px;
+  --title-weight: 750;
+  --title-spacing: -.025em;
+  --section-size: 16px;
+  --meal-size: 18px;
+  --kcal-size: 22px;
+  --tile-shadow: 0 2px 0 #7441120a, 0 5px 18px #7441120a;
+  --card-radius: 20px;
+  --control-radius: 12px;
+  --nav-height: 38px;
+  --tile-padding: 15px 18px;
+  --gutter: 18px;
+  --entry-line: 1.55rem;
+  --canvas: radial-gradient(ellipse 70% 450px at 14% 0, #ffcd754a, transparent), radial-gradient(ellipse 52% 420px at top right, #aad69442, transparent);
+}
+
+:is([data-nutriterm][data-theme="ember"], [data-swatch="ember"]) {
+  --background: #15110f;
+  --surface: #211b18;
+  --surface-light: #312720;
+  --foreground: #f7ece1;
+  --border: #46372d;
+  --border-field: #947966;
+  --text-dim: #cbbbad;
+  --text-faint: #af9d8e;
+  --label: #ffe3bf;
+  --accent: #ffae73;
+  --bar: #ffae73;
+  --good: #a4d9ac;
+  --warn: #e6cb76;
+  --danger: #ff8c9f;
+  --chart-1: #ffae73;
+  --chart-2: #a4d9ac;
+  --chart-3: #8bd3e9;
+  --chart-4: #ff8c9f;
+  --chart-5: #e6cb76;
+  --chart-6: #c8b6fc;
+  --title-font: var(--mono-font);
+  --title-weight: 600;
+  --title-size: 24px;
+  --title-spacing: -.04em;
+  --section-size: 15px;
+  --card-radius: 12px;
+  --control-radius: 7px;
+  --meter-radius: 2px;
+  --nav-height: 38px;
+  --tile-shadow: inset 0 1px #ffe0bf07, 0 4px 14px #0f09053d;
+  --panel: linear-gradient(150deg,#28201b,#201a17 65%);
+  --canvas: radial-gradient(ellipse 72% 430px at top right, #ae601f40, transparent);
+}
+:is([data-nutriterm][data-theme="ember"][data-texture="auto"], [data-swatch="ember"]) {
+  --canvas: radial-gradient(circle, #e3ae7917 .8px, transparent 1px) 0 0 / 16px 16px,
+    radial-gradient(ellipse 72% 430px at top right, #ae601f40, transparent);
+}
+
+:is([data-nutriterm][data-theme="iris"], [data-swatch="iris"]) {
+  --background: #121225;
+  --surface: #201e38;
+  --surface-light: #2c2948;
+  --border: #413d60;
+  --border-field: #8581ab;
+  --foreground: #f2efff;
+  --text-dim: #bdb9d9;
+  --text-faint: #a9a3c7;
+  --label: #ece6ff;
+  --accent: #b9a4ff;
+  --bar: #67dece;
+  --good: #67dece;
+  --warn: #f9c581;
+  --danger: #ff96ac;
+  --chart-1: #b9a4ff;
+  --chart-2: #67dece;
+  --chart-3: #f9c581;
+  --chart-4: #8bc8ff;
+  --chart-5: #f4a4d4;
+  --chart-6: #b8de82;
+  --font-geist-sans: Inter, system-ui;
+  --title-size: 27px;
+  --title-weight: 600;
+  --title-spacing: -.025em;
+  --section-size: 16px;
+  --meal-size: 17px;
+  --card-radius: 18px;
+  --control-radius: 12px;
+  --nav-height: 38px;
+  --tile-shadow: inset 0 1px #ebe6ff08, 0 6px 16px #0b09252e;
+  --canvas: radial-gradient(ellipse 65% 430px at top right, #7664ef33, transparent);
+}
+
+/* Type, geometry and effects can be chosen independently of the palette. */
+:is([data-theme^="sakura-crt"][data-type="auto"], [data-swatch^="sakura-crt"], [data-nutriterm][data-type="pixel"]) {
+  --title-font: var(--pixel);
+  --title-weight: 400;
+  --title-size: 32px;
+  --dialog-size: 24px;
+  --section-size: 22px;
+  --meal-size: 22px;
+  --stat-size: 24px;
+  --kcal-size: 30px;
+  --title-spacing: 1px;
+  --glow: 0 0 1px color-mix(in srgb, var(--label) 55%, transparent), 0 0 5px color-mix(in srgb, var(--label) 20%, transparent);
+}
+[data-nutriterm][data-type="pixel"] { --body-font: var(--mono-font); --body-size: 13px; }
+[data-nutriterm][data-type="serif"] {
+  --body-font: var(--sans);
+  --title-font: var(--serif);
+  --title-size: 27px;
+  --meal-size: 20px;
+  --section-size: 17px;
+}
+[data-nutriterm]:is([data-type="mono"], [data-type="sans"]) {
+  --title-font: var(--body-font);
+  --title-size: 22px;
+  --meal-size: 15px;
+  --section-size: 14px;
+}
+[data-nutriterm][data-type="mono"] { --body-font: var(--mono-font); --body-size: 13px; }
+[data-nutriterm][data-type="sans"] { --body-font: var(--sans); --body-size: 14px; }
+[data-nutriterm][data-corners="square"] { --card-radius: 0px; --control-radius: 0px; --meter-radius: 0px; }
+[data-nutriterm][data-corners="soft"] { --card-radius: 18px; --control-radius: 11px; --meter-radius: 10px; }
+[data-nutriterm][data-density="compact"] {
+  --nav-height: 30px;
+  --tile-padding: 8px 11px 10px;
+  --gutter: 9px;
+  --entry-line: 1.25rem;
+  --row-padding: 2px;
+}
+[data-nutriterm][data-density="relaxed"] {
+  --nav-height: 42px;
+  --tile-padding: 18px;
+  --gutter: 22px;
+  --entry-line: 1.8rem;
+  --row-padding: 7px;
+}
+[data-nutriterm][data-texture="off"] { --pattern: none; --bleed: none; --glow: none; --texture-opacity: 0; }
+[data-nutriterm][data-texture="grain"] { --pattern: var(--grain); --texture-opacity: .05; --pattern-size: auto; }
+[data-nutriterm][data-texture="lines"] { --pattern: var(--lines); --texture-opacity: 1; --pattern-size: auto; }
+[data-nutriterm][data-texture="grid"] { --pattern: var(--grid); --texture-opacity: .045; --pattern-size: 20px 20px; }
+[data-nutriterm][data-accent="rose"] { --accent: var(--tone-rose); }
+[data-nutriterm][data-accent="amber"] { --accent: var(--tone-amber); }
+[data-nutriterm][data-accent="mint"] { --accent: var(--tone-mint); }
+[data-nutriterm][data-accent="sky"] { --accent: var(--tone-sky); }
+[data-nutriterm][data-accent="violet"] { --accent: var(--tone-violet); }
+[data-nutriterm]:not([data-accent="auto"]) {
+  --bar: var(--accent);
+  --label: var(--accent);
+  --chart-1: var(--accent);
+}
+[data-nutriterm][data-theme^="sakura-crt"] { --active-nav: var(--label); }
+
+[data-nutriterm] {
+  --accent-dim: var(--accent);
+  --color-red-300: var(--danger);
+  --color-red-400: var(--danger);
+  --color-red-500: var(--danger);
+  --color-amber-200: var(--warn);
+  --color-yellow-200: var(--warn);
+  --color-yellow-300: var(--warn);
+  --color-green-400: var(--good);
+  --font-geist-mono: var(--mono-font);
+  --radius-md: var(--control-radius);
+  --radius-lg: var(--card-radius);
+  --radius-xl: var(--card-radius);
+  text-shadow: var(--bleed);
+  accent-color: var(--accent);
+  scrollbar-color: var(--border-field) var(--background);
+}
+[data-nutriterm]::after {
+  content: "";
+  pointer-events: none;
+  position: fixed;
+  inset: 0;
+  z-index: 900;
+  background-image: var(--pattern);
+  background-size: var(--pattern-size);
+  opacity: var(--texture-opacity);
+}
+[data-nutriterm] :is(button, a, input, select, textarea):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+[data-nutriterm] :is(button:enabled, select) { cursor: pointer; }
+[data-nutriterm] [data-meter], [data-nutriterm] [data-meter] > :first-child { border-radius: var(--meter-radius); }
+[data-nutriterm][data-theme="sakura-glass"] [data-meter] > :first-child {
+  background-image: linear-gradient(90deg, #ffffff38, transparent);
+}
+[data-nutriterm] main :is(section, div).rounded-xl.border { box-shadow: var(--tile-shadow); }
+[data-nutriterm] main :is(section, div).rounded-xl.bg-surface\/30 { background: var(--panel); }
+[data-nutriterm] main h2:not(.sr-only) {
+  font-family: var(--title-font);
+  font-size: var(--section-size);
+  font-weight: var(--title-weight);
+  line-height: 1.18;
+  letter-spacing: var(--title-spacing);
+  text-transform: none;
+  text-shadow: var(--glow);
+  color: var(--label);
+}
+[data-nutriterm] main [role="dialog"] h2 { font-size: var(--dialog-size); }
+[data-nutriterm] main :is(h2:not(.sr-only):not(:has(> button)), h3.uppercase)::before { content: var(--prefix); color: var(--accent); }
+[data-nutriterm] main h3.uppercase { font-family: var(--mono-font); }
+[data-nutriterm][data-theme^="sakura-crt"] main :is(h3.uppercase, .font-mono.uppercase) { text-transform: none; }
+:where([data-nutriterm][data-theme^="sakura-crt"]) main .text-sm { font-size: 13px; }
+[data-nutriterm] main button.bg-red-500.text-white { color: var(--background); }
+[data-nutriterm][data-theme^="sakura-crt"] main button.bg-accent:not(:disabled) {
+  box-shadow: inset 0 0 0 1px var(--accent);
+  background: color-mix(in srgb, var(--accent) 10%, var(--surface));
+  color: var(--accent);
+}
+[data-nutriterm][data-theme^="sakura-crt"] main button.bg-accent:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 20%, var(--surface));
+}
+[data-nutriterm] main [role="dialog"] { border-radius: var(--card-radius); }
+[data-nutriterm] main :is(input:not([type=checkbox],[type=radio]),select,textarea).border { border-radius: var(--control-radius); }
+[data-nutriterm] [data-nutrient-tile] button[aria-expanded] {
+  padding-block: var(--row-padding, 3px);
+}
+[data-nutriterm] main [data-nutrient-tile] button[aria-expanded]:hover { color: var(--label); }
+body:has([data-nutriterm]) { background: var(--app-edge, #0c0e10); }
+body:has([data-nutriterm][data-theme="sakura-glass"]) { --app-edge: #100f1a; }
+body:has([data-nutriterm][data-theme^="sakura-crt"]) { --app-edge: #0a0e0b; }
+body:has([data-nutriterm][data-theme="paper"]) { --app-edge: #f3f0e6; }
+body:has([data-nutriterm][data-theme="citrus"]) { --app-edge: #fff8ec; }
+body:has([data-nutriterm][data-theme="ember"]) { --app-edge: #15110f; }
+body:has([data-nutriterm][data-theme="classic-light"]) { --app-edge: #edf2f5; }
+body:has([data-nutriterm][data-theme="iris"]) { --app-edge: #121225; }
+body:has([data-nutriterm] dialog[open]) { overflow: hidden; }
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active) {
+  [data-nutriterm][data-theme][data-texture] { --panel: var(--surface); --canvas: none; }
+}
+@media (prefers-contrast: more), (forced-colors: active) {
+  [data-nutriterm]::after { display: none; }
+  [data-nutriterm] { --glow: none; --bleed: none; }
+}

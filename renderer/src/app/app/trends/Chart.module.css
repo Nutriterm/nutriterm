@@ -1,0 +1,116 @@
+.card {
+  --grid-dash: 3 3;
+  --bar-opacity: 0.85;
+  --trace-width: 2px;
+  --heading-size: 14px;
+  --heading-tracking: 0.04em;
+  --heading-transform: uppercase;
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--card-radius);
+  background: var(--panel);
+  box-shadow: var(--tile-shadow);
+  font-variant-numeric: tabular-nums;
+}
+
+.heading {
+  font: 500 var(--heading-size)/1.1 var(--title-font);
+  letter-spacing: var(--heading-tracking);
+  text-transform: var(--heading-transform);
+  min-height: 22px;
+}
+
+.heading small {
+  font: 12px var(--mono-font);
+  letter-spacing: 0;
+  color: var(--text-dim);
+}
+
+.picker {
+  background-color: var(--surface);
+  box-shadow: var(--tile-shadow);
+  border: 1px solid var(--border);
+  border-radius: var(--card-radius);
+}
+.picker :is(button, input) { border-radius: var(--control-radius); }
+.picker button {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  overflow-wrap: anywhere;
+}
+.swatch {
+  flex: none;
+  height: 0.65em;
+  width: 0.65em;
+  border-radius: var(--control-radius);
+}
+.picker button[aria-pressed=true] { background-color: var(--surface-light); }
+.picker button:hover { color: var(--accent); }
+
+.range {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  row-gap: 4px;
+  font: 12px/1.4 var(--body-font);
+}
+.range button {
+  border: 1px solid var(--border);
+  color: var(--text-dim);
+  margin-right: -1px;
+  padding: 6px 10px;
+}
+.range button:first-child { border-radius: var(--control-radius) 0 0 var(--control-radius); }
+.range button:last-child { border-radius: 0 var(--control-radius) var(--control-radius) 0; }
+.range button[aria-pressed=true], .range button:hover {
+  color: var(--accent);
+  background: var(--surface-light);
+}
+.range button[aria-pressed=true] { box-shadow: inset 0 -2px var(--accent); }
+.range button:disabled { opacity: 0.55; }
+.profileRange { font-size: 11px; margin-bottom: 12px; }
+.profileRange button { padding: 5px 8px; }
+
+:global([data-theme^="sakura-crt"]) .card {
+  --grid-dash: 1 3;
+  --bar-opacity: 0.76;
+  --trace-width: 1.5px;
+  --heading-size: 21px;
+  --heading-transform: none;
+}
+:global([data-theme^="sakura-crt"]) .heading {
+  text-shadow: 0 0 4px color-mix(in srgb, currentColor 30%, transparent);
+  font-weight: 400;
+}
+:global([data-theme^="sakura-crt"]) .range button[aria-pressed=true] {
+  box-shadow: none;
+  border-color: var(--accent);
+  position: relative;
+}
+:global([data-theme="sakura-glass"]) .card {
+  --grid-dash: 1 4;
+  --heading-size: 16px;
+  --heading-transform: none;
+  --heading-tracking: 0;
+}
+:global([data-theme="paper"]) .card {
+  --grid-dash: none;
+  --heading-size: 17px;
+  --heading-transform: none;
+  --heading-tracking: 0;
+}
+:global([data-theme="citrus"]) .card {
+  --grid-dash: none;
+  --bar-opacity: .92;
+  --trace-width: 2.5px;
+  --heading-size: 16px;
+  --heading-transform: none;
+  --heading-tracking: -.015em;
+}
+:global([data-theme="ember"]) .card {
+  --grid-dash: 2 4;
+  --bar-opacity: .8;
+  --trace-width: 1.75px;
+  --heading-tracking: .05em;
+}

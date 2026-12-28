@@ -50,14 +50,11 @@ pub fn render(f: &mut Frame, app: &App, area: Rect) {
             .split(area)
     };
 
-    let profile = app.db.get_profile().unwrap_or_default();
+    let profile = app.drawn(app.db.get_profile());
     let sex = profile.sex.as_deref().unwrap_or("male");
     let age = profile.age.unwrap_or(30);
 
-    let report = app
-        .db
-        .nutrient_report(app.selected_date)
-        .unwrap_or_default();
+    let report = app.drawn(app.db.nutrient_report(app.selected_date));
     let scroll = app
         .dashboard_scroll
         .min(scroll_limit(area.width, f.area().height));
@@ -126,6 +123,7 @@ fn render_left_panel(
         FAT_BREAKDOWN,
         report,
         &targets,
+        cal_target,
         sex,
         age,
         w,
@@ -139,6 +137,7 @@ fn render_left_panel(
         CARB_BREAKDOWN,
         report,
         &targets,
+        cal_target,
         sex,
         age,
         w,
@@ -152,6 +151,7 @@ fn render_left_panel(
         ESSENTIAL_AMINO_ACIDS,
         report,
         &targets,
+        cal_target,
         sex,
         age,
         w,
@@ -165,6 +165,7 @@ fn render_left_panel(
         OTHER_AMINO_ACIDS,
         report,
         &targets,
+        cal_target,
         sex,
         age,
         w,
@@ -208,6 +209,7 @@ fn render_right_panel(
         VITAMIN_NUTRIENTS,
         report,
         &targets,
+        None,
         sex,
         age,
         w,
@@ -221,6 +223,7 @@ fn render_right_panel(
         EXTRA_VITAMINS,
         report,
         &targets,
+        None,
         sex,
         age,
         w,
@@ -234,6 +237,7 @@ fn render_right_panel(
         MINERAL_NUTRIENTS,
         report,
         &targets,
+        None,
         sex,
         age,
         w,
@@ -247,6 +251,7 @@ fn render_right_panel(
         OTHER_NUTRIENTS,
         report,
         &targets,
+        None,
         sex,
         age,
         w,
@@ -304,6 +309,7 @@ fn add_section(
     entries: &[NutrientEntry],
     report: &crate::db::NutrientReport,
     targets: &crate::app::NutrientTargets,
+    budget: Option<f64>,
     sex: &str,
     age: u32,
     width: usize,
@@ -323,7 +329,7 @@ fn add_section(
         report,
     };
     for &(nid, name) in entries {
-        lines.push(bars.target(nid, name, targets.effective(nid, sex, age)));
+        lines.push(bars.target(nid, name, targets.effective_on(nid, sex, age, budget)));
     }
     lines.push(Line::from(""));
 }

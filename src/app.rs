@@ -1,7 +1,8 @@
+// Modified for Nutriterm 1.0 from v0.6.1 on 2026-12-20.
 use std::io;
 use std::time::Instant;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::{Datelike, Local, NaiveDate};
 use crossterm::event::{
     self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
@@ -13,12 +14,23 @@ use ratatui::Terminal;
 use unicode_width::UnicodeWidthStr;
 
 use crate::config::Config;
-use crate::db::Database;
-use crate::food::{ClipboardEntry, DiaryEntry, FoodPortion, MacroSummary};
+use crate::db::{can_retry, ActivityEntry, ChangedElsewhere, Database, UserProfile};
+use crate::food::{per_serving, ClipboardEntry, DiaryEntry, FoodPortion, MacroSummary};
+use crate::numbers::{self, Limit, NumberError};
 use crate::nutrition;
 use crate::search::{FoodSearch, SearchResult};
 use crate::theme::{Theme, PRESET_NAMES};
-use crate::ui;
+use crate::ui::{self, popup::Hit};
+
+pub(crate) mod online;
+pub(crate) mod packaged;
+pub(crate) mod quick_log;
+mod search_thread;
+mod self_install;
+pub(crate) mod sync_panel;
+pub(crate) mod updates;
+
+use online::Row;
 
 #[derive(Default)]
 struct GoalEdit {
@@ -52,35 +64,32 @@ impl View {
 ///
 /// `7` / `7.5` are decimal hours, the original format. `7:30` is hours
 /// and minutes, which is how anyone actually describes a night's sleep.
-/// Returns `None` for anything unparseable, out of the 0–24 h range, or
-/// with minutes ≥ 60 — the caller shows a hint rather than silently
-/// logging a wrong number, which the old code did by dropping the value
-/// on the floor.
-pub fn parse_sleep_input(raw: &str) -> Option<f64> {
-    let s = raw.trim();
-    if s.is_empty() {
-        return None;
-    }
-
-    let hours = match s.split_once(':') {
+/// Fails for anything unparseable, out of the 0–24 h range, or with
+/// minutes ≥ 60 — the caller shows a hint rather than silently logging a
+/// wrong number, which the old code did by dropping the value on the
+/// floor.
+pub fn parse_sleep_input(raw: &str) -> Result<f64, String> {
+    let hours = match raw.trim().split_once(':') {
         Some((h, m)) => {
             // "7:" is a half-typed entry, not 7 hours — reject it rather
             // than guessing. Minutes must be plain digits so ":3.5"
             // can't sneak a second decimal point in.
-            if m.is_empty() || !m.chars().all(|c| c.is_ascii_digit()) {
-                return None;
-            }
-            let h: f64 = if h.is_empty() { 0.0 } else { h.parse().ok()? };
-            let mins: f64 = m.parse().ok()?;
-            if mins >= 60.0 {
-                return None;
-            }
-            h + mins / 60.0
+            let whole = |digits: &str| -> Option<f64> {
+                let plain = digits.bytes().all(|b| b.is_ascii_digit());
+                plain.then(|| digits.parse().ok()).flatten()
+            };
+            let hours = if h.is_empty() { Some(0.0) } else { whole(h) };
+            let minutes = whole(m).filter(|minutes| *minutes < 60.0);
+            hours.zip(minutes).map(|(h, m)| h + m / 60.0)
         }
-        None => s.parse().ok()?,
+        None => match numbers::parse(raw) {
+            Err(error @ NumberError::Ambiguous { .. }) => return Err(error.to_string()),
+            hours => hours.ok(),
+        },
     };
-
-    (hours > 0.0 && hours <= 24.0).then_some(hours)
+    hours
+        .filter(|hours| numbers::SLEEP_HOURS.contains(*hours))
+        .ok_or_else(|| "Enter sleep as 7.5 or 7:30 (up to 24h)".into())
 }
 
 /// Render hours as `7h 30m`, dropping the minutes when it lands on the
@@ -100,9 +109,11 @@ pub fn format_sleep_hm(hours: f64) -> String {
 pub enum InputMode {
     Normal,
     Search,
+    /// Recent foods with their last serving. Enter or a digit logs one.
+    Repeat,
+    /// A number of kcal for the current meal, with no food behind it.
+    QuickCalories,
     ConfirmServing,
-    EditServing,
-    SelectMeal,
     WeightInput,
     BodyFatInput,
     CreateFood,
@@ -110,7 +121,6 @@ pub enum InputMode {
     RenameMeal,
     AddMealInput,
     Moving,
-    WaterInput,
     SleepInput,
     NoteInput,
     CalendarPicker,
@@ -148,6 +158,10 @@ pub enum InputMode {
     CalendarMonthPicker,
     CalendarYearPicker,
     Options,
+    /// The latest release's address, opened from Options. Enter hands it to
+    /// the browser; nothing here goes online by itself.
+    Updates,
+    Sync,
     NutrientTargets,
     NutrientTargetEdit,
     /// Single-popup ad-hoc activity input form (Name / Burned / Include).
@@ -160,15 +174,28 @@ pub enum InputMode {
     /// Long-form legal disclaimer panel, opened from Options → Legal.
     /// Scrollable read-only overlay; Esc returns to the Options menu.
     Legal,
-    /// First-launch disclaimer overlay. Modal — the user must press
-    /// Enter (or Ctrl+C to quit) before the rest of the TUI is
-    /// reachable. Acknowledgement is persisted under
-    /// [`crate::legal::ACK_SETTING_KEY`] so it only shows once per
-    /// data directory.
+    /// Text for a problem report, opened from Options.
+    Details,
+    /// Only the second step can persist ACK_SETTING_KEY.
+    FirstRunStorage,
     FirstRunDisclaimer,
+    FirstRunDetails,
+}
+
+impl InputMode {
+    pub(crate) fn first_run(self) -> bool {
+        matches!(
+            self,
+            Self::FirstRunStorage | Self::FirstRunDisclaimer | Self::FirstRunDetails
+        )
+    }
 }
 
 pub const SEARCH_DEBOUNCE_MS: u64 = 100;
+/// How many foods to rank for the diary's search box and for a recipe's.
+const DIARY_CANDIDATES: usize = 50;
+const RECIPE_CANDIDATES: usize = 200;
+const MULTIPLE_LABELS: &str = "Several labels match this barcode. Choose one and press Enter.";
 /// One Trends chart's data: a value per day.
 pub type TrendSeries = Vec<(NaiveDate, f64)>;
 
@@ -191,12 +218,34 @@ pub struct NutrientTargets {
 }
 
 impl NutrientTargets {
+    /// The goals as they are saved now.
+    pub fn read(db: &Database) -> Result<Self> {
+        let rows = db.all_custom_targets()?;
+        Ok(Self {
+            stamp: None,
+            values: rows
+                .into_iter()
+                .map(|(id, rda, ul)| (id, (rda, ul)))
+                .collect(),
+        })
+    }
+
     pub fn is_custom(&self, id: i64) -> bool {
         self.values.contains_key(&id)
     }
 
     pub fn effective(&self, id: i64, sex: &str, age: u32) -> Option<nutrition::RdaTarget> {
-        nutrition::effective_rda_with(id, sex, age, self.values.get(&id).copied())
+        self.effective_on(id, sex, age, None)
+    }
+
+    pub fn effective_on(
+        &self,
+        id: i64,
+        sex: &str,
+        age: u32,
+        budget: Option<f64>,
+    ) -> Option<nutrition::RdaTarget> {
+        nutrition::target_for_day(id, sex, age, budget, self.values.get(&id).copied())
     }
 
     /// Resolve the active goal. The target editor still shows stored
@@ -228,7 +277,7 @@ impl NutrientTargets {
                 "recommended" => nutrition::get_rda(id, sex, age),
                 _ => self.effective(id, sex, age),
             },
-            _ => self.effective(id, sex, age),
+            _ => self.effective_on(id, sex, age, budget),
         }
     }
 }
@@ -382,6 +431,37 @@ impl ProfileField {
         ProfileField::AdditionalActivity,
         ProfileField::WeightGoal,
     ];
+
+    /// The saved number a text field stands for.
+    fn number(self, profile: &UserProfile) -> Option<f64> {
+        match self {
+            Self::Age => profile.age.map(f64::from),
+            Self::Height => profile.height_cm,
+            Self::CalorieTarget => profile.calorie_target.map(f64::from),
+            Self::AdditionalActivity => profile.additional_activity_kcal,
+            Self::WeightGoal => profile.weight_goal_kg_per_week,
+            Self::ProteinPct => Some(f64::from(profile.protein_pct)),
+            Self::CarbsPct => Some(f64::from(profile.carbs_pct)),
+            Self::FatPct => Some(f64::from(profile.fat_pct)),
+            Self::Sex | Self::Activity | Self::NutritionMode => None,
+        }
+    }
+
+    fn set_number(self, profile: &mut UserProfile, value: Option<f64>) {
+        // Every whole number fits, since its field has a limit.
+        let whole = value.map(|value| value as i32);
+        match self {
+            Self::Age => profile.age = value.map(|age| age as u32),
+            Self::Height => profile.height_cm = value,
+            Self::CalorieTarget => profile.calorie_target = whole,
+            Self::AdditionalActivity => profile.additional_activity_kcal = value,
+            Self::WeightGoal => profile.weight_goal_kg_per_week = value,
+            Self::ProteinPct => profile.protein_pct = whole.unwrap_or_default(),
+            Self::CarbsPct => profile.carbs_pct = whole.unwrap_or_default(),
+            Self::FatPct => profile.fat_pct = whole.unwrap_or_default(),
+            Self::Sex | Self::Activity | Self::NutritionMode => {}
+        }
+    }
 }
 
 /// An action that can be undone.
@@ -390,25 +470,30 @@ pub enum UndoAction {
     /// A diary entry was soft-deleted. Undo clears the tombstone on the
     /// same row (see `Database::restore_diary_entries`).
     DeleteEntry { entry_id: i64 },
-    /// A diary entry was added — store its ID so we can delete it.
-    AddEntry { entry_id: i64 },
+    /// The same for an activity.
+    DeleteActivity { id: i64 },
+    /// A meal was deleted, and its food with it.
+    DeleteMeal {
+        date: NaiveDate,
+        name: String,
+        entry_ids: Vec<i64>,
+        meals: Vec<crate::db::PlacedMeal>,
+    },
+    /// A diary entry was added — store it as it was added, so we delete it
+    /// only while it is still that.
+    AddEntry(Box<DiaryEntry>),
     /// Take back a complete clipboard paste in one step.
     Paste(crate::db::DiaryPaste),
     /// A diary entry's serving was edited — store old values.
     EditServing {
-        entry_id: i64,
+        expected: Box<DiaryEntry>,
         old_meal: String,
         old_qty: f64,
         old_gram_weight: f64,
         old_serving_unit: Option<String>,
     },
-    /// A diary entry was moved to a different meal.
-    MoveEntry {
-        entry_id: i64,
-        old_meal: String,
-        new_meal: String,
-        old_index: usize,
-    },
+    /// A diary entry was moved within its meal or to a different one.
+    MoveEntry(crate::db::EntryMove),
     /// A meal was renamed.
     RenameMeal {
         date: NaiveDate,
@@ -417,40 +502,30 @@ pub enum UndoAction {
     },
     /// A meal was added.
     AddMeal { date: NaiveDate, name: String },
-    /// Meal order was changed — store the previous order.
-    ReorderMeals {
-        date: NaiveDate,
-        old_order: Vec<String>,
-    },
+    /// Meal order was changed — store the order before and after.
+    ReorderMeals(NaiveDate, crate::db::MealOrder),
     /// Water was logged.
     Water(crate::db::WaterChange),
     /// Entries were cut (soft-deleted), and with them any day meal the
-    /// cut left empty: (name, sort_order).
+    /// cut left empty, with their original times and positions.
     CutEntries {
         date: NaiveDate,
         entry_ids: Vec<i64>,
-        meals: Vec<(String, i32)>,
+        meals: Vec<crate::db::PlacedMeal>,
     },
 }
 
-/// What a confirm-delete popup will remove when the user confirms.
-/// Stored on `App.pending_delete`.
+/// What a confirm-delete popup will remove when the user confirms, as it
+/// was when it asked. Stored on `App.pending_delete`.
 #[derive(Debug, Clone)]
 pub enum PendingDelete {
-    FoodEntry {
-        id: i64,
-        date: NaiveDate,
-        description: String,
-    },
-    Activity {
-        id: i64,
-        date: NaiveDate,
-        name: String,
-    },
+    FoodEntry(Box<DiaryEntry>),
+    Activity(ActivityEntry),
+    Template { id: i64, name: String },
 }
 
 /// A row in the diary view that the cursor can land on.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum DiaryRow {
     /// A meal header row. `meal_name` is the meal's display name.
     MealHeader { meal_name: String },
@@ -528,11 +603,18 @@ pub struct App {
     pub show_help: bool,
     pub help_scroll: u16,
     pub legal_scroll: u16,
-    /// Vertical scroll offset for the first-run disclaimer overlay
-    /// (`InputMode::FirstRunDisclaimer`). Separate from `legal_scroll`
-    /// so the Options → Legal scroll position isn't clobbered by
-    /// first-run reading.
+    /// Full notice scrolls independently of Options → Legal.
     pub first_run_disclaimer_scroll: u16,
+    pub(crate) first_run_scroll_limit: std::cell::Cell<u16>,
+    pub(crate) popup: std::cell::RefCell<ui::popup::Drawn>,
+    pub(crate) popup_top: std::cell::Cell<usize>,
+    pub(crate) sync_panel: sync_panel::Panel,
+    pub(crate) recent: quick_log::Recent,
+    pub(crate) updates: updates::State,
+    pub(crate) online: online::State,
+    pub(crate) packaged: packaged::State,
+    pub(crate) update_outcome: updates::Outcome,
+    pub(crate) open_url: updates::Opener,
 
     // Diary data
     pub diary_entries: Vec<DiaryEntry>,
@@ -549,8 +631,8 @@ pub struct App {
     /// Which field of the activity input form has focus.
     /// 0 = Name, 1 = Burned, 2 = Include, 3 = Cancel, 4 = Done.
     pub activity_input_focus: u8,
-    /// `Some(id)` when the popup is editing an existing entry, otherwise `None`.
-    pub editing_activity_id: Option<i64>,
+    /// The entry as the popup opened with it, or `None` for a new one.
+    pub editing_activity: Option<ActivityEntry>,
 
     /// ── Activity catalog search popup ─────────────────────────────
     /// Live search input (lowercased substring against name).
@@ -579,12 +661,17 @@ pub struct App {
     pub search_qty: f64,
     pub search_meal: String,
     pub search_selected_food_id: Option<i64>,
+    /// The chosen food when it isn't saved yet, so there is no id.
+    pub(crate) search_selected_packaged: Option<crate::packaged::Packaged>,
     pub pending_search_at: Option<std::time::Instant>,
-    /// What `input_buffer` was last searched for. Lets the debounce
-    /// flush short-circuit when the user lands back on text we've
+    /// What `input_buffer` was last searched for. Lets the flush
+    /// short-circuit when the user lands back on text we've
     /// already resolved (e.g. typed "chic", backspaced, retyped "c").
     pub last_searched_input: String,
     pub pending_recipe_search_at: Option<std::time::Instant>,
+    search_thread: search_thread::SearchThread,
+    /// The last key typed into either search box, or the results for it.
+    search_typed_at: Option<std::time::Instant>,
     pub last_searched_recipe_input: String,
     pub search_selected_food_name: String,
     pub search_qty_buffer: String, // editable amount string
@@ -596,10 +683,13 @@ pub struct App {
     /// Populated when `confirm_before_delete` is on.
     pub pending_delete: Option<PendingDelete>,
     pub pending_clear: Option<crate::db::DayCounts>,
+    /// What the open question is about, as its day or meal was when it asked.
+    asked_revision: String,
     pub moving_item: Option<MovingItem>, // what's being moved in Moving mode
     pub moving_origin_cursor: usize,     // cursor position when move started
     pub undo_stack: Vec<UndoAction>,     // undo history
     pub water_drag_start_ml: Option<i32>, // water level when drag started
+    pub water_drag_ml: Option<i32>,      // displayed until the pointer is released
     pub weight_unit_kg: bool,            // true = kg, false = lbs
     pub height_unit_cm: bool,            // true = cm, false = ft'in"
     pub profile_unit_focus: bool,        // when editing height/weight: true = unit selector focused
@@ -615,7 +705,7 @@ pub struct App {
 
     // Day clipboard / actions
     pub clipboard: Vec<ClipboardEntry>,
-    pub clipboard_meals: Vec<String>,
+    pub clipboard_meals: Vec<crate::db::ClipboardMeal>,
     pub clipboard_mode: ClipboardMode,
     pub clipboard_source_ids: Vec<i64>, // diary entry IDs that were copied
     pub clipboard_source_meal: Option<String>, // meal name that was copied (for meal highlight)
@@ -654,6 +744,11 @@ pub struct App {
     /// Cached copy of `UserProfile.tef_enabled` for quick render-loop access.
     pub tef_enabled: bool,
     pub options_cursor: usize,
+    /// Read when Options opens.
+    pub automatic_backups: crate::backups::Status,
+    pub details: String,
+    /// Text for the terminal's clipboard, sent after the next frame.
+    to_copy: Option<String>,
 
     pub food_count: i64,
     pub quit_signal: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -700,6 +795,11 @@ pub struct App {
 
     // Create food form
     pub(crate) create_food_method: CreateFoodMethod,
+    pub(crate) create_food_barcode: Option<String>,
+    /// The Open Food Facts label this form started from.
+    pub(crate) create_food_online: Option<crate::food_facts::Product>,
+    /// A search started this creation, so offer (but never auto-log) a serving.
+    pub(crate) create_from_search: bool,
     pub create_food_field: CreateFoodField,
     pub create_food_values: [String; 10], // name, serving_name, serving_g, cal, prot, carbs, fat, fiber, sugar, sodium
 
@@ -727,8 +827,17 @@ pub struct App {
     // Preserve full precision while switching units. Typing invalidates the cache.
     height_input_cm: Option<f64>,
     weight_input_kg: Option<f64>,
-    weight_dirty: bool,
-    pub profile_target_col: u8,  // 0=RDA, 1=UL (for inline target editing)
+    /// The note, body fat or sleep as its field showed it when it opened.
+    /// Saving the same text would only round the value or bring back an old one.
+    field_opened: String,
+    /// The number the open field stands for, as the diary held it then.
+    field_seen: Option<f64>,
+    /// The value was changed elsewhere and the user was told. Enter replaces it.
+    replace_anyway: bool,
+    pub profile_target_col: u8, // 0=RDA, 1=UL (for inline target editing)
+    /// The target an open profile field edits. The row under the cursor means
+    /// something else once another program changes the nutrition mode.
+    profile_edit_target: Option<i64>,
     pub height_feet_buf: String, // feet part when editing imperial height
     pub height_inches_buf: String, // inches part when editing imperial height
     pub height_field: u8,        // 0=feet, 1=inches (imperial height editing)
@@ -756,7 +865,18 @@ pub struct App {
     /// message stays over whatever the action reports next. See
     /// [`App::check_write`].
     pub write_failed: bool,
+    /// The day whose rows are loaded.
+    shown_date: Option<NaiveDate>,
+    /// Those rows are missing or old, since the day couldn't be read.
+    day_unreadable: bool,
+    /// The same for the frame being drawn, and for the one before it. See
+    /// [`App::drawn`].
+    read_failed: std::cell::Cell<bool>,
+    read_failed_before: std::cell::Cell<bool>,
 }
+
+/// Shown in the status line in place of an empty value or a zero.
+const UNREADABLE: &str = "Couldn't read the diary.";
 
 impl App {
     pub fn new(config: Config, db: Database) -> Self {
@@ -808,7 +928,19 @@ impl App {
         let initial_mode = if db.get_setting(crate::legal::ACK_SETTING_KEY).is_some() {
             InputMode::Normal
         } else {
-            InputMode::FirstRunDisclaimer
+            InputMode::FirstRunStorage
+        };
+        let view = match config
+            .display
+            .default_view
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "nutrients" | "dashboard" => View::Dashboard,
+            "trends" => View::Trends,
+            "profile" => View::Profile,
+            _ => View::Diary,
         };
         let mut app = Self {
             config,
@@ -816,7 +948,7 @@ impl App {
             db,
             theme,
             should_quit: false,
-            view: View::Diary,
+            view,
             input_mode: initial_mode,
             input_buffer: String::new(),
             selected_date: today,
@@ -827,6 +959,16 @@ impl App {
             help_scroll: 0,
             legal_scroll: 0,
             first_run_disclaimer_scroll: 0,
+            first_run_scroll_limit: std::cell::Cell::new(u16::MAX),
+            popup: Default::default(),
+            popup_top: Default::default(),
+            sync_panel: sync_panel::Panel::default(),
+            recent: quick_log::Recent::default(),
+            updates: updates::State::default(),
+            online: online::State::default(),
+            packaged: packaged::State::default(),
+            update_outcome: updates::Outcome::default(),
+            open_url: updates::open_in_browser,
             diary_entries: Vec::new(),
             diary_rows: Vec::new(),
             diary_scroll: 0,
@@ -837,7 +979,7 @@ impl App {
             activity_input_kcal_buf: String::new(),
             activity_input_included: true,
             activity_input_focus: 0,
-            editing_activity_id: None,
+            editing_activity: None,
             catalog_query: String::new(),
             catalog_results: Vec::new(),
             catalog_pick_idx: 0,
@@ -852,9 +994,12 @@ impl App {
             search_qty: 1.0,
             search_meal: default_meal,
             search_selected_food_id: None,
+            search_selected_packaged: None,
             pending_search_at: None,
             last_searched_input: String::new(),
             pending_recipe_search_at: None,
+            search_thread: search_thread::SearchThread::default(),
+            search_typed_at: None,
             last_searched_recipe_input: String::new(),
             search_selected_food_name: String::new(),
             search_qty_buffer: String::from("1"),
@@ -864,10 +1009,12 @@ impl App {
             deleting_meal_name: String::new(),
             pending_delete: None,
             pending_clear: None,
+            asked_revision: String::new(),
             moving_item: None,
             moving_origin_cursor: 0,
             undo_stack: Vec::new(),
             water_drag_start_ml: None,
+            water_drag_ml: None,
             weight_unit_kg,
             height_unit_cm,
             profile_unit_focus: false,
@@ -902,6 +1049,9 @@ impl App {
             show_notes_row,
             tef_enabled: tef_enabled_init,
             options_cursor: 0,
+            automatic_backups: Default::default(),
+            details: String::new(),
+            to_copy: None,
             quit_signal: Default::default(),
             db_data_version_seen: 0,
             trend_days: 90,
@@ -930,6 +1080,9 @@ impl App {
             target_edit_dirty: false,
             target_confirm_revert: None,
             create_food_method: CreateFoodMethod::Manual,
+            create_food_barcode: None,
+            create_food_online: None,
+            create_from_search: false,
             create_food_field: CreateFoodField::Name,
             create_food_values: Default::default(),
             recipe_name: String::new(),
@@ -952,8 +1105,11 @@ impl App {
             profile_dirty: false,
             height_input_cm: None,
             weight_input_kg: None,
-            weight_dirty: true,
+            field_opened: String::new(),
+            field_seen: None,
+            replace_anyway: false,
             profile_target_col: 0,
+            profile_edit_target: None,
             height_feet_buf: String::new(),
             height_inches_buf: String::new(),
             height_field: 0,
@@ -972,6 +1128,10 @@ impl App {
             status_msg: None,
             status_ticks: 0,
             write_failed: false,
+            shown_date: None,
+            day_unreadable: false,
+            read_failed: Default::default(),
+            read_failed_before: Default::default(),
         };
 
         // Populate the template list once at startup so `day_actions()`
@@ -983,17 +1143,37 @@ impl App {
         app
     }
 
+    pub(crate) fn short_date(&self, date: NaiveDate) -> String {
+        date.format(self.config.display.date_pattern(true))
+            .to_string()
+    }
+
+    // Use the same title for drawing the date and locating the click targets.
+    pub(crate) fn date_title(&self, width: u16) -> String {
+        let date = self.selected_date;
+        let pattern = self.config.display.date_pattern(width < 50);
+        let weekday = if width >= 80 {
+            date.format("%A, ").to_string()
+        } else {
+            String::new()
+        };
+        let today = if width >= 50 && date == Local::now().date_naive() {
+            " (today)"
+        } else {
+            ""
+        };
+        format!(" ◀ {weekday}{}{today} ▶ ", date.format(pattern))
+    }
+
     pub fn cached_targets(&self) -> std::cell::Ref<'_, NutrientTargets> {
         let stamp = (self.db.data_version(), self.db.conn().total_changes());
         if self.target_cache.borrow().stamp != Some(stamp) {
             let mut targets = self.target_cache.borrow_mut();
             targets.values.clear();
-            targets.stamp = None;
-            if let Ok(rows) = self.db.all_custom_targets() {
-                for (id, rda, ul) in rows {
-                    targets.values.insert(id, (rda, ul));
-                }
-                targets.stamp = Some(stamp);
+            let rows = self.db.all_custom_targets();
+            targets.stamp = rows.is_ok().then_some(stamp);
+            for (id, rda, ul) in self.drawn(rows) {
+                targets.values.insert(id, (rda, ul));
             }
         }
         self.target_cache.borrow()
@@ -1019,11 +1199,47 @@ impl App {
             cache.1.clear();
             cache.0 = Some(stamp);
         }
-        cache
-            .1
-            .entry((metric_id, days))
-            .or_insert_with(load)
-            .clone()
+        if let Some(series) = cache.1.get(&(metric_id, days)) {
+            return series.clone();
+        }
+        // Read again on the next frame when something was missing.
+        let failed_before = self.read_failed.replace(false);
+        let series = load();
+        if !self.read_failed.get() {
+            cache.1.insert((metric_id, days), series.clone());
+        }
+        self.read_failed
+            .set(self.read_failed.get() || failed_before);
+        series
+    }
+
+    /// Something to draw. When it can't be read it is drawn as if there was
+    /// none, and the status line says so.
+    pub(crate) fn drawn<T: Default>(&self, read: Result<T>) -> T {
+        read.unwrap_or_else(|_| {
+            self.read_failed.set(true);
+            T::default()
+        })
+    }
+
+    /// Popups are drawn after the status line, so theirs is on the next frame.
+    pub(crate) fn begin_frame(&self) {
+        self.read_failed_before.set(self.read_failed.replace(false));
+        self.popup.replace(ui::popup::Drawn {
+            open: Some(self.open()),
+            ..Default::default()
+        });
+    }
+
+    /// Whether the lists and totals are of the selected day.
+    fn day_shown(&self) -> bool {
+        self.shown_date == Some(self.selected_date)
+    }
+
+    /// What the status line says when nothing else is on it.
+    pub(crate) fn read_error(&self) -> Option<&'static str> {
+        let failed = self.read_failed.get() || self.read_failed_before.get();
+        (self.day_unreadable || failed).then_some(UNREADABLE)
     }
 
     /// Shared by the summary bar and its mouse hit testing. With incomplete
@@ -1040,7 +1256,8 @@ impl App {
                 *count += usize::from(value.is_some());
             }
         }
-        let len = self.diary_entries.len();
+        // A day that can't be read has unknown totals, not empty ones.
+        let len = self.diary_entries.len() + usize::from(!self.day_shown());
         let totals = [t.calories, t.protein, t.carbs, t.fat];
         (
             std::array::from_fn(|i| crate::food::subtotal(totals[i], counts[i], len)),
@@ -1051,19 +1268,27 @@ impl App {
     /// Trends has its own date cursor. Reuse the loaded diary for the same
     /// date and query the selected day's activity and macros otherwise.
     pub fn budget_on(&self, date: NaiveDate, profile: &crate::db::UserProfile) -> Option<f64> {
-        let weight = self.db.latest_weight_on_or_before(date).map(|(_, w, _)| w);
+        self.drawn(self.read_budget(date, profile))
+    }
+
+    fn read_budget(
+        &self,
+        date: NaiveDate,
+        profile: &crate::db::UserProfile,
+    ) -> Result<Option<f64>> {
+        let weight = self.db.last_weight(date)?.map(|(_, w, _)| w);
         let extra = if date == self.selected_date {
             self.daily_included_activity_kcal as f64 + self.daily_tef_kcal()
         } else {
             let tef = if profile.tef_enabled {
-                let t = self.db.daily_macro_totals(date).ok()?;
+                let t = self.db.daily_macro_totals(date)?;
                 nutrition::tef_kcal(t.protein, t.carbs, t.fat)
             } else {
                 0.0
             };
-            self.db.daily_included_activity_kcal(date) as f64 + tef
+            self.db.included_kcal_on(date)? as f64 + tef
         };
-        nutrition::daily_calorie_budget(profile, weight, extra)
+        Ok(nutrition::daily_calorie_budget(profile, weight, extra))
     }
 
     /// Thermic Effect of Food (kcal/day) for the currently displayed day,
@@ -1099,33 +1324,42 @@ impl App {
     }
 
     pub fn refresh_diary(&mut self) {
-        self.check_write(self.db.maybe_apply_default_template(self.selected_date));
+        let day = self.selected_date;
+        let template = self.db.maybe_apply_default_template(day);
 
-        self.meals = self
-            .db
-            .get_daily_meals(self.selected_date)
-            .unwrap_or_else(|_| {
-                crate::food::DEFAULT_MEALS
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect()
-            });
-        self.diary_entries = self
-            .db
-            .get_diary_entries(self.selected_date)
-            .unwrap_or_default();
-        self.daily_totals = self
-            .db
-            .daily_macro_totals(self.selected_date)
-            .unwrap_or_default();
-        self.daily_activities = self.db.daily_activities(self.selected_date);
-        self.daily_included_activity_kcal =
-            self.db.daily_included_activity_kcal(self.selected_date);
-        self.tef_enabled = self
-            .db
-            .get_profile()
-            .map(|p| p.tef_enabled)
-            .unwrap_or(false);
+        // All of the day or none of it. A total beside rows that couldn't be
+        // read would be wrong without looking it.
+        let read = (|| -> Result<_> {
+            Ok((
+                self.db.get_daily_meals(day)?,
+                self.db.get_diary_entries(day)?,
+                self.db.daily_macro_totals(day)?,
+                self.db.activities_on(day)?,
+                self.db.included_kcal_on(day)?,
+            ))
+        })();
+        self.day_unreadable = read.is_err();
+        if let Ok((meals, entries, totals, activities, activity_kcal)) = read {
+            self.check_write(template);
+            self.meals = meals;
+            self.diary_entries = entries;
+            self.daily_totals = totals;
+            self.daily_activities = activities;
+            self.daily_included_activity_kcal = activity_kcal;
+            self.shown_date = Some(day);
+        } else if !self.day_shown() {
+            let meals = crate::food::DEFAULT_MEALS.iter();
+            self.meals = meals.map(|meal| meal.to_string()).collect();
+            self.diary_entries.clear();
+            self.daily_totals = MacroSummary::default();
+            self.daily_activities.clear();
+            self.daily_included_activity_kcal = 0;
+            self.shown_date = None;
+        }
+        // The header reads the profile too, and says when it can't.
+        if let Ok(profile) = self.db.get_profile() {
+            self.tef_enabled = profile.tef_enabled;
+        }
 
         self.rebuild_diary_rows();
 
@@ -1157,10 +1391,7 @@ impl App {
         count += 1; // Caffeine & Alcohol header
         count += 2; // Caffeine + Alcohol
                     // Extra line for std drinks if alcohol > 0
-        let nutrient_totals = self
-            .db
-            .daily_nutrient_totals(self.selected_date)
-            .unwrap_or_default();
+        let nutrient_totals = self.drawn(self.db.daily_nutrient_totals(self.selected_date));
         let alcohol = nutrient_totals
             .iter()
             .find(|nv| nv.nutrient_id == crate::nutrition::ALCOHOL)
@@ -1215,6 +1446,7 @@ impl App {
                 VITAMIN_B6 => "Vitamin B6",
                 BIOTIN => "Biotin",
                 FOLATE => "Folate (DFE)",
+                TOTAL_FOLATE => "Folate, total",
                 FOLIC_ACID => "Folic acid",
                 VITAMIN_B12 => "Vitamin B12",
                 _ => "Unknown",
@@ -1326,6 +1558,11 @@ impl App {
     fn rebuild_diary_rows(&mut self) {
         let mut rows = Vec::new();
         rows.push(DiaryRow::WeightEntry);
+        // Empty meals would look like a day without food.
+        if !self.day_shown() {
+            self.diary_rows = rows;
+            return;
+        }
         if self.show_notes_row {
             rows.push(DiaryRow::NoteEntry);
         }
@@ -1361,135 +1598,121 @@ impl App {
     }
 
     fn undo(&mut self) {
-        let action = match self.undo_stack.pop() {
-            Some(a) => a,
-            None => {
-                self.set_status("Nothing to undo");
-                return;
-            }
+        // A queued key can arrive between the sync's commit and poll_sync.
+        // Never replay an old undo against records we haven't seen yet.
+        if self.sync_panel.busy() {
+            self.set_status("Syncing │ Try again in a moment.");
+            return;
+        }
+        let Some(action) = self.undo_stack.pop() else {
+            self.set_status("Nothing to undo");
+            return;
         };
-
-        match action {
-            UndoAction::DeleteEntry { entry_id } => {
-                self.check_write(self.db.restore_diary_entries(&[entry_id]));
-                self.refresh_diary();
-                self.set_status("Undo: entry restored");
+        match self.apply_undo(&action) {
+            Ok(message) => {
+                if !matches!(action, UndoAction::Water(_)) {
+                    self.refresh_diary();
+                }
+                self.set_status(&message);
             }
-            UndoAction::AddEntry { entry_id } => {
-                self.check_write(self.db.delete_diary_entry(entry_id));
-                self.refresh_diary();
-                self.set_status("Undo: entry removed");
+            Err(error) => {
+                if can_retry(&error) {
+                    self.push_undo(action);
+                }
+                self.check_write(Err::<(), _>(error));
+            }
+        }
+    }
+
+    /// Take one action back and say what was done.
+    fn apply_undo(&self, action: &UndoAction) -> Result<String> {
+        Ok(match action {
+            UndoAction::DeleteEntry { entry_id } => {
+                if self.db.restore_diary_entries(&[*entry_id])? > 0 {
+                    "Undo: entry restored".into()
+                } else {
+                    "Nothing to undo".into()
+                }
+            }
+            UndoAction::DeleteActivity { id } => {
+                if self.db.restore_activity(*id)? {
+                    "Undo: activity restored".into()
+                } else {
+                    "Nothing to undo".into()
+                }
+            }
+            UndoAction::DeleteMeal {
+                date,
+                name,
+                entry_ids,
+                meals,
+            } => {
+                self.db.restore_cut(*date, entry_ids, meals)?;
+                format!("Undo: {name} restored on {date}")
+            }
+            UndoAction::AddEntry(added) => {
+                self.db.delete_seen_entry(added)?;
+                "Undo: entry removed".into()
             }
             UndoAction::Paste(paste) => {
-                if self.check_write(self.db.undo_diary_paste(&paste)).is_none() {
-                    // A locked database should not cost the user their undo.
-                    self.push_undo(UndoAction::Paste(paste));
-                    return;
-                }
-                self.refresh_diary();
-                self.set_status(&format!("Undid paste on {}", paste.date));
+                self.db.undo_diary_paste(paste)?;
+                format!("Undid paste on {}", paste.date)
             }
             UndoAction::EditServing {
-                entry_id,
+                expected,
                 old_meal,
                 old_qty,
                 old_gram_weight,
                 old_serving_unit,
             } => {
-                if self
-                    .check_write(self.db.set_serving_and_meal(
-                        entry_id,
-                        old_qty,
-                        old_gram_weight,
-                        old_serving_unit.as_deref(),
-                        Some(&old_meal),
-                    ))
-                    .is_none()
-                {
-                    return;
-                }
-                self.refresh_diary();
-                self.set_status("Undo: serving restored");
+                self.db.edit_current_serving(
+                    expected,
+                    *old_qty,
+                    *old_gram_weight,
+                    old_serving_unit.as_deref(),
+                    old_meal,
+                )?;
+                "Undo: serving restored".into()
             }
-            UndoAction::MoveEntry {
-                entry_id,
-                old_meal,
-                new_meal,
-                old_index,
-            } => {
-                let saved = self
-                    .db
-                    .position_entry(entry_id, &new_meal, &old_meal, old_index);
-                if self.check_write(saved).is_none() {
-                    self.push_undo(UndoAction::MoveEntry {
-                        entry_id,
-                        old_meal,
-                        new_meal,
-                        old_index,
-                    });
-                    return;
-                }
-                self.refresh_diary();
-                self.set_status("Undo: entry moved back");
+            UndoAction::MoveEntry(change) => {
+                self.db.undo_entry_move(change)?;
+                "Undo: entry moved back".into()
             }
             UndoAction::RenameMeal {
                 date,
                 old_name,
                 new_name,
             } => {
-                if self.check_write(self.db.rename_daily_meal(date, &new_name, &old_name))
-                    != Some(true)
-                {
-                    self.set_status("Meal changed. Cannot undo rename.");
-                    return;
+                if self.db.rename_daily_meal(*date, new_name, old_name)? {
+                    format!("Undo: renamed meal back to {old_name} on {date}")
+                } else {
+                    "Meal changed. Cannot undo rename.".into()
                 }
-                self.refresh_diary();
-                self.set_status(&format!("Undo: renamed meal back to {old_name} on {date}"));
             }
             UndoAction::AddMeal { date, name } => {
-                if self.check_write(self.db.remove_daily_meal(date, &name)) != Some(true) {
-                    self.set_status("Meal changed or in use. Cannot remove it.");
-                    return;
+                if self.db.remove_daily_meal(*date, name)? {
+                    format!("Undo: removed meal {name} on {date}")
+                } else {
+                    "Meal changed or in use. Cannot remove it.".into()
                 }
-                self.refresh_diary();
-                self.set_status(&format!("Undo: removed meal {name} on {date}"));
             }
             UndoAction::Water(change) => {
-                if self
-                    .check_write(self.db.undo_water_change(&change))
-                    .is_none()
-                {
-                    self.push_undo(UndoAction::Water(change));
-                    return;
-                }
-                self.set_status("Undo: water restored");
+                self.db.undo_water_change(change)?;
+                "Undo: water restored".into()
             }
-            UndoAction::ReorderMeals { date, old_order } => {
-                self.check_write(self.db.set_daily_meal_order(date, &old_order));
-                self.refresh_diary();
-                self.set_status(&format!("Undo: meal order restored on {date}"));
+            UndoAction::ReorderMeals(date, change) => {
+                self.db.undo_meal_order(change)?;
+                format!("Undo: meal order restored on {date}")
             }
             UndoAction::CutEntries {
                 date,
                 entry_ids,
                 meals,
             } => {
-                if self
-                    .check_write(self.db.restore_cut(date, &entry_ids, &meals))
-                    .is_none()
-                {
-                    self.push_undo(UndoAction::CutEntries {
-                        date,
-                        entry_ids,
-                        meals,
-                    });
-                    return;
-                }
-                self.refresh_diary();
-                let count = entry_ids.len();
-                self.set_status(&format!("Undo: restored {} entries", count));
+                self.db.restore_cut(*date, entry_ids, meals)?;
+                format!("Undo: restored {} entries", entry_ids.len())
             }
-        }
+        })
     }
 
     /// A non-undoable diary change must never let Ctrl+Z skip back to an older edit.
@@ -1520,6 +1743,49 @@ impl App {
         }
     }
 
+    /// Something a key or click needs before it can go on.
+    fn read<T>(&mut self, read: Result<T>) -> Option<T> {
+        if read.is_err() {
+            self.set_status(UNREADABLE);
+            self.write_failed = true;
+        }
+        read.ok()
+    }
+
+    /// Save a field over the value it opened with. When another program has
+    /// changed that, the field stays, and saving it again replaces the other.
+    fn save_field<T: PartialEq, R>(
+        &mut self,
+        seen: T,
+        now: impl FnOnce(&Database) -> Result<T>,
+        save: impl FnOnce(&Database) -> Result<R>,
+    ) -> Option<R> {
+        let seen = (!self.replace_anyway).then_some(&seen);
+        let saved = self.db.save_over(seen, now, save);
+        self.field_saved(saved)
+    }
+
+    fn field_saved<R>(&mut self, saved: Result<R>) -> Option<R> {
+        match saved {
+            Err(error) if ChangedElsewhere::is_in(&error) => {
+                self.set_status("Changed elsewhere. Enter to replace.");
+                self.write_failed = true;
+                self.replace_anyway = true;
+                None
+            }
+            saved => self.check_write(saved),
+        }
+    }
+
+    /// Say why a typed value isn't taken. The field keeps it.
+    fn refuse(&mut self, why: impl std::fmt::Display) {
+        self.set_status(&format!("Error: {why}"));
+    }
+
+    fn accepted<T, E: std::fmt::Display>(&mut self, typed: Result<T, E>) -> Option<T> {
+        typed.map_err(|error| self.refuse(error)).ok()
+    }
+
     fn flash(&mut self, target: FlashTarget) {
         self.flash = Some((Instant::now(), target));
     }
@@ -1529,11 +1795,77 @@ impl App {
         matches!(self.flash, Some((t, ft)) if ft == target && t.elapsed().as_millis() < 80)
     }
 
+    // Keep the complete draft when input exceeds a limit. This also keeps
+    // older saved values editable if today's limits are smaller.
+    fn input_warning(&self) -> Option<String> {
+        use crate::db::{
+            MAX_ACTIVITY_CHARS, MAX_FOOD_CHARS, MAX_MEAL_CHARS, MAX_NOTE_CHARS, MAX_SERVING_CHARS,
+            MAX_TEMPLATE_CHARS,
+        };
+        use InputMode::*;
+        let (value, max, field) = match self.input_mode {
+            RenameMeal | AddMealInput => (self.input_buffer.trim(), MAX_MEAL_CHARS, "Meal name"),
+            SaveDayTemplate => (
+                self.input_buffer.trim(),
+                MAX_TEMPLATE_CHARS,
+                "Template name",
+            ),
+            NoteInput => (self.input_buffer.as_str(), MAX_NOTE_CHARS, "Note"),
+            ActivityInput if self.activity_input_focus == 0 => (
+                self.activity_input_name.trim(),
+                MAX_ACTIVITY_CHARS,
+                "Activity name",
+            ),
+            CreateFood => match self.create_food_field {
+                CreateFoodField::Name => (
+                    self.create_food_values[0].trim(),
+                    MAX_FOOD_CHARS,
+                    "Food name",
+                ),
+                CreateFoodField::ServingName => (
+                    self.create_food_values[1].trim(),
+                    MAX_SERVING_CHARS,
+                    "Serving label",
+                ),
+                _ => return None,
+            },
+            CreateFoodRecipe => match self.recipe_field {
+                RecipeField::Name => (self.recipe_name.trim(), MAX_FOOD_CHARS, "Recipe name"),
+                RecipeField::ServingName => (
+                    self.recipe_serving_name.trim(),
+                    MAX_SERVING_CHARS,
+                    "Serving label",
+                ),
+                _ => return None,
+            },
+            EditProfile
+                if ProfileField::ALL.get(self.profile_cursor)
+                    == Some(&ProfileField::CalorieTarget) =>
+            {
+                return typed_whole(&self.input_buffer, numbers::CALORIE_TARGET)
+                    .err()
+                    .map(|e| e.to_string());
+            }
+            _ => return None,
+        };
+        if value.len() <= max {
+            return None;
+        }
+        crate::db::limit(value, max, field)
+            .err()
+            .map(|e| e.to_string())
+    }
+
     pub fn handle_key(&mut self, key: KeyEvent) {
         self.write_failed = false;
+        self.finish_water_drag();
         self.hover_nutrient = None;
         self.hover_description = None;
         self.hover_bmi = None;
+        if self.input_mode == InputMode::Sync {
+            self.handle_sync_key(key);
+            return;
+        }
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {
                 KeyCode::Char('c') => {
@@ -1551,13 +1883,17 @@ impl App {
                                 _ => self.copy_current_day(),
                             }
                         }
-                    } else if self.input_mode == InputMode::FirstRunDisclaimer {
+                    } else if self.input_mode.first_run() {
                         self.should_quit = true;
                     } else if self.input_mode == InputMode::EditProfile && self.profile_cursor == 10
                     {
                         self.cancel_goal_edit();
                     } else if self.input_mode != InputMode::Normal {
                         // In other modes, Ctrl+C acts as Esc/cancel
+                        if self.input_mode == InputMode::NoteInput {
+                            self.drop_note_draft();
+                        }
+                        self.clear_creation_context();
                         self.input_mode = InputMode::Normal;
                     }
                     return;
@@ -1615,9 +1951,9 @@ impl App {
         match self.input_mode {
             InputMode::Normal => self.handle_normal_key(key),
             InputMode::Search => self.handle_search_key(key),
+            InputMode::Repeat => self.handle_repeat_key(key),
+            InputMode::QuickCalories => self.handle_quick_calories_key(key),
             InputMode::ConfirmServing => self.handle_confirm_serving_key(key),
-            InputMode::EditServing => self.handle_edit_serving_key(key),
-            InputMode::SelectMeal => self.handle_select_meal_key(key),
             InputMode::WeightInput => self.handle_weight_input_key(key),
             InputMode::BodyFatInput => self.handle_body_fat_input_key(key),
             InputMode::CreateFood => self.handle_create_food_key(key),
@@ -1625,7 +1961,6 @@ impl App {
             InputMode::RenameMeal => self.handle_rename_meal_key(key),
             InputMode::AddMealInput => self.handle_add_meal_input_key(key),
             InputMode::Moving => self.handle_moving_key(key),
-            InputMode::WaterInput => self.handle_water_input_key(key),
             InputMode::SleepInput => self.handle_sleep_input_key(key),
             InputMode::NoteInput => self.handle_note_input_key(key),
             InputMode::CalendarPicker => self.handle_calendar_key(key),
@@ -1647,12 +1982,88 @@ impl App {
             InputMode::ConfirmDeleteMeal => self.handle_confirm_delete_meal_key(key),
             InputMode::ConfirmDeleteEntry => self.handle_confirm_delete_entry_key(key),
             InputMode::Options => self.handle_options_key(key),
+            InputMode::Updates => self.handle_updates_key(key),
+            InputMode::Sync => unreachable!("handled before global shortcuts"),
             InputMode::NutrientTargets => self.handle_nutrient_targets_key(key),
             InputMode::NutrientTargetEdit => self.handle_nutrient_target_edit_key(key),
             InputMode::ActivityInput => self.handle_activity_input_key(key),
             InputMode::ActivityCatalogSearch => self.handle_activity_catalog_search_key(key),
             InputMode::Legal => self.handle_legal_key(key),
-            InputMode::FirstRunDisclaimer => self.handle_first_run_disclaimer_key(key),
+            InputMode::Details => {
+                if matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')) {
+                    self.input_mode = InputMode::Options;
+                }
+            }
+            InputMode::FirstRunStorage
+            | InputMode::FirstRunDisclaimer
+            | InputMode::FirstRunDetails => self.handle_first_run_key(key),
+        }
+        if matches!(key.code, KeyCode::Char(_) | KeyCode::Backspace) {
+            if let Some(warning) = self.input_warning() {
+                self.set_status(&format!("Limit · {warning}"));
+            } else if self
+                .status_msg
+                .as_deref()
+                .is_some_and(|s| s.starts_with("Limit · "))
+            {
+                self.status_msg = None;
+            }
+        }
+    }
+
+    /// Pasted text goes into the open field, on one line. With no field open it
+    /// does nothing: its characters aren't key presses.
+    pub fn handle_paste(&mut self, text: &str) {
+        let breaks = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+        let parts: Vec<_> = text.split(breaks).filter(|part| !part.is_empty()).collect();
+        let line = parts.join(" ");
+        // One more than any field takes, so a longer text is still refused.
+        let text = line.chars().take(crate::db::MAX_NOTE_CHARS + 1);
+        match self.input_mode {
+            // An empty filter also takes shortcuts.
+            InputMode::NutrientTargets if self.target_confirm_revert.is_none() => {
+                self.target_filter.extend(text);
+                self.target_cursor = 0;
+            }
+            InputMode::ActivityCatalogSearch if self.catalog_focus == 0 => {
+                self.catalog_query.extend(text);
+                self.refresh_catalog_results();
+                self.catalog_pick_idx = 0;
+            }
+            _ if self.typing() => {
+                for c in text {
+                    self.handle_key(KeyCode::Char(c).into());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether characters go into a field.
+    fn typing(&self) -> bool {
+        use InputMode::*;
+        match self.input_mode {
+            Search
+            | QuickCalories
+            | ConfirmServing
+            | BodyFatInput
+            | CreateFood
+            | RenameMeal
+            | AddMealInput
+            | SleepInput
+            | NoteInput
+            | RecipeSearch
+            | RecipeAmount
+            | SaveDayTemplate
+            | NutrientTargetEdit
+            | ActivityCatalogSearch => true,
+            Normal => self.view == View::Trends && self.chart_dropdown.is_some(),
+            WeightInput => !self.weight_unit_focus && !self.weight_unit_open,
+            EditProfile => !self.profile_unit_focus && !self.profile_unit_open,
+            CreateFoodRecipe => self.recipe_field != RecipeField::Ingredients,
+            ActivityInput => self.activity_input_focus < 2,
+            Sync => self.sync_panel.typing(),
+            _ => false,
         }
     }
 
@@ -1672,7 +2083,7 @@ impl App {
     }
 
     pub fn has_clipboard(&self) -> bool {
-        !self.clipboard.is_empty() || self.clipboard_source_meal.is_some()
+        !self.clipboard.is_empty() || !self.clipboard_meals.is_empty()
     }
 
     fn handle_normal_key(&mut self, key: KeyEvent) {
@@ -1684,9 +2095,15 @@ impl App {
             self.handle_trends_key(key);
             return;
         }
+        // The question about a target takes every key: whatever isn't yes is no.
+        if self.asks_to_reset_target() {
+            self.handle_profile_key(key);
+            return;
+        }
 
         match key.code {
             KeyCode::Char('q') => self.should_quit = true,
+            KeyCode::F(8) if self.view == View::Diary => self.manual_sync(),
             KeyCode::Char('?') => {
                 self.help_scroll = 0;
                 self.show_help = true;
@@ -1710,12 +2127,17 @@ impl App {
             KeyCode::Char('4') => self.view = View::Profile,
 
             KeyCode::Char('/') => {
+                if self.view == View::Diary {
+                    self.search_meal = self.logging_meal();
+                }
                 self.open_food_search();
             }
 
             KeyCode::Char('o') => {
+                self.online.read();
                 self.input_mode = InputMode::Options;
                 self.options_cursor = 0;
+                self.automatic_backups = crate::backups::Status::read(&self.db);
             }
 
             _ => match self.view {
@@ -1842,11 +2264,7 @@ impl App {
                     Some(DiaryRow::WeightEntry) => {
                         self.open_weight_input();
                     }
-                    Some(DiaryRow::NoteEntry) => {
-                        self.input_buffer =
-                            self.db.get_note(self.selected_date).unwrap_or_default();
-                        self.input_mode = InputMode::NoteInput;
-                    }
+                    Some(DiaryRow::NoteEntry) => self.open_note_input(),
                     Some(DiaryRow::ActivityHeader) => {
                         // Treat as "+ Add activity..." shortcut
                         self.start_activity_input();
@@ -1875,6 +2293,8 @@ impl App {
                     None => {}
                 }
             }
+            KeyCode::Char('r') => self.open_repeat(),
+            KeyCode::Char('A') => self.open_quick_calories(),
             // Delete: same handler for the vim-style `d` shortcut and the
             // dedicated Delete key. Users coming from GUI apps reach for
             // Delete by reflex; the vim-style binding stays for keyboard
@@ -1882,19 +2302,13 @@ impl App {
             KeyCode::Char('d') | KeyCode::Delete => {
                 match self.diary_rows.get(self.diary_cursor) {
                     Some(DiaryRow::FoodEntry { entry_idx }) => {
-                        let entry_idx = *entry_idx;
-                        if self.confirm_before_delete {
-                            if let Some(entry) = self.diary_entries.get(entry_idx) {
-                                self.pending_delete = Some(PendingDelete::FoodEntry {
-                                    id: entry.id,
-                                    date: self.selected_date,
-                                    description: entry.food_name.clone(),
-                                });
+                        if let Some(entry) = self.diary_entries.get(*entry_idx).cloned() {
+                            if self.confirm_before_delete {
+                                self.pending_delete =
+                                    Some(PendingDelete::FoodEntry(Box::new(entry)));
                                 self.input_mode = InputMode::ConfirmDeleteEntry;
-                            }
-                        } else {
-                            if let Some(entry) = self.diary_entries.get(entry_idx) {
-                                self.delete_food_entry_now(self.selected_date, entry.id);
+                            } else {
+                                self.delete_food_entry_now(&entry);
                             }
                         }
                     }
@@ -1902,22 +2316,15 @@ impl App {
                         // Meal deletes always confirm — they're destructive
                         // (wipe the whole meal + its entries in one shot).
                         self.deleting_meal_name = meal_name.clone();
-                        self.input_mode = InputMode::ConfirmDeleteMeal;
+                        self.ask(InputMode::ConfirmDeleteMeal);
                     }
                     Some(DiaryRow::ActivityRow { entry_idx }) => {
-                        let entry_idx = *entry_idx;
-                        if self.confirm_before_delete {
-                            if let Some(act) = self.daily_activities.get(entry_idx) {
-                                self.pending_delete = Some(PendingDelete::Activity {
-                                    id: act.id,
-                                    date: self.selected_date,
-                                    name: act.name.clone(),
-                                });
+                        if let Some(activity) = self.daily_activities.get(*entry_idx).cloned() {
+                            if self.confirm_before_delete {
+                                self.pending_delete = Some(PendingDelete::Activity(activity));
                                 self.input_mode = InputMode::ConfirmDeleteEntry;
-                            }
-                        } else {
-                            if let Some(act) = self.daily_activities.get(entry_idx) {
-                                self.delete_activity_now(self.selected_date, act.id);
+                            } else {
+                                self.delete_activity_now(&activity);
                             }
                         }
                     }
@@ -1975,26 +2382,8 @@ impl App {
                 }
                 _ => {}
             },
-            KeyCode::Char('+') | KeyCode::Char('=') => {
-                // Add 250ml water
-                let current = self.db.daily_water(self.selected_date);
-                if current < crate::ui::WATER_MAX_ML {
-                    let target = (current + crate::ui::WATER_CUP_ML).min(crate::ui::WATER_MAX_ML);
-                    self.set_water_to(target);
-                    self.flash(FlashTarget::WaterPlus);
-                } else {
-                    self.set_status("💧 Max reached (5L)");
-                }
-            }
-            KeyCode::Char('-') => {
-                // Remove 250ml water
-                let current = self.db.daily_water(self.selected_date);
-                if current > 0 {
-                    let target = (current - crate::ui::WATER_CUP_ML).max(0);
-                    self.set_water_to(target);
-                    self.flash(FlashTarget::WaterMinus);
-                }
-            }
+            KeyCode::Char('+') | KeyCode::Char('=') => self.add_water_cup(),
+            KeyCode::Char('-') => self.remove_water_cup(),
             KeyCode::Char('c') => {
                 // Open day actions menu
                 self.day_actions_cursor = 0;
@@ -2019,7 +2408,7 @@ impl App {
             KeyCode::Enter => {
                 let new_name = self.input_buffer.trim().to_string();
                 if new_name.is_empty() {
-                    self.set_status("Name cannot be empty");
+                    self.set_status("Error: Name cannot be empty");
                 } else if new_name == self.renaming_meal_old {
                     // No change
                 } else {
@@ -2035,16 +2424,41 @@ impl App {
                                 new_name: new_name.clone(),
                             });
                             self.refresh_diary();
-                            self.set_status(&format!("Renamed → {} (Ctrl+Z to undo)", new_name));
+                            self.set_status(&format!("Renamed → {} · Ctrl+Z to undo", new_name));
                         }
                         Ok(false) => self.set_status("Meal not found"),
-                        Err(e) => self.set_status(&format!("Error: {}", e)),
+                        Err(e) => return self.set_status(&format!("Error: {e}")),
                     }
                 }
                 self.input_mode = InputMode::Normal;
                 self.input_buffer.clear();
             }
             _ => {}
+        }
+    }
+
+    /// Carry what is being moved to the row that was clicked. A second click
+    /// there drops it.
+    fn move_to_row(&mut self, row: usize) {
+        if row == self.diary_cursor {
+            return self.handle_moving_key(KeyCode::Enter.into());
+        }
+        let down = row > self.diary_cursor;
+        loop {
+            let before = self.diary_cursor;
+            if down {
+                self.swap_row_down();
+            } else {
+                self.swap_row_up();
+            }
+            let past = if down {
+                self.diary_cursor >= row
+            } else {
+                self.diary_cursor <= row
+            };
+            if past || self.diary_cursor == before {
+                return;
+            }
         }
     }
 
@@ -2068,9 +2482,11 @@ impl App {
             }
             KeyCode::Char('m') | KeyCode::Enter => {
                 self.input_mode = InputMode::Normal;
-                self.commit_move();
-                self.moving_item = None;
-                self.set_status("Moved");
+                if self.commit_move() {
+                    self.set_status("Moved");
+                } else {
+                    self.set_status("No change");
+                }
             }
             _ => {}
         }
@@ -2204,7 +2620,8 @@ impl App {
     }
 
     /// Commit the visual move to the database.
-    fn commit_move(&mut self) {
+    fn commit_move(&mut self) -> bool {
+        let mut moved = false;
         match self.moving_item.take() {
             Some(MovingItem::Entry {
                 entry_id,
@@ -2232,7 +2649,7 @@ impl App {
                     }
                 }
                 if let Some(meal) = destination {
-                    self.move_entry(entry_id, original_meal, meal, index);
+                    moved = self.move_entry(entry_id, original_meal, meal, index);
                 }
             }
             Some(MovingItem::Meal { .. }) => {
@@ -2244,50 +2661,162 @@ impl App {
                         _ => None,
                     })
                     .collect();
-                if order != self.meals
-                    && self
-                        .check_write(self.db.set_daily_meal_order(self.selected_date, &order))
-                        .is_some()
-                {
-                    self.push_undo(UndoAction::ReorderMeals {
-                        date: self.selected_date,
-                        old_order: self.meals.clone(),
-                    });
+                if order != self.meals {
+                    let date = self.selected_date;
+                    let saved = self.db.set_daily_meal_order(date, &order);
+                    if let Some(change) = self.check_write(saved) {
+                        self.push_undo(UndoAction::ReorderMeals(date, change));
+                        moved = true;
+                    }
                 }
             }
             None => {}
         }
         self.refresh_diary();
+        moved
     }
 
-    fn move_entry(&mut self, entry_id: i64, old_meal: String, new_meal: String, index: usize) {
+    fn move_entry(
+        &mut self,
+        entry_id: i64,
+        old_meal: String,
+        new_meal: String,
+        index: usize,
+    ) -> bool {
+        let meal = self.diary_entries.iter().filter(|e| e.meal == old_meal);
+        let others = meal.clone().filter(|e| e.id != entry_id).count();
+        let at = meal.map(|e| e.id).position(|id| id == entry_id);
+        // Put down where it was. Saving that would renumber its neighbors, and
+        // earlier moves could no longer be undone.
+        if old_meal == new_meal && at == Some(index.min(others)) {
+            return false;
+        }
         let saved = self
             .db
             .position_entry(entry_id, &old_meal, &new_meal, index);
-        if let Some(old_index) = self.check_write(saved) {
-            if old_meal != new_meal || old_index != index {
-                self.push_undo(UndoAction::MoveEntry {
-                    entry_id,
-                    old_meal,
-                    new_meal,
-                    old_index,
-                });
+        let Some(moved) = self.check_write(saved) else {
+            return false;
+        };
+        if moved.is_empty() {
+            return false;
+        }
+        self.push_undo(UndoAction::MoveEntry(moved));
+        true
+    }
+
+    /// The day's water in ml, no more than an i32 holds.
+    fn water_now(&mut self) -> Option<i32> {
+        let ml = self.read(self.db.water_on(self.selected_date))?;
+        Some(i32::try_from(ml).unwrap_or(i32::MAX))
+    }
+
+    /// The day's water as the screen shows it, or `None` when it can't be read.
+    pub(crate) fn water_shown(&self) -> Option<i32> {
+        self.water_drag_ml.or_else(|| {
+            let ml = self.drawn(self.db.water_on(self.selected_date).map(Some))?;
+            Some(i32::try_from(ml).unwrap_or(i32::MAX))
+        })
+    }
+
+    fn add_water_cup(&mut self) {
+        let Some(current) = self.water_now() else {
+            return;
+        };
+        if current < ui::WATER_MAX_ML {
+            self.set_water_to((current + ui::WATER_CUP_ML).min(ui::WATER_MAX_ML));
+            self.flash(FlashTarget::WaterPlus);
+        } else {
+            self.set_status(&format!("💧 Max reached ({}L)", ui::WATER_MAX_ML / 1000));
+        }
+    }
+
+    fn remove_water_cup(&mut self) {
+        if let Some(current @ 1..) = self.water_now() {
+            self.set_water_to((current - ui::WATER_CUP_ML).max(0));
+            self.flash(FlashTarget::WaterMinus);
+        }
+    }
+
+    /// Set the water to the point of the slider under `x`. A full bar can stand
+    /// for more than its target, so its last cell never lowers the total.
+    fn slide_water_to(&mut self, x: u16, term_w: u16) {
+        let Some(current) = self.water_now() else {
+            return;
+        };
+        let target = self.water_target_ml();
+        let (start, end, ..) = ui::water_bar_layout(term_w, current, target);
+        let x = x.clamp(start, end - 1);
+        let ratio = f64::from(x - start) / f64::from(end - start);
+        let mut ml = (ratio * f64::from(target)).round() as i32;
+        ml = ml.clamp(0, ui::WATER_MAX_ML);
+        if x == end - 1 {
+            ml = ml.max(current);
+        }
+        self.set_water_to(ml);
+    }
+
+    /// Show which foods a nutrient under the pointer comes from.
+    fn hover_foods(&mut self, nutrient_id: i64, name: String, unit: &str, mouse: MouseEvent) {
+        let shown = self
+            .hover_nutrient
+            .take()
+            .filter(|h| h.nutrient_id == nutrient_id);
+        let breakdown = match shown {
+            Some(shown) => Ok(shown.breakdown),
+            None => self
+                .db
+                .nutrient_breakdown_by_food(self.selected_date, nutrient_id),
+        };
+        let Ok(breakdown) = breakdown else {
+            return self.set_status(UNREADABLE);
+        };
+        self.hover_nutrient = Some(HoverNutrient {
+            nutrient_id,
+            name,
+            unit: unit.to_string(),
+            screen_x: mouse.column,
+            screen_y: mouse.row,
+            breakdown,
+        });
+    }
+
+    fn finish_water_drag(&mut self) {
+        let start = self.water_drag_start_ml.take();
+        if let Some(target) = self.water_drag_ml.take() {
+            let Some(now) = self.water_now() else {
+                return;
+            };
+            if start == Some(now) {
+                self.set_water_to(target);
+            } else {
+                self.set_status("Water changed. Try again.");
             }
         }
     }
 
-    /// Set water to an exact ml value by adding or removing entries.
+    /// Bring water to an exact ml value by adding or removing the difference,
+    /// so what another program logs at the same time still counts.
     fn set_water_to(&mut self, target_ml: i32) {
-        let before = self.db.daily_water(self.selected_date);
+        let Some(before) = self.water_now() else {
+            return;
+        };
         let diff = target_ml - before;
-        if diff != 0 {
+        if self.water_drag_start_ml.is_some() {
+            self.water_drag_ml = Some(target_ml);
+        } else if diff != 0 {
             let Some(change) = self.check_write(self.db.change_water(self.selected_date, diff))
             else {
                 return;
             };
+            // Another program took the last of it away first.
+            if change.is_empty() {
+                return;
+            }
             self.push_undo(UndoAction::Water(change));
         }
-        let after = self.db.daily_water(self.selected_date);
+        let Some(after) = self.water_drag_ml.or_else(|| self.water_now()) else {
+            return;
+        };
         // Show change from drag start if dragging, otherwise from before this action
         let reference = self.water_drag_start_ml.unwrap_or(before);
         let change = after - reference;
@@ -2301,10 +2830,10 @@ impl App {
     }
 
     /// Copy the current multi-select selection.
-    fn copy_selection(&mut self) {
+    fn copy_selection(&mut self) -> bool {
         let (lo, hi) = match self.selection_range() {
             Some(range) => range,
-            None => return,
+            None => return false,
         };
 
         // Collect all meals that have selected rows, and track if any MealHeaders are selected
@@ -2335,6 +2864,15 @@ impl App {
             }
         }
 
+        if selected_meals.len() > 1 || has_meal_header {
+            let result = self.db.clipboard_meals(self.selected_date, &selected_meals);
+            let Some(meals) = self.check_write(result) else {
+                return false;
+            };
+            self.clipboard_meals = meals;
+        } else {
+            self.clipboard_meals.clear();
+        }
         if selected_meals.len() > 1 {
             // Multiple meals — copy whole meals with all their entries
             self.clipboard = self
@@ -2355,7 +2893,6 @@ impl App {
                 .filter(|e| selected_meals.contains(&e.meal))
                 .map(|e| e.id)
                 .collect();
-            self.clipboard_meals = selected_meals;
             self.clipboard_mode = ClipboardMode::Day;
             self.clipboard_source_meal = None;
         } else if has_meal_header && selected_meals.len() == 1 {
@@ -2379,7 +2916,6 @@ impl App {
                 .filter(|e| e.meal == meal)
                 .map(|e| e.id)
                 .collect();
-            self.clipboard_meals = vec![meal.clone()];
             self.clipboard_mode = ClipboardMode::Meal;
             self.clipboard_source_meal = Some(meal);
         } else {
@@ -2396,7 +2932,6 @@ impl App {
                 })
                 .collect();
             self.clipboard_source_ids = selected_entry_ids;
-            self.clipboard_meals = selected_meals;
             self.clipboard_mode = ClipboardMode::Entry;
             self.clipboard_source_meal = None;
         }
@@ -2404,6 +2939,7 @@ impl App {
         let count = self.clipboard.len();
         self.set_status(&format!("Copied {} entries — Ctrl+V to paste", count));
         self.selection_anchor = None;
+        true
     }
 
     /// Cut (copy + delete) the entry at the current cursor position.
@@ -2427,7 +2963,7 @@ impl App {
             meals: Vec::new(),
         });
         self.refresh_diary();
-        self.set_status("Cut entry (Ctrl+Z to undo)");
+        self.set_status("Cut entry · Ctrl+Z to undo");
     }
 
     fn cut_current_meal(&mut self) {
@@ -2437,8 +2973,7 @@ impl App {
     }
 
     fn cut_selection(&mut self) {
-        if self.selection_range().is_some() {
-            self.copy_selection();
+        if self.copy_selection() {
             self.cut_copied_rows();
         }
     }
@@ -2467,10 +3002,10 @@ impl App {
         });
         self.refresh_diary();
         if self.clipboard_mode == ClipboardMode::Meal {
-            self.set_status("Cut meal (Ctrl+Z to undo)");
+            self.set_status("Cut meal · Ctrl+Z to undo");
         } else {
             self.set_status(&format!(
-                "Cut {} entries (Ctrl+Z to undo)",
+                "Cut {} entries · Ctrl+Z to undo",
                 self.clipboard.len()
             ));
         }
@@ -2488,7 +3023,7 @@ impl App {
                     serving_unit: entry.serving_unit.clone(),
                     gram_weight: entry.gram_weight,
                 }];
-                self.clipboard_meals = vec![meal];
+                self.clipboard_meals.clear();
                 self.clipboard_mode = ClipboardMode::Entry;
                 self.clipboard_source_ids = vec![entry.id];
                 self.clipboard_source_meal = None;
@@ -2509,6 +3044,12 @@ impl App {
             _ => None,
         };
         if let Some(meal) = meal_name {
+            let result = self
+                .db
+                .clipboard_meals(self.selected_date, std::slice::from_ref(&meal));
+            let Some(meals) = self.check_write(result) else {
+                return false;
+            };
             self.clipboard = self
                 .diary_entries
                 .iter()
@@ -2521,7 +3062,7 @@ impl App {
                     gram_weight: e.gram_weight,
                 })
                 .collect();
-            self.clipboard_meals = vec![meal.clone()];
+            self.clipboard_meals = meals;
             self.clipboard_mode = ClipboardMode::Meal;
             self.clipboard_source_ids = self
                 .diary_entries
@@ -2553,6 +3094,10 @@ impl App {
 
     /// Copy current day's entries and meal structure to the clipboard.
     fn copy_current_day(&mut self) {
+        let result = self.db.clipboard_meals(self.selected_date, &self.meals);
+        let Some(meals) = self.check_write(result) else {
+            return;
+        };
         self.clipboard = self
             .diary_entries
             .iter()
@@ -2564,8 +3109,9 @@ impl App {
                 gram_weight: e.gram_weight,
             })
             .collect();
-        self.clipboard_meals = self.meals.clone();
+        self.clipboard_meals = meals;
         self.clipboard_mode = ClipboardMode::Day;
+        self.clipboard_source_meal = None;
         self.clipboard_source_ids = self.diary_entries.iter().map(|e| e.id).collect();
         self.clipboard_source_date = Some(self.selected_date);
         let count = self.clipboard.len();
@@ -2577,7 +3123,7 @@ impl App {
 
     /// Paste entries into the active meal, or whole meals after it.
     fn paste_day(&mut self) {
-        if self.clipboard.is_empty() && self.clipboard_mode != ClipboardMode::Meal {
+        if !self.has_clipboard() {
             self.set_status("Nothing to paste — use Ctrl+C to copy first");
             return;
         }
@@ -2607,13 +3153,13 @@ impl App {
                     format!("{count} entries into {target}")
                 }
             }
-            [meal] => format!("\"{meal}\""),
+            [meal] => format!("\"{}\"", meal.name),
             meals => format!("{} meals", meals.len()),
         };
         self.push_undo(UndoAction::Paste(paste));
         self.clear_clipboard();
         self.refresh_diary();
-        self.set_status(&format!("Pasted {message} (Ctrl+Z to undo)"));
+        self.set_status(&format!("Pasted {message} · Ctrl+Z to undo"));
     }
 
     /// Clone the previous day's entries to the current day. Destructive —
@@ -2636,7 +3182,14 @@ impl App {
     /// A clone can require confirmation. An overlay never removes existing rows.
     fn transfer_day(&mut self, from: NaiveDate, to: NaiveDate, clone: Option<bool>) {
         let (verb, result) = match clone {
-            Some(replace) => ("Cloned", self.db.clone_day_report(from, to, replace)),
+            Some(true) => {
+                let answered = self.if_unchanged(|db| db.clone_day_report(from, to, true));
+                let Some(result) = answered else {
+                    return;
+                };
+                ("Cloned", result)
+            }
+            Some(false) => ("Cloned", self.db.clone_day_report(from, to, false)),
             None => ("Copied", self.db.copy_day_report(from, to)),
         };
         match result {
@@ -2652,7 +3205,7 @@ impl App {
                     "{verb} {} entries and {} activities from {}",
                     counts.foods,
                     counts.activities,
-                    from.format("%b %-d")
+                    self.short_date(from)
                 ));
             }
             Err(e) => self.set_status(&format!("Error: {e}")),
@@ -2665,16 +3218,13 @@ impl App {
         if matches!(self.db.has_day_content(self.selected_date), Ok(false)) {
             self.clone_previous_day(false);
         } else {
-            self.input_mode = InputMode::ConfirmClonePreviousDay;
+            self.ask(InputMode::ConfirmClonePreviousDay);
         }
     }
 
     fn handle_confirm_clone_previous_day_key(&mut self, key: KeyEvent) {
         match key.code {
-            KeyCode::Char('y') | KeyCode::Enter => {
-                self.clone_previous_day(true);
-                self.input_mode = InputMode::Normal;
-            }
+            KeyCode::Char('y') | KeyCode::Enter => self.clone_previous_day(true),
             _ => {
                 self.input_mode = InputMode::Normal;
                 self.set_status("Clone cancelled");
@@ -2682,92 +3232,227 @@ impl App {
         }
     }
 
-    fn handle_water_input_key(&mut self, key: KeyEvent) {
-        match key.code {
-            KeyCode::Esc => {
-                self.input_mode = InputMode::Normal;
-                self.input_buffer.clear();
-            }
-            KeyCode::Char(c) if c.is_ascii_digit() => {
-                self.input_buffer.push(c);
-            }
-            KeyCode::Backspace => {
-                self.input_buffer.pop();
-            }
-            KeyCode::Enter => {
-                if let Ok(ml) = self.input_buffer.parse::<i32>() {
-                    if ml > 0 {
-                        let Some(change) =
-                            self.check_write(self.db.change_water(self.selected_date, ml))
-                        else {
-                            return;
-                        };
-                        self.push_undo(UndoAction::Water(change));
-                        let total = self.db.daily_water(self.selected_date);
-                        self.set_status(&format!(
-                            "+{}ml water ({:.1}L today) Ctrl+Z to undo",
-                            ml,
-                            total as f64 / 1000.0
-                        ));
-                    }
-                }
-                self.input_mode = InputMode::Normal;
-                self.input_buffer.clear();
-            }
+    /// Ask before the day or meal is replaced or removed, and remember what
+    /// it held.
+    fn ask(&mut self, question: InputMode) {
+        let revision = self.asked_about(question);
+        let counts = self.db.day_counts(self.selected_date);
+        let Some((revision, counts)) = self.read(revision.and_then(|r| Ok((r, counts?)))) else {
+            return;
+        };
+        // The question shows the rows as they are now.
+        self.refresh_diary();
+        self.asked_revision = revision;
+        self.pending_clear = Some(counts);
+        let gone = question == InputMode::ConfirmDeleteMeal
+            && !self.meals.contains(&self.deleting_meal_name);
+        self.input_mode = if gone { InputMode::Normal } else { question };
+    }
+
+    fn asked_about(&self, question: InputMode) -> Result<String> {
+        match question {
+            InputMode::ConfirmDeleteMeal => self
+                .db
+                .meal_revision(self.selected_date, &self.deleting_meal_name),
+            InputMode::ConfirmCloneDayToToday => self.db.day_revision(Local::now().date_naive()),
+            _ => self.db.day_revision(self.selected_date),
+        }
+    }
+
+    /// Do what the open question asked. When another program has changed the
+    /// day since, ask again about what is there now.
+    fn if_unchanged<R>(&mut self, act: impl FnOnce(&Database) -> Result<R>) -> Option<Result<R>> {
+        let question = self.input_mode;
+        let result = self.db.save_over(
+            Some(&self.asked_revision),
+            |_| self.asked_about(question),
+            act,
+        );
+        if matches!(&result, Err(error) if ChangedElsewhere::is_in(error)) {
+            self.ask(question);
+            self.set_status("Changed elsewhere.");
+            return None;
+        }
+        self.input_mode = InputMode::Normal;
+        Some(result)
+    }
+
+    /// Show one of the day's values in its own field.
+    fn open_field(&mut self, mode: InputMode, text: String) {
+        self.input_mode = mode;
+        self.replace_anyway = false;
+        self.field_opened.clone_from(&text);
+        self.input_buffer = text;
+    }
+
+    /// The same for a number, with the value the text stands for.
+    fn open_number_field(
+        &mut self,
+        mode: InputMode,
+        value: Result<Option<f64>>,
+        text: impl FnOnce(f64) -> String,
+    ) {
+        if let Some(value) = self.read(value) {
+            self.field_seen = value;
+            self.open_field(mode, value.map(text).unwrap_or_default());
+        }
+    }
+
+    /// Save one of the day's values, over the one its field opened with.
+    fn save_day_value<T: PartialEq, R>(
+        &mut self,
+        seen: T,
+        now: impl FnOnce(&Database, NaiveDate) -> Result<T>,
+        save: impl FnOnce(&Database, NaiveDate) -> Result<R>,
+    ) -> bool {
+        let day = self.selected_date;
+        let saved = self.save_field(seen, |db| now(db, day), |db| save(db, day));
+        if saved.is_some() {
+            self.undo_stack.clear();
+        }
+        saved.is_some()
+    }
+
+    fn close_field(&mut self) {
+        self.input_mode = InputMode::Normal;
+        self.input_buffer.clear();
+    }
+
+    /// A click beside an open field keeps what was typed, as Enter does. Only
+    /// Enter replaces what was changed elsewhere.
+    fn leave_field(&mut self) {
+        self.replace_anyway = false;
+        match self.input_mode {
+            InputMode::NoteInput => self.save_note_input(),
+            InputMode::SleepInput => self.save_sleep_input(),
+            InputMode::WeightInput => self.save_weight_input(),
+            InputMode::BodyFatInput => self.save_body_fat_input(),
+            InputMode::QuickCalories if self.input_buffer.is_empty() => self.close_field(),
+            InputMode::QuickCalories => self.save_quick_calories(),
             _ => {}
         }
     }
 
+    fn open_sleep_input(&mut self) {
+        let hours = self.db.sleep_on(self.selected_date);
+        self.open_number_field(InputMode::SleepInput, hours, |h| format!("{h:.1}"));
+    }
+
+    fn save_sleep_input(&mut self) {
+        if self.input_buffer != self.field_opened {
+            let hours = if self.input_buffer.trim().is_empty() {
+                None
+            } else {
+                match parse_sleep_input(&self.input_buffer) {
+                    Ok(hours) => Some(hours),
+                    Err(error) => return self.refuse(error),
+                }
+            };
+            let saved =
+                self.save_day_value(self.field_seen, Database::sleep_on, |db, day| match hours {
+                    Some(hours) => db.log_sleep(day, hours),
+                    None => db.delete_sleep(day).map(|_| ()),
+                });
+            if !saved {
+                return;
+            }
+            self.set_status(&match hours {
+                Some(hours) => format!("😴 Sleep: {}", format_sleep_hm(hours)),
+                None => "😴 Sleep cleared".into(),
+            });
+        }
+        self.close_field();
+    }
+
     fn handle_sleep_input_key(&mut self, key: KeyEvent) {
         match key.code {
-            KeyCode::Esc => {
-                self.input_mode = InputMode::Normal;
-                self.input_buffer.clear();
-            }
+            KeyCode::Esc => self.close_field(),
             // ':' so the field takes 7:30 as well as 7.5 — nobody thinks
             // of a night's sleep as a decimal.
-            KeyCode::Char(c) if c.is_ascii_digit() || c == '.' || c == ':' => {
+            KeyCode::Char(c) if number_key(c) || c == ':' => {
                 self.input_buffer.push(c);
             }
             KeyCode::Backspace => {
                 self.input_buffer.pop();
             }
-            KeyCode::Enter => {
-                if self.input_buffer.trim().is_empty() {
-                    // Empty + Enter clears the day's entry, mirroring
-                    // the diary note flow.
-                    self.diary_write(self.db.delete_sleep(self.selected_date));
-                    self.set_status("😴 Sleep cleared");
-                } else if let Some(hours) = parse_sleep_input(&self.input_buffer) {
-                    self.diary_write(self.db.log_sleep(self.selected_date, hours));
-                    self.set_status(&format!("😴 Sleep: {}", format_sleep_hm(hours)));
-                } else {
-                    self.set_status("Enter sleep as 7.5 or 7:30 (up to 24h)");
-                }
-                self.input_mode = InputMode::Normal;
-                self.input_buffer.clear();
-            }
+            KeyCode::Enter => self.save_sleep_input(),
             _ => {}
         }
+    }
+
+    fn open_note_input(&mut self) {
+        let Some(note) = self.read(self.db.note_on(self.selected_date)) else {
+            return;
+        };
+        self.open_field(InputMode::NoteInput, note.unwrap_or_default());
+        let draft = self.db.get_setting(&self.note_draft_key());
+        if let Some((opened, text)) = draft.and_then(|d| serde_json::from_str(&d).ok()) {
+            self.field_opened = opened;
+            self.input_buffer = text;
+        }
+    }
+
+    /// The setting that keeps the day's unsaved note: the text its field
+    /// opened with, and the text typed.
+    fn note_draft_key(&self) -> String {
+        format!("note_draft/{}", self.selected_date)
+    }
+
+    /// Keep an open note when the terminal closes, for the next time its
+    /// field opens.
+    fn keep_note_draft(&self) {
+        if self.input_mode != InputMode::NoteInput {
+            return;
+        }
+        if self.input_buffer == self.field_opened {
+            self.drop_note_draft();
+        } else {
+            let draft = serde_json::json!([self.field_opened, self.input_buffer]);
+            let _ = self
+                .db
+                .set_setting(&self.note_draft_key(), &draft.to_string());
+        }
+    }
+
+    fn drop_note_draft(&self) {
+        let key = self.note_draft_key();
+        if self.db.get_setting(&key).is_some() {
+            // A cleared setting would keep its text.
+            let _ = self
+                .db
+                .conn()
+                .execute("DELETE FROM app_settings WHERE key = ?1", [key]);
+        }
+    }
+
+    fn save_note_input(&mut self) {
+        if self.input_buffer != self.field_opened {
+            let (opened, note) = (self.field_opened.clone(), self.input_buffer.clone());
+            let saved = self.save_day_value(
+                opened,
+                |db, day| Ok(db.note_on(day)?.unwrap_or_default()),
+                |db, day| db.save_note(day, &note),
+            );
+            if !saved {
+                return;
+            }
+            if self.input_buffer.trim().is_empty() {
+                self.set_status("📝 Note cleared");
+            } else {
+                self.set_status("📝 Note saved");
+            }
+        }
+        self.drop_note_draft();
+        self.close_field();
     }
 
     fn handle_note_input_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Esc => {
-                self.input_mode = InputMode::Normal;
-                self.input_buffer.clear();
+                self.drop_note_draft();
+                self.close_field();
             }
-            KeyCode::Enter => {
-                let note = self.input_buffer.clone();
-                self.diary_write(self.db.save_note(self.selected_date, &note));
-                if note.trim().is_empty() {
-                    self.set_status("📝 Note cleared");
-                } else {
-                    self.set_status("📝 Note saved");
-                }
-                self.input_mode = InputMode::Normal;
-                self.input_buffer.clear();
-            }
+            KeyCode::Enter => self.save_note_input(),
             KeyCode::Char(c) => {
                 self.input_buffer.push(c);
             }
@@ -2919,7 +3604,7 @@ impl App {
         actions.push(("y", "Copy food and meal layout"));
         actions.push(("c", "Copy previous day (overlay)"));
         actions.push(("r", "Clone previous day (replace)"));
-        if !self.clipboard.is_empty() || self.clipboard_mode == ClipboardMode::Meal {
+        if self.has_clipboard() {
             actions.push(("p", "Paste"));
         }
         if self.selected_date != today {
@@ -2928,7 +3613,7 @@ impl App {
         }
         if !self.diary_entries.is_empty()
             || !self.daily_activities.is_empty()
-            || self.db.has_day_content(self.selected_date).unwrap_or(false)
+            || self.drawn(self.db.has_day_content(self.selected_date))
         {
             actions.push(("x", "Clear day"));
         }
@@ -2982,7 +3667,7 @@ impl App {
             "p" => self.paste_day(),
             "t" => self.copy_day_to_today(),
             "T" => self.clone_day_to_today_with_confirm(),
-            "x" => self.confirm_clear_day(),
+            "x" => self.ask(InputMode::ConfirmClearDay),
             "s" => self.open_save_day_template_prompt(),
             "a" => self.open_apply_day_template_picker(),
             _ => {}
@@ -3026,16 +3711,13 @@ impl App {
         if matches!(self.db.has_day_content(today), Ok(false)) {
             self.clone_day_to_today(false);
         } else {
-            self.input_mode = InputMode::ConfirmCloneDayToToday;
+            self.ask(InputMode::ConfirmCloneDayToToday);
         }
     }
 
     fn handle_confirm_clone_day_to_today_key(&mut self, key: KeyEvent) {
         match key.code {
-            KeyCode::Char('y') | KeyCode::Enter => {
-                self.clone_day_to_today(true);
-                self.input_mode = InputMode::Normal;
-            }
+            KeyCode::Char('y') | KeyCode::Enter => self.clone_day_to_today(true),
             _ => {
                 self.input_mode = InputMode::Normal;
                 self.set_status("Clone cancelled");
@@ -3045,12 +3727,8 @@ impl App {
 
     fn handle_confirm_clear_day_key(&mut self, key: KeyEvent) {
         match key.code {
-            KeyCode::Char('y') | KeyCode::Enter => {
-                self.clear_current_day();
-                self.input_mode = InputMode::Normal;
-            }
+            KeyCode::Char('y') | KeyCode::Enter => self.clear_current_day(),
             _ => {
-                self.pending_clear = None;
                 self.input_mode = InputMode::Normal;
                 self.set_status("Clear cancelled");
             }
@@ -3061,7 +3739,9 @@ impl App {
     /// value from `app_settings.water_target_ml` if set, otherwise the
     /// built-in default.
     pub fn water_target_ml(&self) -> i32 {
-        nutrition::water_target_ml(&self.db)
+        let own = self.drawn(self.db.custom_target(nutrition::WATER_METRIC_ID));
+        own.and_then(|(target, _)| target)
+            .unwrap_or(nutrition::DEFAULT_WATER_TARGET_ML.round()) as i32
     }
 
     /// Write every diary entry to a CSV file in the user's home directory
@@ -3095,9 +3775,10 @@ impl App {
             "date,meal,food,serving_qty,serving_unit,grams,calories_kcal,protein_g,carbs_g,fat_g"
         )?;
         for e in &entries {
-            // CSV-escape fields that may contain commas or quotes.
+            // CSV-escape fields that may contain commas, quotes or line breaks.
             let esc = |s: &str| -> String {
-                if s.contains(',') || s.contains('"') || s.contains('\n') {
+                let s = crate::food::csv_text(s);
+                if s.contains([',', '"', '\n', '\r']) {
                     format!("\"{}\"", s.replace('"', "\"\""))
                 } else {
                     s.to_string()
@@ -3105,60 +3786,62 @@ impl App {
             };
             writeln!(
                 file,
-                "{},{},{},{:.3},{},{:.1},{},{},{},{}",
+                "{},{},{},{},{},{},{},{},{},{}",
                 e.date.format("%Y-%m-%d"),
                 esc(&e.meal),
                 esc(&e.food_name),
                 e.serving_qty,
                 esc(e.serving_unit.as_deref().unwrap_or("")),
-                e.gram_weight,
+                e.grams().map(|g| g.to_string()).unwrap_or_default(),
                 crate::food::csv_value(e.calories, 1),
                 crate::food::csv_value(e.protein, 2),
                 crate::food::csv_value(e.carbs, 2),
                 crate::food::csv_value(e.fat, 2),
             )?;
         }
-        file.flush()?;
+        file.sync_all()?;
         Ok(path)
     }
 
     /// Delete a food entry immediately (no confirm popup). Pushes an
     /// undo action so Ctrl+Z still restores it.
-    fn delete_food_entry_now(&mut self, date: NaiveDate, id: i64) {
-        if self
-            .check_write(self.db.delete_confirmed(date, id, false))
-            .is_some()
-        {
-            self.push_undo(UndoAction::DeleteEntry { entry_id: id });
-            self.set_status("Entry deleted (Ctrl+Z to undo)");
+    fn delete_food_entry_now(&mut self, entry: &DiaryEntry) {
+        if self.check_write(self.db.delete_seen_entry(entry)).is_some() {
+            self.push_undo(UndoAction::DeleteEntry { entry_id: entry.id });
+            self.set_status("Entry deleted · Ctrl+Z to undo");
         }
         self.refresh_diary();
     }
 
-    fn delete_activity_now(&mut self, date: NaiveDate, id: i64) {
-        self.diary_write(self.db.delete_confirmed(date, id, true));
-        self.set_status("Activity deleted");
+    fn delete_activity_now(&mut self, seen: &ActivityEntry) {
+        let deleted = self.db.save_over(
+            Some(&Some(seen.clone())),
+            |db| db.activity(seen.id),
+            |db| db.delete_confirmed(seen.date, seen.id, true),
+        );
+        if self.check_write(deleted).is_some() {
+            self.push_undo(UndoAction::DeleteActivity { id: seen.id });
+            self.set_status("Activity deleted · Ctrl+Z to undo");
+        }
         self.refresh_diary();
     }
 
     fn handle_confirm_delete_entry_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Char('y') | KeyCode::Enter => {
-                if let Some(pd) = self.pending_delete.take() {
-                    match pd {
-                        PendingDelete::FoodEntry { date, id, .. } => {
-                            self.delete_food_entry_now(date, id)
-                        }
-                        PendingDelete::Activity { date, id, .. } => {
-                            self.delete_activity_now(date, id)
-                        }
-                    }
-                }
                 self.input_mode = InputMode::Normal;
+                match self.pending_delete.take() {
+                    Some(PendingDelete::FoodEntry(entry)) => self.delete_food_entry_now(&entry),
+                    Some(PendingDelete::Activity(activity)) => self.delete_activity_now(&activity),
+                    Some(PendingDelete::Template { id, name }) => self.delete_template(id, &name),
+                    None => {}
+                }
             }
             _ => {
-                self.pending_delete = None;
-                self.input_mode = InputMode::Normal;
+                self.input_mode = match self.pending_delete.take() {
+                    Some(PendingDelete::Template { .. }) => InputMode::ApplyDayTemplate,
+                    _ => InputMode::Normal,
+                };
                 self.set_status("Delete cancelled");
             }
         }
@@ -3167,13 +3850,20 @@ impl App {
     fn handle_confirm_delete_meal_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Char('y') | KeyCode::Enter => {
-                let meal = self.deleting_meal_name.clone();
-                let deleted = self.db.soft_delete_meal(self.selected_date, &meal);
-                self.diary_write(deleted);
-
-                self.input_mode = InputMode::Normal;
+                let (day, meal) = (self.selected_date, self.deleting_meal_name.clone());
+                let Some(deleted) = self.if_unchanged(|db| db.soft_delete_meal(day, &meal)) else {
+                    return;
+                };
+                if let Some((entry_ids, meals)) = self.check_write(deleted) {
+                    self.set_status(&format!("Deleted meal \"{meal}\" · Ctrl+Z to undo"));
+                    self.push_undo(UndoAction::DeleteMeal {
+                        date: day,
+                        name: meal,
+                        entry_ids,
+                        meals,
+                    });
+                }
                 self.refresh_diary();
-                self.set_status(&format!("Deleted meal \"{}\"", meal));
             }
             _ => {
                 self.input_mode = InputMode::Normal;
@@ -3181,9 +3871,6 @@ impl App {
             }
         }
     }
-
-    #[cfg(test)]
-    pub const OPTIONS_COUNT: usize = 18;
 
     /// Rows the nutrient targets popup advances on PgUp/PgDn. Sized
     /// to roughly one screenful of the 48-col popup on a standard
@@ -3204,90 +3891,24 @@ impl App {
     pub const OPT_EDIT_TARGETS: usize = 11;
     pub const OPT_RESET_TARGETS: usize = 12;
     pub const OPT_LEGAL: usize = 13;
-    pub fn options_cursor_line(&self, cursor: usize) -> u16 {
-        let mut line: u16 = 0;
-        // DISPLAY: header + 4 rows
-        line += 1; // header
-        for idx in [
-            Self::OPT_DESC,
-            Self::OPT_BREAKDOWN,
-            Self::OPT_OTHER,
-            Self::OPT_TEF,
-        ] {
-            if cursor == idx {
-                return line;
-            }
-            line += 1;
-        }
-        line += 1; // separator
-                   // BEHAVIOR: header + 4 rows
-        line += 1;
-        for idx in [
-            Self::OPT_CONFIRM_DELETE,
-            Self::OPT_SHOW_WATER,
-            Self::OPT_SHOW_NOTES,
-        ] {
-            if cursor == idx {
-                return line;
-            }
-            line += 1;
-        }
-        line += 1; // separator
-                   // APPEARANCE: header + 3 rows
-        line += 1;
-        for idx in [
-            Self::OPT_THEME,
-            Self::OPT_WEIGHT_UNIT,
-            Self::OPT_HEIGHT_UNIT,
-        ] {
-            if cursor == idx {
-                return line;
-            }
-            line += 1;
-        }
-        line += 1; // separator
-                   // DATA: header + 1 row
-        line += 1;
-        if cursor == Self::OPT_EXPORT_CSV {
-            return line;
-        }
-        line += 1;
-        line += 1; // separator
-        line += 1;
-        if cursor == Self::OPT_EDIT_TARGETS {
-            return line;
-        }
-        line += 1;
-        if cursor == Self::OPT_RESET_TARGETS {
-            return line;
-        }
-        line += 1;
-        line += 1; // separator
-                   // ABOUT: header + 1 row
-        line += 1;
-        if cursor == Self::OPT_LEGAL {
-            return line;
-        }
-        line
+    pub const OPT_SYNC: usize = 14;
+    pub const OPT_UPDATES: usize = 15;
+    pub const OPT_ONLINE: usize = 16;
+    pub const OPT_BACKUPS: usize = 17;
+    pub const OPT_DETAILS: usize = 18;
+
+    fn step_options(&mut self, forward: bool) {
+        let options = ui::options::SECTIONS
+            .iter()
+            .flat_map(|(_, options)| *options);
+        let order: Vec<usize> = options.copied().collect();
+        let here = order.iter().position(|&i| i == self.options_cursor);
+        let step = if forward { 1 } else { order.len() - 1 };
+        self.options_cursor = order[(here.unwrap_or(0) + step) % order.len()];
     }
-    fn options_visible_in_render_order(&self) -> Vec<usize> {
-        let mut order = vec![
-            Self::OPT_DESC,
-            Self::OPT_BREAKDOWN,
-            Self::OPT_OTHER,
-            Self::OPT_TEF,
-            Self::OPT_CONFIRM_DELETE,
-            Self::OPT_SHOW_WATER,
-            Self::OPT_SHOW_NOTES,
-            Self::OPT_THEME,
-            Self::OPT_WEIGHT_UNIT,
-            Self::OPT_HEIGHT_UNIT,
-            Self::OPT_EXPORT_CSV,
-        ];
-        order.push(Self::OPT_EDIT_TARGETS);
-        order.push(Self::OPT_RESET_TARGETS);
-        order.push(Self::OPT_LEGAL);
-        order
+
+    pub(crate) fn take_copied(&mut self) -> Option<String> {
+        self.to_copy.take()
     }
 
     fn cycle_theme(&mut self, forward: bool) {
@@ -3305,24 +3926,9 @@ impl App {
 
     fn handle_options_key(&mut self, key: KeyEvent) {
         match key.code {
-            KeyCode::Down => {
-                let order = self.options_visible_in_render_order();
-                let pos = order
-                    .iter()
-                    .position(|&i| i == self.options_cursor)
-                    .unwrap_or(0);
-                let next = (pos + 1) % order.len();
-                self.options_cursor = order[next];
-            }
-            KeyCode::Up => {
-                let order = self.options_visible_in_render_order();
-                let pos = order
-                    .iter()
-                    .position(|&i| i == self.options_cursor)
-                    .unwrap_or(0);
-                let prev = (pos + order.len() - 1) % order.len();
-                self.options_cursor = order[prev];
-            }
+            KeyCode::Char('s') | KeyCode::F(8) => self.open_sync(),
+            KeyCode::Char('u') => self.open_updates(),
+            KeyCode::Down | KeyCode::Up => self.step_options(key.code == KeyCode::Down),
             KeyCode::Right | KeyCode::Left => {
                 if self.options_cursor == Self::OPT_THEME {
                     self.cycle_theme(key.code == KeyCode::Right);
@@ -3367,10 +3973,10 @@ impl App {
                     }
                     Self::OPT_TEF => {
                         // Persist on user_profile so it survives restarts.
-                        self.tef_enabled = !self.tef_enabled;
-                        let mut profile = self.db.get_profile().unwrap_or_default();
-                        profile.tef_enabled = self.tef_enabled;
-                        self.check_write(self.db.save_profile(&profile));
+                        let saved = self.change_profile(|p| p.tef_enabled = !p.tef_enabled);
+                        if let Some(profile) = saved {
+                            self.tef_enabled = profile.tef_enabled;
+                        }
                     }
                     Self::OPT_CONFIRM_DELETE => {
                         self.confirm_before_delete = !self.confirm_before_delete;
@@ -3397,6 +4003,7 @@ impl App {
                         // Notes row is part of the diary rows list; rebuild.
                         self.rebuild_diary_rows();
                     }
+                    Self::OPT_ONLINE => self.toggle_online(),
                     Self::OPT_THEME => self.cycle_theme(true),
                     Self::OPT_WEIGHT_UNIT => {
                         self.weight_unit_kg = !self.weight_unit_kg;
@@ -3412,17 +4019,24 @@ impl App {
                                 .set_setting_bool("height_unit_cm", self.height_unit_cm),
                         );
                     }
+                    Self::OPT_BACKUPS => {
+                        let on = !self.automatic_backups.enabled;
+                        self.check_write(self.db.set_setting_bool(crate::backups::SETTING, on));
+                        self.automatic_backups = crate::backups::Status::read(&self.db);
+                    }
                     Self::OPT_EXPORT_CSV => {
                         match self.export_diary_csv() {
                             Ok(path) => {
-                                self.set_status(&format!("Exported to {}", path.display()));
+                                self.set_status(&format!("Diary exported │ {}", path.display()));
                             }
                             Err(e) => {
-                                self.set_status(&format!("Export failed: {}", e));
+                                self.set_status(&format!("Export failed │ {e}"));
                             }
                         }
                         self.input_mode = InputMode::Normal;
                     }
+                    Self::OPT_SYNC => self.open_sync(),
+                    Self::OPT_UPDATES => self.open_updates(),
                     Self::OPT_EDIT_TARGETS => {
                         // Open nutrient targets editor. Water (-2) is
                         // editable (daily hydration target in ml), but
@@ -3431,6 +4045,7 @@ impl App {
                         self.target_list = Self::editable_target_ids();
                         self.target_cursor = 0;
                         self.target_filter.clear();
+                        self.status_msg = None;
                         self.target_popup_return_mode = InputMode::Options;
                         self.input_mode = InputMode::NutrientTargets;
                     }
@@ -3438,9 +4053,18 @@ impl App {
                         self.target_list = Self::editable_target_ids();
                         self.target_cursor = 0;
                         self.target_filter.clear();
+                        self.status_msg = None;
                         self.target_popup_return_mode = InputMode::Options;
                         self.target_confirm_revert = Some(-1);
                         self.input_mode = InputMode::NutrientTargets;
+                    }
+                    Self::OPT_DETAILS => {
+                        let dir = Database::resolve_data_dir(self.config.data_dir.as_ref());
+                        let screen = crossterm::terminal::size().unwrap_or((80, 24));
+                        self.details = crate::details::Details::read(&dir)
+                            .text(screen, self.theme.preset_name);
+                        self.to_copy = Some(self.details.clone());
+                        self.input_mode = InputMode::Details;
                     }
                     Self::OPT_LEGAL => {
                         self.legal_scroll = 0;
@@ -3473,31 +4097,60 @@ impl App {
         }
     }
 
-    fn handle_first_run_disclaimer_key(&mut self, key: KeyEvent) {
-        match key.code {
-            KeyCode::Enter | KeyCode::Char('a') | KeyCode::Char('A') => {
-                let now = chrono::Local::now().to_rfc3339();
-                self.check_write(self.db.set_setting(crate::legal::ACK_SETTING_KEY, &now));
+    fn handle_first_run_key(&mut self, key: KeyEvent) {
+        use InputMode::{FirstRunDetails, FirstRunDisclaimer, FirstRunStorage};
+        use KeyCode::*;
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            return;
+        }
+        match (self.input_mode, key.code) {
+            (FirstRunStorage, Up | Left | Char('k')) => self.sync_panel.first_hosted = false,
+            (FirstRunStorage, Down | Right | Char('j')) => self.sync_panel.first_hosted = true,
+            (FirstRunStorage, Tab | BackTab) => {
+                self.sync_panel.first_hosted = !self.sync_panel.first_hosted;
+            }
+            (FirstRunStorage, Enter) => self.input_mode = FirstRunDisclaimer,
+            (FirstRunStorage, Esc | Char('q')) => self.should_quit = true,
+            (FirstRunDisclaimer, Esc) if !self.sync_panel.existing_setup => {
+                self.input_mode = FirstRunStorage;
+            }
+            (FirstRunDisclaimer, Char('d' | 'D')) => {
                 self.first_run_disclaimer_scroll = 0;
+                self.input_mode = FirstRunDetails;
+            }
+            (FirstRunDisclaimer, Enter | Char('a' | 'A')) => {
+                let now = chrono::Local::now().to_rfc3339();
+                if self
+                    .check_write(self.db.set_setting(crate::legal::ACK_SETTING_KEY, &now))
+                    .is_none()
+                {
+                    return;
+                }
                 self.input_mode = InputMode::Normal;
+                if self.sync_panel.first_hosted {
+                    self.open_sync();
+                }
             }
-            KeyCode::Down | KeyCode::Char('j') => {
-                self.first_run_disclaimer_scroll =
-                    self.first_run_disclaimer_scroll.saturating_add(1);
+            (FirstRunDetails, Esc | Enter | Char('d' | 'D' | 'q')) => {
+                self.first_run_disclaimer_scroll = 0;
+                self.input_mode = FirstRunDisclaimer;
             }
-            KeyCode::Up | KeyCode::Char('k') => {
-                self.first_run_disclaimer_scroll =
-                    self.first_run_disclaimer_scroll.saturating_sub(1);
+            (FirstRunDetails, code) => {
+                let end = self.first_run_scroll_limit.get();
+                let top = self.first_run_disclaimer_scroll.min(end);
+                self.first_run_disclaimer_scroll = match code {
+                    Down | Char('j') => top.saturating_add(1).min(end),
+                    Up | Char('k') => top.saturating_sub(1),
+                    PageDown => top.saturating_add(8).min(end),
+                    PageUp => top.saturating_sub(8),
+                    Home => 0,
+                    End => end,
+                    _ => top,
+                };
             }
-            KeyCode::PageDown => {
-                self.first_run_disclaimer_scroll =
-                    self.first_run_disclaimer_scroll.saturating_add(8);
-            }
-            KeyCode::PageUp => {
-                self.first_run_disclaimer_scroll =
-                    self.first_run_disclaimer_scroll.saturating_sub(8);
-            }
-            KeyCode::Home => self.first_run_disclaimer_scroll = 0,
             _ => {}
         }
     }
@@ -3510,7 +4163,7 @@ impl App {
             .collect()
     }
 
-    fn filtered_target_list(&self) -> Vec<i64> {
+    pub(crate) fn filtered_target_list(&self) -> Vec<i64> {
         if self.target_filter.is_empty() {
             self.target_list.clone()
         } else {
@@ -3594,9 +4247,7 @@ impl App {
                 if key.code == KeyCode::Delete || self.target_filter.is_empty() =>
             {
                 if let Some(&nid) = filtered.get(self.target_cursor) {
-                    if self.db.get_custom_target(nid).is_some() {
-                        self.target_confirm_revert = Some(nid);
-                    }
+                    self.ask_to_reset_target(nid);
                 }
             }
             KeyCode::Char('D') if self.target_filter.is_empty() => {
@@ -3625,24 +4276,63 @@ impl App {
         }
     }
 
-    fn load_target_edit_field(&mut self, nid: i64, field: u8) {
-        let profile = self.db.get_profile().unwrap_or_default();
+    /// Remember what the target or the limit of a nutrient is before its field
+    /// opens. The profile says what an unset one falls back to.
+    fn open_target(&mut self, nid: i64, column: u8) -> Option<UserProfile> {
+        let target = self.read(self.db.custom_target(nid))?;
+        let profile = self.read(self.db.get_profile())?;
+        self.field_seen = target_column(target, column);
+        self.replace_anyway = false;
+        Some(profile)
+    }
+
+    /// Save one of the two over what its field opened with. The other stays.
+    fn save_target(&mut self, nid: i64, column: u8, value: Option<f64>) -> bool {
+        self.save_field(
+            self.field_seen,
+            |db| Ok(target_column(db.custom_target(nid)?, column)),
+            |db| {
+                let (rda, ul) = db.custom_target(nid)?.unwrap_or_default();
+                match column {
+                    0 => db.save_target(nid, value, ul),
+                    _ => db.save_target(nid, rda, value),
+                }
+            },
+        )
+        .is_some()
+    }
+
+    fn load_target_edit_field(&mut self, nid: i64, field: u8) -> bool {
+        let Some(profile) = self.open_target(nid, field) else {
+            return false;
+        };
         let sex = profile.sex.as_deref().unwrap_or("male");
         let age = profile.age.unwrap_or(30);
-        let effective = nutrition::get_effective_rda(&self.db, nid, sex, age);
+        let budget = self.budget_on(self.selected_date, &profile);
+        let effective = self.cached_targets().effective_on(nid, sex, age, budget);
         self.input_buffer = effective
             .and_then(|r| if field == 0 { r.rda } else { r.ul })
-            .map(|v| v.to_string())
+            .map(crate::nutrition::target_text)
             .unwrap_or_default();
         self.target_edit_field = field;
         self.target_edit_nid = nid;
         self.target_edit_dirty = false;
+        true
     }
 
     /// Open the RDA/UL editor directly on `nid`. Used by the list's Enter
     /// handler, and by click-to-edit on dashboard bars, diary sidebar, and
     /// the water-bar target label. `return_mode` is where Esc/Enter returns.
     pub fn open_target_edit_for(&mut self, nid: i64, return_mode: InputMode) {
+        if !self.load_target_edit_field(nid, 0) {
+            return;
+        }
+        if !matches!(
+            self.input_mode,
+            InputMode::NutrientTargets | InputMode::NutrientTargetEdit
+        ) {
+            self.status_msg = None;
+        }
         // Rebuild the target list if empty or missing this nid, so the
         // underlying list render has a row to highlight.
         if self.target_list.is_empty() || !self.target_list.contains(&nid) {
@@ -3655,8 +4345,6 @@ impl App {
         }
         self.target_filter.clear();
         self.target_edit_return_mode = return_mode;
-        self.load_target_edit_field(nid, 0);
-        self.target_edit_dirty = false;
         self.input_mode = InputMode::NutrientTargetEdit;
     }
 
@@ -3664,7 +4352,7 @@ impl App {
         let nid = self.target_edit_nid;
 
         match key.code {
-            KeyCode::Char(c) if c.is_ascii_digit() || c == '.' => {
+            KeyCode::Char(c) if number_key(c) => {
                 self.input_buffer.push(c);
                 self.target_edit_dirty = true;
             }
@@ -3731,41 +4419,32 @@ impl App {
         if !self.target_edit_dirty {
             return true;
         }
-        let val = if self.input_buffer.is_empty() {
-            None
+        let water = nid == nutrition::WATER_METRIC_ID;
+        let limit = if water {
+            numbers::WATER_TARGET_ML
         } else {
-            let Ok(value) = self.input_buffer.parse::<f64>() else {
-                self.set_status("Invalid target. Enter a number or leave blank to clear.");
-                return false;
-            };
-            if !value.is_finite() || value < 0.0 {
-                self.set_status("Enter a finite, non-negative target.");
-                return false;
-            }
-            if nid == nutrition::WATER_METRIC_ID
-                && (value.fract() != 0.0 || !(1.0..=i32::MAX as f64).contains(&value))
-            {
-                self.set_status("Enter water in whole milliliters above zero.");
-                return false;
-            }
-            Some(value)
+            numbers::NUTRIENT_TARGET
         };
+        let Some(val) = self.accepted(typed_number(&self.input_buffer, limit)) else {
+            return false;
+        };
+        if water && val.is_some_and(|ml| ml.fract() != 0.0) {
+            self.set_status("Error: Enter water in whole milliliters above zero.");
+            return false;
+        }
         let name = Self::chart_metric_name(nid);
         let unit = Self::chart_metric_unit(nid);
-        let mut fields = self.db.get_custom_target(nid).unwrap_or_default();
-        let field_name = if self.target_edit_field == 0 {
-            fields.0 = val;
-            "RDA"
+        let column = self.target_edit_field;
+        let field_name = if column == 0 {
+            "daily target"
         } else {
-            fields.1 = val;
-            "UL"
+            "upper limit"
         };
-        if !self.db.set_custom_target(nid, fields.0, fields.1) {
-            self.set_status(&format!("Failed to save {name} {field_name}"));
+        if !self.save_target(nid, column, val) {
             return false;
         }
         if let Some(v) = val {
-            self.set_status(&format!("{name} {field_name} set to {v}{unit}"));
+            self.set_status(&format!("{name} {field_name} set to {v} {unit}"));
         } else {
             self.set_status(&format!("{name} {field_name} cleared"));
         }
@@ -3773,18 +4452,11 @@ impl App {
         true
     }
 
-    fn confirm_clear_day(&mut self) {
-        if let Some(counts) = self.check_write(self.db.day_counts(self.selected_date)) {
-            self.pending_clear = Some(counts);
-            self.input_mode = InputMode::ConfirmClearDay;
-        }
-    }
-
     fn clear_current_day(&mut self) {
-        let Some(expected) = self.pending_clear.take() else {
+        let (day, asked) = (self.selected_date, self.pending_clear);
+        let Some(result) = self.if_unchanged(|db| db.clear_day(day, asked)) else {
             return;
         };
-        let result = self.db.clear_day(self.selected_date, Some(expected));
         if let Some(counts) = self.diary_write(result) {
             self.diary_cursor = 0;
             self.set_status(&format!(
@@ -3800,6 +4472,7 @@ impl App {
     fn handle_create_food_picker_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {
+                self.clear_creation_context();
                 self.input_mode = InputMode::Normal;
             }
             KeyCode::Up | KeyCode::Down | KeyCode::Tab | KeyCode::BackTab => {
@@ -3821,6 +4494,7 @@ impl App {
                 self.input_mode = InputMode::CreateFood;
                 self.create_food_field = CreateFoodField::Name;
                 self.create_food_values = Default::default();
+                self.fill_from_online();
             }
             CreateFoodMethod::Recipe => {
                 self.input_mode = InputMode::CreateFoodRecipe;
@@ -3842,6 +4516,7 @@ impl App {
         self.status_msg = None;
         match key.code {
             KeyCode::Esc => {
+                self.clear_creation_context();
                 self.input_mode = InputMode::Normal;
                 if !self.recipe_ingredients.is_empty() {
                     self.set_status("Recipe discarded");
@@ -3901,10 +4576,10 @@ impl App {
             KeyCode::Char(c) => match self.recipe_field {
                 RecipeField::Name => self.recipe_name.push(c),
                 RecipeField::ServingName => self.recipe_serving_name.push(c),
-                RecipeField::ServingGrams if c.is_ascii_digit() || c == '.' => {
+                RecipeField::ServingGrams if number_key(c) => {
                     self.recipe_serving_grams.push(c);
                 }
-                RecipeField::Servings if c.is_ascii_digit() || c == '.' => {
+                RecipeField::Servings if number_key(c) => {
                     if self.recipe_servings_selected {
                         self.recipe_servings.clear();
                         self.recipe_servings_selected = false;
@@ -3913,6 +4588,9 @@ impl App {
                 }
                 _ => {}
             },
+            KeyCode::Delete if self.recipe_field == RecipeField::ServingGrams => {
+                self.recipe_serving_grams.clear();
+            }
             KeyCode::Backspace => match self.recipe_field {
                 RecipeField::Name => {
                     self.recipe_name.pop();
@@ -3961,22 +4639,22 @@ impl App {
     }
 
     pub(crate) fn recipe_amount_grams(&self) -> Option<f64> {
-        self.input_buffer
-            .parse::<f64>()
+        typed_number(&self.input_buffer, numbers::GRAMS)
             .ok()
-            .filter(|g| g.is_finite() && *g > 0.0)
+            .flatten()
     }
 
     fn handle_recipe_amount_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Esc => {}
             KeyCode::Enter | KeyCode::F(10) => {
-                let Some(grams) = self.recipe_amount_grams() else {
+                let typed = typed_number(&self.input_buffer, numbers::GRAMS);
+                let Some(Some(grams)) = self.accepted(typed) else {
                     return;
                 };
                 self.recipe_ingredients[self.recipe_cursor].gram_weight = grams;
             }
-            KeyCode::Char('0'..='9' | '.' | '-') | KeyCode::Backspace => {
+            KeyCode::Char('0'..='9' | '.' | ',' | '-') | KeyCode::Backspace => {
                 if self.recipe_amount_selected {
                     self.input_buffer.clear();
                     self.recipe_amount_selected = false;
@@ -4010,6 +4688,7 @@ impl App {
         match key.code {
             KeyCode::Esc => {
                 self.input_mode = InputMode::CreateFoodRecipe;
+                self.pending_recipe_search_at = None;
             }
             KeyCode::Char(c) => {
                 self.recipe_search_buffer.push(c);
@@ -4030,9 +4709,20 @@ impl App {
             }
             KeyCode::Enter => {
                 // Same rationale as the food-search Enter handler:
-                // flush the debounced query so the user can't pick a
+                // flush the pending query so the user can't pick a
                 // ghost row that's about to disappear.
+                let unseen = self.results_unseen()
+                    || self.pending_recipe_search_at.is_some()
+                        && self.last_searched_recipe_input != self.recipe_search_buffer;
                 self.force_flush_pending_recipe_search();
+                if unseen
+                    && self.recipe_search_results.len() > 1
+                    && crate::barcode::normalize_typed(&self.recipe_search_buffer).is_some()
+                {
+                    self.search_typed_at = None;
+                    self.set_status(MULTIPLE_LABELS);
+                    return;
+                }
                 if let Some(result) = self.recipe_search_results.get(self.recipe_search_cursor) {
                     let food_id = result.food_id;
                     let food_name = result.description.clone();
@@ -4050,18 +4740,6 @@ impl App {
         }
     }
 
-    fn update_recipe_search(&mut self) {
-        if self.recipe_search_buffer.len() < 2 {
-            self.recipe_search_results.clear();
-            return;
-        }
-        let candidates = self.db.search_foods(&self.recipe_search_buffer, 200);
-        self.recipe_search_results =
-            self.food_search
-                .rank(&self.recipe_search_buffer, candidates, 10);
-        self.recipe_search_cursor = 0;
-    }
-
     fn save_recipe(&mut self) {
         if self.recipe_name.trim().is_empty() {
             self.recipe_field = RecipeField::Name;
@@ -4074,27 +4752,41 @@ impl App {
             return;
         }
 
-        let servings: f64 = self.recipe_servings.trim().parse().unwrap_or(0.0);
-        if !servings.is_finite() || servings <= 0.0 {
-            self.recipe_field = RecipeField::Servings;
-            self.set_status("Enter a serving count above 0");
-            return;
-        }
+        let servings = match typed_number(&self.recipe_servings, numbers::RECIPE_SERVINGS) {
+            Ok(Some(servings)) => servings,
+            other => {
+                self.recipe_field = RecipeField::Servings;
+                match other {
+                    Err(error) => self.refuse(error),
+                    _ => self.set_status("Enter a serving count above 0"),
+                }
+                return;
+            }
+        };
+        let grams = match typed_number(&self.recipe_serving_grams, numbers::GRAMS) {
+            Ok(grams) => grams,
+            Err(error) => {
+                self.recipe_field = RecipeField::ServingGrams;
+                return self.refuse(error);
+            }
+        };
         let serving_name = self.recipe_serving_name.trim();
-        let serving_grams = self.recipe_serving_grams.trim();
         let label = (!serving_name.is_empty()).then_some(serving_name);
-        let grams =
-            (!serving_grams.is_empty()).then(|| serving_grams.parse::<f64>().unwrap_or(0.0));
-        if grams.is_some_and(|g| !g.is_finite() || g <= 0.0) {
-            self.recipe_field = RecipeField::ServingGrams;
-            self.set_status("Enter a weight above 0 g or leave it blank for auto");
-            return;
+        // Keep separately entered portions editable, then combine their
+        // weights for the single recipe row per food, in first-seen order.
+        let mut ingredients: Vec<(i64, f64)> = Vec::new();
+        let mut positions = std::collections::HashMap::new();
+        for part in &self.recipe_ingredients {
+            if !part.gram_weight.is_finite() || part.gram_weight <= 0.0 {
+                self.set_status("Enter a positive ingredient weight");
+                return;
+            }
+            let index = positions.entry(part.food_id).or_insert_with(|| {
+                ingredients.push((part.food_id, 0.0));
+                ingredients.len() - 1
+            });
+            ingredients[*index].1 += part.gram_weight;
         }
-        let ingredients: Vec<(i64, f64)> = self
-            .recipe_ingredients
-            .iter()
-            .map(|i| (i.food_id, i.gram_weight))
-            .collect();
 
         match self.db.create_recipe_with_portion(
             &self.recipe_name,
@@ -4103,10 +4795,13 @@ impl App {
             label,
             grams,
         ) {
-            Ok(_) => {
-                self.rebuild_search_index();
-                self.set_status(&format!("Created recipe: {}", self.recipe_name));
-                self.input_mode = InputMode::Normal;
+            Ok(id) => {
+                let message = ingredients
+                    .iter()
+                    .find_map(|(id, _)| self.sync_panel.catalog_notice(&self.db, *id))
+                    .unwrap_or_else(|| format!("Created recipe: {}", self.recipe_name));
+                self.set_status(&message);
+                self.finish_food_creation(id, self.recipe_name.trim().to_owned());
             }
             Err(e) => self.set_status(&format!("Error: {}", e)),
         }
@@ -4127,7 +4822,7 @@ impl App {
             KeyCode::Enter => {
                 let name = self.input_buffer.trim().to_string();
                 if name.is_empty() {
-                    self.set_status("Name cannot be empty");
+                    self.set_status("Error: Name cannot be empty");
                 } else {
                     match self.db.add_daily_meal(self.selected_date, &name) {
                         Ok(true) => {
@@ -4136,10 +4831,10 @@ impl App {
                                 name: name.clone(),
                             });
                             self.refresh_diary();
-                            self.set_status(&format!("Added meal: {} (Ctrl+Z to undo)", name));
+                            self.set_status(&format!("Added meal: {} · Ctrl+Z to undo", name));
                         }
                         Ok(false) => self.set_status("Meal already exists"),
-                        Err(e) => self.set_status(&format!("Error: {}", e)),
+                        Err(e) => return self.set_status(&format!("Error: {e}")),
                     }
                 }
                 self.input_mode = InputMode::Normal;
@@ -4154,11 +4849,19 @@ impl App {
     /// Reload the template list + the cached "any templates?" flag.
     /// Called after anything that adds or removes one.
     pub fn refresh_day_templates(&mut self) {
-        self.day_templates = self.db.list_day_templates().unwrap_or_default();
+        let highlighted = self.day_templates.get(self.day_template_cursor);
+        let highlighted = highlighted.map(|t| t.id);
+        let Some(templates) = self.read(self.db.list_day_templates()) else {
+            return;
+        };
+        self.day_templates = templates;
         self.has_day_templates = !self.day_templates.is_empty();
-        if self.day_template_cursor >= self.day_templates.len() {
-            self.day_template_cursor = self.day_templates.len().saturating_sub(1);
-        }
+        self.day_template_cursor = self
+            .day_templates
+            .iter()
+            .position(|t| Some(t.id) == highlighted)
+            .unwrap_or(self.day_template_cursor)
+            .min(self.day_templates.len().saturating_sub(1));
     }
 
     fn open_save_day_template_prompt(&mut self) {
@@ -4190,7 +4893,7 @@ impl App {
             KeyCode::Enter => {
                 let name = self.input_buffer.trim().to_string();
                 if name.is_empty() {
-                    self.set_status("Name cannot be empty");
+                    self.set_status("Error: Name cannot be empty");
                 } else {
                     match self.db.save_day_as_template(self.selected_date, &name) {
                         Ok(_) => {
@@ -4203,7 +4906,7 @@ impl App {
                                 if n == 1 { "y" } else { "ies" }
                             ));
                         }
-                        Err(e) => self.set_status(&format!("Error: {}", e)),
+                        Err(e) => return self.set_status(&format!("Error: {e}")),
                     }
                 }
                 self.input_mode = InputMode::Normal;
@@ -4211,6 +4914,12 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    pub(crate) fn selected_day_template_can_replace(&self) -> bool {
+        self.day_templates
+            .get(self.day_template_cursor)
+            .is_some_and(|t| t.kind == "day" && t.entry_count > 0)
     }
 
     fn handle_apply_day_template_key(&mut self, key: KeyEvent) {
@@ -4229,14 +4938,23 @@ impl App {
             KeyCode::Enter => self.apply_selected_template(false),
             // Replace goes through a confirmation, like Clone does.
             KeyCode::Char('r') => {
-                if self.diary_entries.is_empty() {
-                    self.apply_selected_template(true);
+                if !self.selected_day_template_can_replace() {
+                    self.set_status("Only a day template with entries can replace a day");
+                } else if self.diary_entries.is_empty() {
+                    self.apply_selected_template(false);
                 } else {
-                    self.input_mode = InputMode::ConfirmReplaceWithTemplate;
+                    self.ask(InputMode::ConfirmReplaceWithTemplate);
                 }
             }
             KeyCode::Char('*') => self.toggle_selected_template_default(),
-            KeyCode::Char('d') => self.delete_selected_template(),
+            // A deleted template can't be brought back, so this always asks.
+            KeyCode::Char('d') => {
+                if let Some(t) = self.day_templates.get(self.day_template_cursor) {
+                    let (id, name) = (t.id, t.name.clone());
+                    self.pending_delete = Some(PendingDelete::Template { id, name });
+                    self.input_mode = InputMode::ConfirmDeleteEntry;
+                }
+            }
             _ => {}
         }
     }
@@ -4251,12 +4969,25 @@ impl App {
     }
 
     fn apply_selected_template(&mut self, replace: bool) {
+        if replace && !self.selected_day_template_can_replace() {
+            self.input_mode = InputMode::ApplyDayTemplate;
+            self.set_status("Only a day template with entries can replace a day");
+            return;
+        }
         let Some(t) = self.day_templates.get(self.day_template_cursor) else {
             self.input_mode = InputMode::Normal;
             return;
         };
-        let (id, name) = (t.id, t.name.clone());
-        match self.db.apply_day_template(id, self.selected_date, replace) {
+        let (id, name, day) = (t.id, t.name.clone(), self.selected_date);
+        let result = if replace {
+            match self.if_unchanged(|db| db.apply_day_template(id, day, true)) {
+                Some(result) => result,
+                None => return,
+            }
+        } else {
+            self.db.apply_day_template(id, day, false)
+        };
+        match result {
             Ok(count) => {
                 self.undo_stack.clear();
                 self.refresh_diary();
@@ -4292,11 +5023,8 @@ impl App {
         }
     }
 
-    fn delete_selected_template(&mut self) {
-        let Some(t) = self.day_templates.get(self.day_template_cursor) else {
-            return;
-        };
-        let (id, name) = (t.id, t.name.clone());
+    fn delete_template(&mut self, id: i64, name: &str) {
+        self.input_mode = InputMode::ApplyDayTemplate;
         match self.db.delete_day_template(id) {
             Ok(()) => {
                 self.refresh_day_templates();
@@ -4310,17 +5038,18 @@ impl App {
     }
 
     fn open_edit_entry(&mut self, entry_idx: usize) {
-        if let Some(entry) = self.diary_entries.get(entry_idx) {
+        if let Some(entry) = self.diary_entries.get(entry_idx).cloned() {
+            let Some(portions) = self.read(self.db.get_food_portions(entry.food_id)) else {
+                return;
+            };
+            self.replace_anyway = false;
             self.search_selected_food_id = Some(entry.food_id);
             self.search_selected_food_name = entry.food_name.clone();
             self.search_meal = entry.meal.clone();
             self.editing_entry_id = Some(entry.id);
 
             // Load portions for this food (filter unhelpful USDA entries)
-            self.search_portions = self
-                .db
-                .get_food_portions(entry.food_id)
-                .unwrap_or_default()
+            self.search_portions = portions
                 .into_iter()
                 .filter(|p| {
                     let desc = p.description.as_deref().unwrap_or("");
@@ -4353,6 +5082,7 @@ impl App {
                 self.search_qty_buffer = entry.gram_weight.to_string();
             }
 
+            self.field_opened = self.typed_serving();
             self.serving_amount_selected = true;
             self.input_mode = InputMode::ConfirmServing;
         }
@@ -4364,6 +5094,10 @@ impl App {
     }
 
     fn open_food_search(&mut self) {
+        self.online.read();
+        self.online.asked = None;
+        self.packaged.reset();
+        self.packaged.answers.clear();
         self.pending_search_at = None;
         self.last_searched_input.clear();
         self.editing_entry_id = None;
@@ -4375,7 +5109,10 @@ impl App {
     }
 
     fn load_frequent_foods(&mut self) {
-        let frequent = self.db.frequent_foods(20);
+        self.search_results.clear();
+        let Some(frequent) = self.read(self.db.frequent_foods(20)) else {
+            return;
+        };
         self.search_results = frequent
             .into_iter()
             .map(|(food_id, description, brand)| {
@@ -4385,6 +5122,7 @@ impl App {
                     description,
                     score,
                     brand,
+                    packaged: None,
                 }
             })
             .collect();
@@ -4585,6 +5323,7 @@ impl App {
         match id {
             -2 => "Water",
             -1 => "Weight",
+            nutrition::WATER => "Water in food",
             _ => nutrition::nutrient_name(id).unwrap_or("Unknown"),
         }
     }
@@ -4662,6 +5401,7 @@ impl App {
                 self.input_mode = InputMode::Normal;
                 self.input_buffer.clear();
                 self.search_results.clear();
+                self.pending_search_at = None;
             }
             KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.input_buffer.push(c);
@@ -4672,8 +5412,7 @@ impl App {
                 self.mark_search_dirty();
             }
             KeyCode::Down => {
-                // search_results.len() is the "Create custom food" row
-                let max_idx = self.search_results.len();
+                let max_idx = self.last_search_row();
                 self.search_cursor = (self.search_cursor + 1).min(max_idx);
                 if self.search_cursor < self.search_results.len() {
                     self.load_search_portions();
@@ -4694,38 +5433,111 @@ impl App {
             }
             KeyCode::Enter => {
                 // Confirm consumes the visible result list — flush any
-                // pending debounced search so the user can't act on a
-                // stale row that was about to be replaced ~80 ms later.
+                // pending search so the user can't act on a stale row that
+                // is about to be replaced.
+                let seen = self.chosen_row();
+                let unseen = self.results_unseen()
+                    || self.pending_search_at.is_some()
+                        && self.last_searched_input != self.input_buffer;
                 self.force_flush_pending_search();
+                self.wait_for_library(unseen);
+                // A keyboard scanner can send Enter before the user has
+                // seen the label choices. Let them pick one first.
+                if unseen
+                    && self.search_results.len() > 1
+                    && crate::barcode::normalize_typed(&self.input_buffer).is_some()
+                {
+                    self.search_typed_at = None;
+                    self.set_status(MULTIPLE_LABELS);
+                    return;
+                }
+                // Nor may it send a barcode that nobody asked to look up.
+                let chosen = self.chosen_row();
+                if (unseen || chosen != seen) && chosen.is_some_and(|row| row != Row::Create) {
+                    if self.online.always {
+                        self.look_up_online();
+                    }
+                    return;
+                }
                 self.select_search_result();
             }
             _ => {}
         }
     }
 
+    pub(crate) fn last_search_row(&self) -> usize {
+        (self.search_results.len() + self.search_rows().len()).saturating_sub(1)
+    }
+
+    fn open_create_food(&mut self, online: Option<(String, crate::food_facts::Product)>) {
+        // A click can open the visible Create row while a query is pending.
+        // Don't let it repopulate the results after leaving search.
+        self.pending_search_at = None;
+        self.status_msg = None;
+        self.create_food_method = CreateFoodMethod::Manual;
+        self.create_from_search = true;
+        let typed = self.input_buffer.trim();
+        let reading = crate::barcode::normalize_typed(typed);
+        self.create_food_barcode = reading.map(|primary| match &online {
+            Some((code, _)) if *code != primary => code.clone(),
+            _ => typed.to_owned(),
+        });
+        self.create_food_online = online.map(|(_, food)| food);
+        self.input_mode = InputMode::CreateFoodPicker;
+        self.input_buffer.clear();
+        self.search_results.clear();
+    }
+
     fn select_search_result(&mut self) {
-        if self.search_cursor == self.search_results.len() {
-            // A click can open the visible Create row while a query is pending.
-            // Don't let it repopulate the results after leaving search.
-            self.pending_search_at = None;
-            self.status_msg = None;
-            self.create_food_method = CreateFoodMethod::Manual;
-            self.input_mode = InputMode::CreateFoodPicker;
-            self.input_buffer.clear();
-            self.search_results.clear();
+        if let Some(row) = self.chosen_row() {
+            match row {
+                Row::Always => self.always_look_up_online(),
+                Row::Once => self.look_up_online(),
+                Row::Looking => {}
+                Row::Words => self.search_online(),
+                Row::Create => {
+                    let labelled = self.barcode_miss();
+                    let online = self.unlabelled();
+                    self.open_create_food(online);
+                    // Its row says "from the label", so there is nothing to choose.
+                    if labelled {
+                        self.open_food_form(CreateFoodMethod::Manual);
+                    }
+                }
+            }
+        } else if let Some(item) = self
+            .search_results
+            .get(self.search_cursor)
+            .and_then(|row| row.packaged.as_deref())
+            .cloned()
+        {
+            self.search_portions = vec![packaged::portion(&item)];
+            self.search_portion_idx = 0;
+            self.search_qty = 1.0;
+            self.search_qty_buffer = "1".into();
+            self.search_selected_food_id = None;
+            self.search_selected_food_name = item.food.title();
+            self.search_selected_packaged = Some(item);
+            self.serving_amount_selected = true;
+            self.input_mode = InputMode::ConfirmServing;
         } else if let Some((food_id, description)) = self
             .search_results
             .get(self.search_cursor)
             .map(|r| (r.food_id, r.description.clone()))
         {
-            if self.db.get_food(food_id).unwrap_or_default().is_none() {
+            let Some(food) = self.read(self.db.get_food(food_id)) else {
+                return;
+            };
+            if food.is_none() {
                 self.set_status("Food unavailable. Search again.");
+                return;
+            }
+            if !self.load_search_portions() {
                 return;
             }
             // Transition to serving confirmation step
             self.search_selected_food_id = Some(food_id);
             self.search_selected_food_name = description;
-            self.load_search_portions();
             self.apply_last_serving_defaults(food_id);
             self.serving_amount_selected = true;
             self.input_mode = InputMode::ConfirmServing;
@@ -4733,11 +5545,15 @@ impl App {
     }
 
     fn handle_confirm_serving_key(&mut self, key: KeyEvent) {
-        let total_portions = self.search_portions.len() + 1; // +1 for "grams"
+        let total_portions = self.serving_choices();
 
         match key.code {
             KeyCode::Esc => {
-                if self.editing_entry_id.is_some() {
+                if self.editing_entry_id.is_some() || self.create_from_search {
+                    if self.create_from_search {
+                        self.set_status("Saved to library without logging");
+                        self.clear_creation_context();
+                    }
                     self.editing_entry_id = None;
                     self.search_selected_food_id = None;
                     self.search_portions.clear();
@@ -4748,6 +5564,7 @@ impl App {
                 } else {
                     self.input_mode = InputMode::Search;
                     self.search_selected_food_id = None;
+                    self.search_selected_packaged = None;
                     self.serving_amount_selected = false;
                 }
             }
@@ -4764,7 +5581,7 @@ impl App {
                 self.search_portion_idx = (self.search_portion_idx + 1) % total_portions;
                 self.update_qty_from_portion();
             }
-            KeyCode::Char('0'..='9' | '.') | KeyCode::Backspace => {
+            KeyCode::Char('0'..='9' | '.' | ',') | KeyCode::Backspace => {
                 if self.serving_amount_selected {
                     self.search_qty_buffer.clear();
                     self.serving_amount_selected = false;
@@ -4776,26 +5593,19 @@ impl App {
                 }
             }
             // Tab to cycle meal
-            KeyCode::Tab => {
-                if let Some(idx) = self.meals.iter().position(|m| m == &self.search_meal) {
-                    self.search_meal = self.meals[(idx + 1) % self.meals.len()].clone();
-                } else if let Some(first) = self.meals.first() {
-                    self.search_meal = first.clone();
-                }
-            }
-            KeyCode::BackTab => {
-                if let Some(idx) = self.meals.iter().position(|m| m == &self.search_meal) {
-                    self.search_meal =
-                        self.meals[(idx + self.meals.len() - 1) % self.meals.len()].clone();
-                } else if let Some(last) = self.meals.last() {
-                    self.search_meal = last.clone();
-                }
-            }
+            KeyCode::Tab => self.cycle_search_meal(true),
+            KeyCode::BackTab => self.cycle_search_meal(false),
             KeyCode::Enter => {
                 self.confirm_food_selection();
             }
             _ => {}
         }
+    }
+
+    /// Rows under "Serving size". The last one is grams, unless the label
+    /// doesn't say what a serving weighs.
+    pub fn serving_choices(&self) -> usize {
+        self.search_portions.len() + usize::from(!per_serving(&self.search_portions))
     }
 
     /// Returns true if the current portion selection is "Custom (grams)" mode.
@@ -4815,10 +5625,54 @@ impl App {
     }
 
     pub fn handle_mouse(&mut self, mouse: MouseEvent) {
+        let (term_w, term_h) = crossterm::terminal::size().unwrap_or((80, 24));
+        self.handle_mouse_at(mouse, term_w, term_h);
+    }
+
+    fn handle_mouse_at(&mut self, mouse: MouseEvent, term_w: u16, term_h: u16) {
+        let open = self.open();
+        let drawn = self.popup.get_mut();
+        if matches!(mouse.kind, MouseEventKind::Down(_)) {
+            let small = term_w < ui::MIN_COLS || term_h < ui::MIN_ROWS;
+            if small || drawn.pressed || drawn.open.is_some_and(|drawn| drawn != open) {
+                return;
+            }
+        }
+        let hit = drawn.hit(mouse.column, mouse.row);
+        let keys = match hit {
+            Some(Hit::Key(key)) => [Some(key), None],
+            Some(Hit::Keys(first, second)) => [Some(first), Some(second)],
+            _ => [None; 2],
+        };
+        if mouse.kind == MouseEventKind::Down(MouseButton::Left) && keys != [None; 2] {
+            for key in keys.into_iter().flatten() {
+                self.handle_key(key);
+            }
+            self.popup.get_mut().pressed = true;
+            return;
+        }
+        // A message gives the bottom line back to the keys it covers.
+        let bottom = self.popup.get_mut().status;
+        if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+            && self.input_mode == InputMode::Normal
+            && !self.show_help
+            && bottom.contains((mouse.column, mouse.row).into())
+        {
+            self.status_msg = None;
+            return;
+        }
+        self.mouse_at(mouse, term_w, term_h);
+    }
+
+    pub(crate) fn open(&self) -> ui::popup::Open {
+        (self.input_mode, self.view, self.show_help)
+    }
+
+    /// Whatever isn't the same as pressing a key.
+    fn mouse_at(&mut self, mouse: MouseEvent, term_w: u16, term_h: u16) {
         if !matches!(mouse.kind, MouseEventKind::Moved) {
             self.write_failed = false;
         }
-        let (term_w, term_h) = crossterm::terminal::size().unwrap_or((80, 24));
         let water_active = self.view == View::Diary
             && self.show_water_tracker
             && self.input_mode == InputMode::Normal
@@ -4826,6 +5680,7 @@ impl App {
         if !water_active {
             // A popup can cover the slider or take focus during a drag.
             self.water_drag_start_ml = None;
+            self.water_drag_ml = None;
         }
 
         // Help overlay traps the mouse: clicks outside dismiss it,
@@ -4859,19 +5714,24 @@ impl App {
             return;
         }
 
-        // Scroll the disclaimer without passing clicks through to the diary.
-        if self.input_mode == InputMode::FirstRunDisclaimer {
-            match mouse.kind {
-                MouseEventKind::ScrollDown => {
-                    self.first_run_disclaimer_scroll =
-                        self.first_run_disclaimer_scroll.saturating_add(1);
+        if self.input_mode.first_run() {
+            match (self.input_mode, mouse.kind) {
+                (InputMode::FirstRunStorage, MouseEventKind::Down(MouseButton::Left)) => {
+                    if let Some(Hit::Row(choice)) =
+                        self.popup.get_mut().hit(mouse.column, mouse.row)
+                    {
+                        self.sync_panel.first_hosted = choice == 1;
+                    }
                 }
-                MouseEventKind::ScrollUp => {
-                    self.first_run_disclaimer_scroll =
-                        self.first_run_disclaimer_scroll.saturating_sub(1);
-                }
+                (_, MouseEventKind::ScrollDown) => self.handle_first_run_key(KeyCode::Down.into()),
+                (_, MouseEventKind::ScrollUp) => self.handle_first_run_key(KeyCode::Up.into()),
                 _ => {}
             }
+            return;
+        }
+
+        if self.input_mode == InputMode::Repeat {
+            self.handle_repeat_mouse(mouse, Rect::new(0, 0, term_w, term_h));
             return;
         }
 
@@ -4880,14 +5740,9 @@ impl App {
                 // Stop at the ends so a burst of wheel events doesn't skip back.
                 MouseEventKind::ScrollUp => self.create_food_method = CreateFoodMethod::Manual,
                 MouseEventKind::ScrollDown => self.create_food_method = CreateFoodMethod::Recipe,
-                MouseEventKind::Down(MouseButton::Left) => {
-                    let area = Rect::new(0, 0, term_w, term_h);
-                    if let Some(method) = ui::create_food::method_at(area, mouse.column, mouse.row)
-                    {
-                        self.open_food_form(method);
-                    }
+                _ => {
+                    self.popup_mouse(mouse);
                 }
-                _ => {}
             }
             return;
         }
@@ -4897,57 +5752,32 @@ impl App {
         // outside dismisses — matches the help-overlay model so the
         // user can't lose track of which surface a click is hitting.
         if self.input_mode == InputMode::Options {
-            let area = Rect::new(0, 0, term_w, term_h);
-            let overlay = crate::ui::options_overlay_rect(area);
-            let inner = Rect::new(
-                overlay.x + 1,
-                overlay.y + 1,
-                overlay.width.saturating_sub(2),
-                overlay.height.saturating_sub(2),
-            );
+            let popup = self.popup.get_mut();
             match mouse.kind {
                 MouseEventKind::Down(_) => {
-                    // overlay-rect check so the popup border is
-                    // treated as inside, matching the help-overlay
-                    // pattern: clicks fully outside the frame close
-                    // the modal, brushes of the border don't.
-                    let inside = mouse.column >= overlay.x
-                        && mouse.column < overlay.x + overlay.width
-                        && mouse.row >= overlay.y
-                        && mouse.row < overlay.y + overlay.height;
-                    if !inside {
+                    // The popup border is treated as inside, matching
+                    // the help-overlay pattern: clicks fully outside
+                    // the frame close the modal, brushes of the border
+                    // don't.
+                    if !popup.contains(mouse.column, mouse.row) {
                         self.input_mode = InputMode::Normal;
                         return;
                     }
-                    let inside_inner = mouse.column >= inner.x
-                        && mouse.column < inner.x + inner.width
-                        && mouse.row >= inner.y
-                        && mouse.row < inner.y + inner.height;
-                    if !inside_inner {
-                        return;
-                    }
-                    // Mirror the render-time scroll math so the click
-                    // maps to the same line the user sees on a short
-                    // terminal.
-                    let cursor_line = self.options_cursor_line(self.options_cursor);
-                    let scroll = if inner.height == 0 || cursor_line < inner.height {
-                        0
-                    } else {
-                        cursor_line + 1 - inner.height
-                    };
-                    let click_line = (mouse.row - inner.y) + scroll;
-                    for opt in self.options_visible_in_render_order() {
-                        if self.options_cursor_line(opt) == click_line {
-                            if self.options_cursor == opt {
-                                self.handle_options_key(KeyEvent::new(
-                                    KeyCode::Enter,
-                                    KeyModifiers::NONE,
-                                ));
-                            } else {
-                                self.options_cursor = opt;
-                            }
-                            break;
+                    match popup.hit(mouse.column, mouse.row) {
+                        Some(Hit::Row(option)) if self.options_cursor == option => {
+                            self.handle_options_key(KeyCode::Enter.into());
                         }
+                        Some(Hit::Row(option)) => self.options_cursor = option,
+                        Some(Hit::Step(option, forward)) => {
+                            self.options_cursor = option;
+                            let arrow = if forward {
+                                KeyCode::Right
+                            } else {
+                                KeyCode::Left
+                            };
+                            self.handle_options_key(arrow.into());
+                        }
+                        _ => {}
                     }
                 }
                 MouseEventKind::ScrollDown => {
@@ -4969,22 +5799,13 @@ impl App {
         // click during edit was swallowed and the user couldn't escape
         // to the list with the mouse.
         if self.input_mode == InputMode::NutrientTargetEdit {
-            let area = Rect::new(0, 0, term_w, term_h);
             let filtered = self.filtered_target_list();
-            let overlay = crate::ui::nutrient_targets_overlay_rect(area, filtered.len());
-            let inner = Rect::new(
-                overlay.x + 1,
-                overlay.y + 1,
-                overlay.width.saturating_sub(2),
-                overlay.height.saturating_sub(2),
-            );
+            let popup = self.popup.get_mut();
             match mouse.kind {
                 MouseEventKind::Down(_) => {
-                    let inside_overlay = mouse.column >= overlay.x
-                        && mouse.column < overlay.x + overlay.width
-                        && mouse.row >= overlay.y
-                        && mouse.row < overlay.y + overlay.height;
-                    if !inside_overlay {
+                    // Only Enter replaces what was changed elsewhere.
+                    self.replace_anyway = false;
+                    if !popup.contains(mouse.column, mouse.row) {
                         // Click outside the popup → save & close
                         // (Esc-equivalent). Returns to the surface
                         // that opened the popup.
@@ -5008,22 +5829,11 @@ impl App {
                     // saves the current edit and switches editor focus
                     // to that row, so the mouse remains a way to
                     // re-target without a keyboard round-trip.
-                    let inside_rows = mouse.column >= inner.x
-                        && mouse.column < inner.x + inner.width
-                        && mouse.row > inner.y
-                        && mouse.row < inner.y + inner.height;
-                    if !inside_rows {
+                    let Some(Hit::Row(row)) = popup.hit(mouse.column, mouse.row) else {
                         return;
-                    }
-                    let visible_rows = inner.height.saturating_sub(2) as usize;
-                    let scroll = if self.target_cursor >= visible_rows {
-                        self.target_cursor - visible_rows + 1
-                    } else {
-                        0
                     };
-                    let row_offset = (mouse.row - inner.y - 1) as usize + scroll;
-                    if let Some(&nid) = filtered.get(row_offset) {
-                        if row_offset != self.target_cursor {
+                    if let Some(&nid) = filtered.get(row) {
+                        if row != self.target_cursor {
                             let cur_nid = self.target_edit_nid;
                             if !self.save_current_target_field(cur_nid) {
                                 return;
@@ -5056,25 +5866,21 @@ impl App {
             }
         }
         if self.input_mode == InputMode::NutrientTargets {
-            let area = Rect::new(0, 0, term_w, term_h);
             let filtered = self.filtered_target_list();
-            let overlay = crate::ui::nutrient_targets_overlay_rect(area, filtered.len());
-            let inner = Rect::new(
-                overlay.x + 1,
-                overlay.y + 1,
-                overlay.width.saturating_sub(2),
-                overlay.height.saturating_sub(2),
-            );
+            let popup = self.popup.get_mut();
             match mouse.kind {
                 MouseEventKind::Down(_) => {
-                    // Use the overlay rect (not just inner) so clicks
-                    // on the popup border still count as inside — the
-                    // user reported the popup vanishing whenever a
+                    // Clicks on the popup border still count as inside —
+                    // the user reported the popup vanishing whenever a
                     // click brushed the frame.
-                    let inside = mouse.column >= overlay.x
-                        && mouse.column < overlay.x + overlay.width
-                        && mouse.row >= overlay.y
-                        && mouse.row < overlay.y + overlay.height;
+                    let inside = popup.contains(mouse.column, mouse.row);
+                    if self.target_confirm_revert.is_some() {
+                        // Its answers name their keys. Beside it is no.
+                        if !inside {
+                            self.target_confirm_revert = None;
+                        }
+                        return;
+                    }
                     if !inside {
                         // Click outside → bail. Match the Esc keypath.
                         if self.view == View::Profile {
@@ -5088,29 +5894,18 @@ impl App {
                     // Clicks on the border, header, or below the last
                     // row are no-ops — only clicks on a nutrient row
                     // move the cursor or open the editor.
-                    let inside_rows = mouse.column >= inner.x
-                        && mouse.column < inner.x + inner.width
-                        && mouse.row > inner.y
-                        && mouse.row < inner.y + inner.height;
-                    if !inside_rows {
+                    let Some(Hit::Row(row)) = popup.hit(mouse.column, mouse.row) else {
                         return;
-                    }
-                    let visible_rows = inner.height.saturating_sub(2) as usize;
-                    let scroll = if self.target_cursor >= visible_rows {
-                        self.target_cursor - visible_rows + 1
-                    } else {
-                        0
                     };
-                    let row_offset = (mouse.row - inner.y - 1) as usize + scroll;
-                    if let Some(&nid) = filtered.get(row_offset) {
-                        if self.target_cursor == row_offset {
+                    if let Some(&nid) = filtered.get(row) {
+                        if self.target_cursor == row {
                             // Second click on the highlighted nutrient
                             // opens the RDA editor. Matches the Options
                             // popup's two-click pattern so the user can
                             // confirm which row they're about to edit.
                             self.open_target_edit_for(nid, InputMode::NutrientTargets);
                         } else {
-                            self.target_cursor = row_offset;
+                            self.target_cursor = row;
                         }
                     }
                 }
@@ -5131,8 +5926,18 @@ impl App {
             return;
         }
 
+        if self.popup_mouse(mouse) {
+            return;
+        }
+
         match mouse.kind {
             MouseEventKind::Down(_) => {
+                if self.input_mode == InputMode::EditProfile
+                    && !self.click_leaves_profile_field(mouse.column, mouse.row)
+                {
+                    return;
+                }
+
                 // Tab bar click (row 1, where tab labels render)
                 if mouse.row <= 2 && self.input_mode == InputMode::Normal {
                     // Tabs render as: "1 Diary | 2 Nutrients | 3 Trends | 4 Profile"
@@ -5156,17 +5961,9 @@ impl App {
                     return;
                 }
 
-                if water_active {
-                    let water_y = crate::ui::water_bar_y(term_h);
-                    if mouse.row == water_y {
-                        self.water_drag_start_ml = Some(self.db.daily_water(self.selected_date));
-                    }
-                }
-
                 // Profile: click a row in the left panel to move the cursor.
-                // If a different row is clicked while editing, the edit is
-                // cancelled cleanly before jumping. Clicks on the weight-goal
-                // preset buttons apply that preset directly.
+                // Clicks on the weight-goal preset buttons apply that preset
+                // directly.
                 if self.view == View::Profile && self.input_mode == InputMode::Normal {
                     // Right-panel chart click → focus that chart. Hit-tested
                     // against the cached block rectangles from the last
@@ -5213,16 +6010,25 @@ impl App {
                         }
 
                         // Use the same scrolled coordinates as the rendered profile.
-                        let profile = self.db.get_profile().unwrap_or_default();
+                        let profile = self.drawn(self.db.get_profile());
                         let layout = profile_line_cursors(&profile);
                         if let Some(&Some(cursor)) = layout.get(line_idx) {
-                            if cursor != self.profile_cursor && self.profile_editing {
-                                self.profile_editing = false;
-                                self.input_buffer.clear();
-                                self.profile_unit_open = false;
-                                self.profile_unit_focus = false;
-                            }
+                            let column = self.target_column(cursor, inner_col);
+                            let target = column.unwrap_or(self.profile_target_col);
+                            let chosen = (self.profile_cursor, self.profile_target_col);
+                            let again = chosen == (cursor, target);
                             self.profile_cursor = cursor;
+                            self.profile_target_col = target;
+                            // The other rows change with their arrows, and a
+                            // click on the rate itself opens it.
+                            let typed = !matches!(cursor, 0 | 3 | 5 | 10);
+                            if again
+                                && typed
+                                && mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                            {
+                                self.handle_profile_key(KeyCode::Enter.into());
+                                return;
+                            }
 
                             // Arrow click on Sex / Activity / Mode rows →
                             // cycle in the clicked direction.
@@ -5242,33 +6048,18 @@ impl App {
             MouseEventKind::Drag(_) => {
                 // If we're in a water drag, handle it regardless of y position
                 if self.water_drag_start_ml.is_some() {
-                    let current_water = self.db.daily_water(self.selected_date);
-                    let water_target = self.water_target_ml();
-                    let (slider_start, slider_end, _, _) =
-                        crate::ui::water_bar_layout(term_w, current_water, water_target);
-                    let slider_w = slider_end - slider_start;
-                    if slider_w > 0 {
-                        // Clamp x to the slider range
-                        let clamped_x = mouse
-                            .column
-                            .clamp(slider_start, slider_end.saturating_sub(1));
-                        let ratio = (clamped_x - slider_start) as f64 / slider_w as f64;
-                        let new_ml = (ratio * water_target as f64).round() as i32;
-                        let new_ml = new_ml.clamp(0, crate::ui::WATER_MAX_ML);
-                        self.set_water_to(new_ml);
-                    }
+                    self.slide_water_to(mouse.column, term_w);
                     return;
                 }
             }
             MouseEventKind::Up(_) => {
-                self.water_drag_start_ml = None;
+                self.finish_water_drag();
                 return;
             }
             MouseEventKind::ScrollUp => {
                 match self.input_mode {
                     InputMode::Normal if self.view == View::Diary => {
-                        let sidebar_start = (term_w as f64 * 0.65) as u16;
-                        if mouse.column >= sidebar_start {
+                        if mouse.column >= ui::sidebar_start(term_w) {
                             self.sidebar_scroll = self.sidebar_scroll.saturating_sub(1);
                         } else {
                             self.diary_cursor = self.diary_cursor.saturating_sub(1);
@@ -5308,7 +6099,7 @@ impl App {
                         self.load_search_portions();
                     }
                     InputMode::ConfirmServing => {
-                        let total = self.search_portions.len() + 1;
+                        let total = self.serving_choices();
                         if self.search_portion_idx == 0 {
                             self.search_portion_idx = total - 1;
                         } else {
@@ -5341,10 +6132,9 @@ impl App {
             MouseEventKind::ScrollDown => {
                 match self.input_mode {
                     InputMode::Normal if self.view == View::Diary => {
-                        let sidebar_start = (term_w as f64 * 0.65) as u16;
-                        if mouse.column >= sidebar_start {
+                        if mouse.column >= ui::sidebar_start(term_w) {
                             let max_scroll = self.sidebar_line_count.saturating_sub(
-                                term_h.saturating_sub(4) as usize, // 3 tab + 1 status
+                                term_h.saturating_sub(7) as usize, // 6 above, 1 status
                             );
                             if self.sidebar_scroll < max_scroll {
                                 self.sidebar_scroll += 1;
@@ -5391,7 +6181,7 @@ impl App {
                         }
                     }
                     InputMode::ConfirmServing => {
-                        let total = self.search_portions.len() + 1;
+                        let total = self.serving_choices();
                         self.search_portion_idx = (self.search_portion_idx + 1) % total;
                         self.update_qty_from_portion();
                     }
@@ -5418,6 +6208,8 @@ impl App {
                 return;
             }
             MouseEventKind::Moved => {
+                // The button was released outside the terminal.
+                self.finish_water_drag();
                 self.hover_description = None;
                 self.hover_bmi = None;
                 // Cleared per-frame; the Profile branch below repopulates
@@ -5429,7 +6221,7 @@ impl App {
 
                 // Track hover over nutrient sidebar for food-breakdown tooltip
                 if self.view == View::Diary && self.input_mode == InputMode::Normal {
-                    let sidebar_start = (term_w as f64 * 0.65) as u16;
+                    let sidebar_start = ui::sidebar_start(term_w);
                     if mouse.column >= sidebar_start && mouse.column < term_w.saturating_sub(1) {
                         // Sidebar now sits below the full-width summary,
                         // shifted down by DATE_HEADER_HEIGHT (2 rows).
@@ -5452,24 +6244,7 @@ impl App {
                                     });
                                 } else {
                                     // Hovering over bar/values: show food breakdown only
-                                    let breakdown = if self
-                                        .hover_nutrient
-                                        .as_ref()
-                                        .map(|h| h.nutrient_id)
-                                        == Some(*nid)
-                                    {
-                                        self.hover_nutrient.as_ref().unwrap().breakdown.clone()
-                                    } else {
-                                        self.db.nutrient_breakdown_by_food(self.selected_date, *nid)
-                                    };
-                                    self.hover_nutrient = Some(HoverNutrient {
-                                        nutrient_id: *nid,
-                                        name: name.to_string(),
-                                        unit: unit.to_string(),
-                                        screen_x: mouse.column,
-                                        screen_y: mouse.row,
-                                        breakdown,
-                                    });
+                                    self.hover_foods(*nid, name.to_string(), unit, mouse);
                                 }
                             } else {
                                 self.hover_nutrient = None;
@@ -5499,10 +6274,7 @@ impl App {
                             right_map.get(line_idx).copied().flatten()
                         };
                         if let Some(nid) = nid_opt {
-                            let name = crate::nutrition::nutrient_name(nid)
-                                .unwrap_or("Unknown")
-                                .to_string();
-                            let unit = crate::nutrition::nutrient_unit(nid).to_string();
+                            let name = Self::chart_metric_name(nid).to_string();
                             // Name column is ~20 chars from panel left edge (border + NAME_W + padding)
                             let panel_x = if mouse.column < half_w {
                                 mouse.column
@@ -5520,22 +6292,8 @@ impl App {
                                 });
                             } else {
                                 // Hovering over bar/values: show food breakdown
-                                let breakdown =
-                                    if self.hover_nutrient.as_ref().map(|h| h.nutrient_id)
-                                        == Some(nid)
-                                    {
-                                        self.hover_nutrient.as_ref().unwrap().breakdown.clone()
-                                    } else {
-                                        self.db.nutrient_breakdown_by_food(self.selected_date, nid)
-                                    };
-                                self.hover_nutrient = Some(HoverNutrient {
-                                    nutrient_id: nid,
-                                    name,
-                                    unit,
-                                    screen_x: mouse.column,
-                                    screen_y: mouse.row,
-                                    breakdown,
-                                });
+                                let unit = crate::nutrition::nutrient_unit(nid);
+                                self.hover_foods(nid, name, unit, mouse);
                             }
                         }
                     }
@@ -5578,8 +6336,6 @@ impl App {
         if y < 3 && self.input_mode == InputMode::Normal {
             if matches!(self.view, View::Diary | View::Dashboard) && y <= 1 {
                 // The ▶ arrow is the last 3 characters before the right border.
-                // `term_w` is the real terminal width from crossterm::terminal::size()
-                // computed at the top of handle_mouse — NOT mouse.column.
                 if x >= term_w.saturating_sub(4) {
                     self.selected_date =
                         self.selected_date.succ_opt().unwrap_or(self.selected_date);
@@ -5587,29 +6343,7 @@ impl App {
                     self.refresh_diary();
                     return;
                 }
-                // The ◀ arrow is at the left edge of the date title.
-                // Compute the exact width of the rendered date string
-                // (same format logic as render_tabs in ui/mod.rs).
-                let is_today = self.selected_date == chrono::Local::now().date_naive();
-                let today_tag = if is_today { " (today)" } else { "" };
-                use unicode_width::UnicodeWidthStr;
-                let date_text_w = if term_w >= 80 {
-                    format!(
-                        " ◀ {}{} ▶ ",
-                        self.selected_date.format("%A, %B %-d, %Y"),
-                        today_tag
-                    )
-                    .width()
-                } else if term_w >= 50 {
-                    format!(
-                        " ◀ {}{} ▶ ",
-                        self.selected_date.format("%b %-d, %Y"),
-                        today_tag
-                    )
-                    .width()
-                } else {
-                    format!(" ◀ {} ▶ ", self.selected_date.format("%m/%d")).width()
-                };
+                let date_text_w = self.date_title(term_w).width();
                 let left_arrow_x = term_w.saturating_sub(date_text_w as u16);
                 if x >= left_arrow_x && x <= left_arrow_x + 2 {
                     self.selected_date =
@@ -5655,7 +6389,7 @@ impl App {
                     // Build the string that precedes the weight field
                     // so we can compute the weight field's x offset.
                     // Must mirror the render in diary.rs exactly.
-                    let profile = self.db.get_profile().unwrap_or_default();
+                    let profile = self.drawn(self.db.get_profile());
                     let cal_target = self.budget_on(self.selected_date, &profile);
                     // Must mirror the render layout in diary.rs:
                     // " │ {cal} │ {remaining} │ {macros} │ {weight} │ {sleep}  ...⋯"
@@ -5679,7 +6413,7 @@ impl App {
                     let before_weight = format!("{}{} │ ", cal_part, macro_part);
                     let weight_x = before_weight.width() as u16;
 
-                    let weight_entry = self.db.latest_weight_on_or_before(self.selected_date);
+                    let weight_entry = self.drawn(self.db.last_weight(self.selected_date));
                     let today = chrono::Local::now().date_naive();
                     let weight_span_w: u16 = if let Some((entry_date, w, written_on)) = weight_entry
                     {
@@ -5691,7 +6425,7 @@ impl App {
                         let date_label = if is_today_label {
                             "Today".to_string()
                         } else {
-                            entry_date.format("%b %-d").to_string()
+                            self.short_date(entry_date)
                         };
                         format!("⚖ {:.1}{} ({})", display_w, unit, date_label).width() as u16
                     } else {
@@ -5706,8 +6440,7 @@ impl App {
 
                     // Body fat field: after weight + " │ " (3 cols)
                     let body_fat_x = weight_x_end + 3;
-                    let body_fat_val = self.db.get_body_fat(self.selected_date);
-                    let body_fat_entry = self.db.latest_body_fat_on_or_before(self.selected_date);
+                    let body_fat_entry = self.drawn(self.db.last_body_fat(self.selected_date));
                     let body_fat_span_w: u16 =
                         if let Some((entry_date, v, written_on)) = body_fat_entry {
                             let is_today_label = self.selected_date == today
@@ -5716,7 +6449,7 @@ impl App {
                             let date_label = if is_today_label {
                                 "Today".to_string()
                             } else {
-                                entry_date.format("%b %-d").to_string()
+                                self.short_date(entry_date)
                             };
                             format!("BF {:.1}% ({})", v, date_label).width() as u16
                         } else {
@@ -5725,16 +6458,13 @@ impl App {
                     let body_fat_x_end = body_fat_x + body_fat_span_w;
 
                     if x >= body_fat_x && x < body_fat_x_end {
-                        self.input_mode = InputMode::BodyFatInput;
-                        self.input_buffer = body_fat_val
-                            .map(|v| format!("{:.1}", v))
-                            .unwrap_or_default();
+                        self.open_body_fat_input();
                         return;
                     }
 
                     // Sleep field: after bodyfat + " │ " (3 cols)
                     let sleep_x = body_fat_x_end + 3;
-                    let sleep_val = self.db.get_sleep(self.selected_date);
+                    let sleep_val = self.drawn(self.db.sleep_on(self.selected_date));
                     let sleep_span_w: u16 = match sleep_val {
                         Some(h) => format!("😴 {:.1}h", h).width() as u16,
                         None => "😴 ···h".width() as u16,
@@ -5742,9 +6472,7 @@ impl App {
                     let sleep_x_end = sleep_x + sleep_span_w;
 
                     if x >= sleep_x && x < sleep_x_end {
-                        self.input_mode = InputMode::SleepInput;
-                        self.input_buffer =
-                            sleep_val.map(|h| format!("{:.1}", h)).unwrap_or_default();
+                        self.open_sleep_input();
                         return;
                     }
 
@@ -5762,18 +6490,16 @@ impl App {
                 // Check if click is on the water bar (only when visible)
                 let water_y = crate::ui::water_bar_y(term_h);
                 if self.show_water_tracker && y == water_y {
-                    let current_water = self.db.daily_water(self.selected_date);
+                    let Some(current_water) = self.water_now() else {
+                        return;
+                    };
                     let water_target = self.water_target_ml();
                     let (slider_start, slider_end, minus_x, plus_x) =
                         crate::ui::water_bar_layout(term_w, current_water, water_target);
-                    let slider_w = slider_end - slider_start;
 
-                    if x >= slider_start && x < slider_end && slider_w > 0 {
-                        // Clicked on slider — map x to ml continuously
-                        let ratio = (x - slider_start) as f64 / slider_w as f64;
-                        let new_ml = (ratio * water_target as f64).round() as i32;
-                        let new_ml = new_ml.clamp(0, crate::ui::WATER_MAX_ML);
-                        self.set_water_to(new_ml);
+                    if x >= slider_start && x < slider_end {
+                        self.water_drag_start_ml = Some(current_water);
+                        self.slide_water_to(x, term_w);
                         self.flash(FlashTarget::WaterSlider);
                         return;
                     }
@@ -5791,26 +6517,18 @@ impl App {
 
                     // [-] button: " [-]" rendered at minus_x, visible part is [-] at minus_x+1
                     if x > minus_x && x < minus_x + 4 {
-                        let current = self.db.daily_water(self.selected_date);
-                        let target = (current - crate::ui::WATER_CUP_ML).max(0);
-                        self.set_water_to(target);
-                        self.flash(FlashTarget::WaterMinus);
+                        self.remove_water_cup();
                         return;
                     }
 
                     // [+] button: " [+]" rendered at plus_x, visible part is [+] at plus_x+1
                     if x > plus_x && x < plus_x + 4 {
-                        let current = self.db.daily_water(self.selected_date);
-                        let target =
-                            (current + crate::ui::WATER_CUP_ML).min(crate::ui::WATER_MAX_ML);
-                        self.set_water_to(target);
-                        self.flash(FlashTarget::WaterPlus);
+                        self.add_water_cup();
                         return;
                     }
                 }
 
-                let sidebar_start = (term_w as f64 * 0.65) as u16;
-                if x >= sidebar_start && x < term_w.saturating_sub(1) {
+                if x >= ui::sidebar_start(term_w) && x < term_w.saturating_sub(1) {
                     let sidebar_content_y = 6u16;
                     if y >= sidebar_content_y {
                         let line_idx = (y - sidebar_content_y) as usize + self.sidebar_scroll;
@@ -5899,8 +6617,9 @@ impl App {
             InputMode::Search => {
                 let layout = crate::ui::search_layout(self, Rect::new(0, 0, term_w, term_h));
                 if let Some(idx) = layout.index_at(x, y, self.search_results.len()) {
+                    let again = self.search_cursor == idx;
                     self.search_cursor = idx;
-                    if idx == self.search_results.len()
+                    if (again || idx >= self.search_results.len())
                         && mouse.kind == MouseEventKind::Down(MouseButton::Left)
                     {
                         self.select_search_result();
@@ -5910,18 +6629,9 @@ impl App {
                 }
             }
             InputMode::ConfirmServing => {
-                let portion_count = self.search_portions.len() + 1;
-                let overlay_h = (portion_count as u16 + 10).min(term_h);
-                let oy = (term_h.saturating_sub(overlay_h)) / 2;
-                let inner_y = oy + 1;
-                let portions_start_y = inner_y + 7;
-
-                if y >= portions_start_y {
-                    let offset = (y - portions_start_y) as usize;
-                    if offset < portion_count {
-                        self.search_portion_idx = offset;
-                        self.update_qty_from_portion();
-                    }
+                if let Some(Hit::Row(unit)) = self.popup.get_mut().hit(x, y) {
+                    self.search_portion_idx = unit;
+                    self.update_qty_from_portion();
                 }
             }
             InputMode::CalendarPicker => {
@@ -6015,43 +6725,241 @@ impl App {
                     }
                 }
             }
-            InputMode::NoteInput
-            | InputMode::SleepInput
-            | InputMode::WeightInput
-            | InputMode::WaterInput => {
-                // Click outside overlay dismisses it
-                self.input_mode = InputMode::Normal;
-                self.input_buffer.clear();
+            InputMode::Moving => {
+                if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                    && x < ui::sidebar_start(term_w)
+                {
+                    let row = crate::ui::diary::screen_y_to_diary_row(self, y, term_h);
+                    if let Some(row) = row.filter(|&row| row < self.diary_rows.len()) {
+                        self.move_to_row(row);
+                    }
+                }
             }
+            mode => {
+                let area = Rect::new(0, 0, term_w, term_h);
+                let beside = |rect: Rect| !rect.contains((x, y).into());
+                if ui::field_rect(mode, area).is_some_and(beside) {
+                    self.leave_field();
+                }
+            }
+        }
+    }
+
+    /// The mouse on a popup whose rows are where its drawing recorded them. A
+    /// click beside a list or a question closes it. One beside a form does
+    /// nothing, so what was typed isn't lost. False when it is for the rest.
+    fn popup_mouse(&mut self, mouse: MouseEvent) -> bool {
+        use InputMode::*;
+        if mouse.kind == MouseEventKind::Moved {
+            return false;
+        }
+        let mode = self.input_mode;
+        let picking = mode == ActivityCatalogSearch && self.catalog_focus == 0;
+        let units = mode == WeightInput && self.weight_unit_open
+            || mode == EditProfile && self.profile_unit_open;
+        let question = mode == Normal && self.asks_to_reset_target();
+        let list = units
+            || matches!(
+                mode,
+                DayActions | ApplyDayTemplate | CalendarMonthPicker | CalendarYearPicker | Legal
+            );
+        let form = matches!(
+            mode,
+            ActivityInput
+                | ActivityCatalogSearch
+                | CreateFood
+                | CreateFoodRecipe
+                | RecipeSearch
+                | RecipeAmount
+                | SaveDayTemplate
+                | RenameMeal
+                | AddMealInput
+        );
+        let closes = list
+            || question
+            || matches!(
+                mode,
+                CreateFoodPicker
+                    | Updates
+                    | Details
+                    | ConfirmClearDay
+                    | ConfirmReplaceWithTemplate
+                    | ConfirmClonePreviousDay
+                    | ConfirmCloneDayToToday
+                    | ConfirmDeleteMeal
+                    | ConfirmDeleteEntry
+            )
+            || mode == Sync && self.sync_panel.closes_beside();
+        let scrolls = list || picking || matches!(mode, RecipeSearch | Moving);
+        let drawn = self.popup.get_mut();
+        let hit = drawn.hit(mouse.column, mouse.row);
+        let beside = !drawn.contains(mouse.column, mouse.row);
+        match mouse.kind {
+            MouseEventKind::ScrollUp if scrolls => self.handle_key(KeyCode::Up.into()),
+            MouseEventKind::ScrollDown if scrolls => self.handle_key(KeyCode::Down.into()),
+            MouseEventKind::ScrollUp if mode == Sync => self.handle_key(KeyCode::PageUp.into()),
+            MouseEventKind::ScrollDown if mode == Sync => self.handle_key(KeyCode::PageDown.into()),
+            MouseEventKind::Down(MouseButton::Left) => match hit {
+                Some(Hit::Row(row)) if mode != ConfirmServing => self.click_row(row),
+                Some(Hit::Unit) => {
+                    let invalid = mode == EditProfile
+                        && self.profile_cursor == 10
+                        && self.goal_draft_kg().is_err();
+                    if !invalid {
+                        self.weight_unit_focus = mode == WeightInput;
+                        self.profile_unit_focus = mode == EditProfile;
+                        self.handle_key(KeyCode::Enter.into());
+                    }
+                }
+                _ if closes && beside => {
+                    self.handle_key(KeyCode::Esc.into());
+                    self.popup.get_mut().pressed = true;
+                }
+                _ => return closes || form || mode == Sync,
+            },
+            _ => return closes || form || mode == Sync,
+        }
+        true
+    }
+
+    /// A row that acts at once when it is all there is to choose, and otherwise
+    /// on the second click, like Enter on the row the first one chose.
+    fn click_row(&mut self, row: usize) {
+        use InputMode::*;
+        let enter = || KeyEvent::from(KeyCode::Enter);
+        match self.input_mode {
+            CreateFoodPicker => {
+                if let Some(&(method, _)) = ui::create_food::CHOICES.get(row) {
+                    self.open_food_form(method);
+                }
+            }
+            DayActions => {
+                self.day_actions_cursor = row;
+                self.handle_key(enter());
+            }
+            ApplyDayTemplate if self.day_template_cursor == row => self.handle_key(enter()),
+            ApplyDayTemplate => self.day_template_cursor = row,
+            CalendarMonthPicker => {
+                self.calendar_month_cursor = row as u32;
+                self.handle_key(enter());
+            }
+            CalendarYearPicker => {
+                self.calendar_year_cursor += row as i32 - ui::YEARS_BEFORE;
+                self.handle_key(enter());
+            }
+            WeightInput if self.weight_unit_open => {
+                self.weight_unit_cursor = row;
+                self.handle_key(enter());
+            }
+            WeightInput => self.weight_unit_focus = false,
+            EditProfile if self.profile_unit_open => {
+                self.profile_unit_cursor = row;
+                self.handle_key(enter());
+                // Typing goes on in the number.
+                self.profile_unit_focus = false;
+            }
+            EditProfile => {
+                self.profile_unit_focus = false;
+                self.height_field = row as u8;
+            }
+            ActivityInput => {
+                self.activity_input_focus = row as u8;
+                if row > 1 {
+                    self.handle_key(enter());
+                }
+            }
+            // The list stays in view while the minutes are typed.
+            ActivityCatalogSearch => {
+                self.catalog_pick_idx = row;
+                self.catalog_focus = 1;
+            }
+            CreateFood => self.create_food_field = CreateFoodField::ALL[row],
+            CreateFoodRecipe | RecipeSearch | RecipeAmount => self.click_recipe_row(row),
             _ => {}
         }
     }
 
+    fn click_recipe_row(&mut self, row: usize) {
+        use RecipeField::*;
+        let item = row.checked_sub(ui::create_food::FIRST_INGREDIENT);
+        if self.input_mode == InputMode::RecipeSearch {
+            if let Some(found) = item {
+                if self.recipe_search_cursor == found {
+                    self.handle_key(KeyCode::Enter.into());
+                } else {
+                    self.recipe_search_cursor = found;
+                }
+                return;
+            }
+            self.handle_key(KeyCode::Esc.into());
+        }
+        if self.input_mode == InputMode::RecipeAmount {
+            if item == Some(self.recipe_cursor) {
+                return;
+            }
+            // The grams have to be valid before leaving them.
+            self.handle_key(KeyCode::Enter.into());
+            if self.input_mode == InputMode::RecipeAmount {
+                return;
+            }
+        }
+        let field = [Name, ServingName, ServingGrams, Servings].get(row);
+        let field = field.copied().unwrap_or(Ingredients);
+        let item = item.unwrap_or_default();
+        let again = (self.recipe_field, self.recipe_cursor) == (field, item);
+        self.recipe_field = field;
+        if field == Ingredients {
+            self.recipe_cursor = item;
+            if again || self.recipe_ingredients.is_empty() {
+                self.handle_key(KeyCode::Enter.into());
+            }
+        }
+    }
+
     pub fn mark_search_dirty(&mut self) {
-        self.pending_search_at = Some(std::time::Instant::now());
+        self.search_typed_at = Some(std::time::Instant::now());
+        self.pending_search_at = self.search_typed_at;
     }
 
     pub fn mark_recipe_search_dirty(&mut self) {
-        self.pending_recipe_search_at = Some(std::time::Instant::now());
+        self.search_typed_at = Some(std::time::Instant::now());
+        self.pending_recipe_search_at = self.search_typed_at;
     }
 
-    /// Run the debounced food search if the input has been idle for at
-    /// least `SEARCH_DEBOUNCE_MS`. Called from `tick()`; safe to call
-    /// every iteration — no-ops when nothing's pending.
+    /// Nobody reads a result list this soon after the last key. Enter then
+    /// comes from a barcode scanner, or from someone typing ahead.
+    fn results_unseen(&self) -> bool {
+        self.search_typed_at
+            .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(SEARCH_DEBOUNCE_MS))
+    }
+
+    /// Search for the typed text, or show what was found once the search is
+    /// done. Called from `tick()`; safe to call every iteration — no-ops when
+    /// nothing's pending.
     pub fn flush_pending_search(&mut self) {
-        let Some(at) = self.pending_search_at else {
+        let Some(typed_at) = self.pending_search_at else {
             return;
         };
-        if at.elapsed() < std::time::Duration::from_millis(SEARCH_DEBOUNCE_MS) {
-            return;
+        let text = &self.input_buffer;
+        if text.len() < 2 {
+            // One character lists frequent foods, once no other follows.
+            if typed_at.elapsed() >= std::time::Duration::from_millis(SEARCH_DEBOUNCE_MS) {
+                self.force_flush_pending_search();
+            }
+        } else if self.last_searched_input == *text {
+            self.pending_search_at = None;
+        } else if let Some(found) =
+            (self.search_thread).search(&self.db, typed_at, text.trim(), DIARY_CANDIDATES)
+        {
+            self.pending_search_at = None;
+            self.show_search(found);
         }
-        self.force_flush_pending_search();
     }
 
-    /// Force the debounced search to run NOW (bypassing the timing
-    /// gate). Used before flows that consume search results — e.g.
+    /// Force the pending search to run NOW, without the search thread.
+    /// Used before flows that consume search results — e.g.
     /// pressing Enter to confirm a selection — so the user can't act
-    /// on a stale list mid-debounce.
+    /// on the results of an earlier text.
     pub fn force_flush_pending_search(&mut self) {
         if self.pending_search_at.is_none() {
             return;
@@ -6060,19 +6968,44 @@ impl App {
         if self.last_searched_input == self.input_buffer {
             return;
         }
-        self.update_search();
+        if self.input_buffer.len() < 2 {
+            self.search_cursor = 0;
+            self.load_frequent_foods();
+            self.last_searched_input = self.input_buffer.clone();
+        } else {
+            let text = self.input_buffer.trim();
+            self.show_search(self.db.search_foods(text, DIARY_CANDIDATES));
+        }
+    }
+
+    fn show_search(&mut self, found: search_thread::Foods) {
+        self.search_results = self.food_search.rank(self.input_buffer.trim(), found, 20);
+        self.packaged.reset();
+        // Words aren't sent by an Enter meant for Create.
+        self.search_cursor = match self.search_results.is_empty() && !self.barcode_miss() {
+            true => self.last_search_row(),
+            false => 0,
+        };
+        self.search_portion_idx = 0;
+        self.load_search_portions();
         self.last_searched_input = self.input_buffer.clone();
+        self.search_typed_at = Some(std::time::Instant::now());
     }
 
     /// Recipe-search twin of `flush_pending_search`.
     pub fn flush_pending_recipe_search(&mut self) {
-        let Some(at) = self.pending_recipe_search_at else {
+        let Some(typed_at) = self.pending_recipe_search_at else {
             return;
         };
-        if at.elapsed() < std::time::Duration::from_millis(SEARCH_DEBOUNCE_MS) {
-            return;
+        let text = &self.recipe_search_buffer;
+        if text.len() < 2 || self.last_searched_recipe_input == *text {
+            self.force_flush_pending_recipe_search();
+        } else if let Some(found) =
+            (self.search_thread).search(&self.db, typed_at, text, RECIPE_CANDIDATES)
+        {
+            self.pending_recipe_search_at = None;
+            self.show_recipe_search(found);
         }
-        self.force_flush_pending_recipe_search();
     }
 
     pub fn force_flush_pending_recipe_search(&mut self) {
@@ -6083,22 +7016,21 @@ impl App {
         if self.last_searched_recipe_input == self.recipe_search_buffer {
             return;
         }
-        self.update_recipe_search();
-        self.last_searched_recipe_input = self.recipe_search_buffer.clone();
+        let text = &self.recipe_search_buffer;
+        self.show_recipe_search(self.db.search_foods(text, RECIPE_CANDIDATES));
     }
 
-    fn update_search(&mut self) {
-        if self.input_buffer.len() < 2 {
-            self.search_cursor = 0;
-            self.load_frequent_foods();
-            return;
-        }
-        let query = self.input_buffer.trim();
-        let candidates = self.db.search_foods(query, 50);
-        self.search_results = self.food_search.rank(query, candidates, 20);
-        self.search_cursor = 0;
-        self.search_portion_idx = 0;
-        self.load_search_portions();
+    fn show_recipe_search(&mut self, mut found: search_thread::Foods) {
+        // Ingredients are weighed.
+        found.retain(|food| {
+            let macros = self.db.search_macros(food.0);
+            !macros.is_ok_and(|macros| macros.per_serving)
+        });
+        let text = &self.recipe_search_buffer;
+        self.recipe_search_results = self.food_search.rank(text, found, 10);
+        self.recipe_search_cursor = 0;
+        self.last_searched_recipe_input = text.clone();
+        self.search_typed_at = Some(std::time::Instant::now());
     }
 
     fn apply_last_serving_defaults(&mut self, food_id: i64) {
@@ -6115,7 +7047,8 @@ impl App {
         self.search_qty = if named { 1.0 } else { 100.0 };
         self.search_qty_buffer = self.search_qty.to_string();
 
-        let Ok(Some((_qty, unit, grams))) = self.db.last_serving_for_food(food_id) else {
+        let last = self.db.last_serving_for_food(food_id);
+        let Some(Some((_qty, unit, grams))) = self.read(last) else {
             return;
         };
 
@@ -6149,204 +7082,207 @@ impl App {
         }
     }
 
-    /// Load the highlighted result's portions from the local database.
-    fn load_search_portions(&mut self) {
-        if let Some(result) = self.search_results.get(self.search_cursor) {
-            self.search_portions = self
-                .db
-                .get_food_portions(result.food_id)
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|p| {
-                    // Filter out unhelpful USDA portions like "Quantity not specified"
-                    let desc = p.description.as_deref().unwrap_or("");
-                    p.gram_weight.is_finite()
-                        && p.gram_weight > 0.0
-                        && !desc.contains("not specified")
-                        && (p.unit != "undetermined" || !desc.is_empty())
-                })
-                .collect();
+    /// Load the highlighted result's portions from the local database. False
+    /// when they can't be read.
+    fn load_search_portions(&mut self) -> bool {
+        self.search_portions.clear();
+        let Some(result) = self.search_results.get(self.search_cursor) else {
+            return true;
+        };
+        if let Some(item) = &result.packaged {
+            self.search_portions = vec![packaged::portion(item)];
             self.search_portion_idx = 0;
-        } else {
-            self.search_portions.clear();
+            return true;
         }
+        let portions = self.db.get_food_portions(result.food_id);
+        let Some(mut portions) = self.read(portions) else {
+            return false;
+        };
+        portions.retain(|p| {
+            // Filter out unhelpful USDA portions like "Quantity not specified"
+            let desc = p.description.as_deref().unwrap_or("");
+            p.gram_weight.is_finite()
+                && p.gram_weight > 0.0
+                && !desc.contains("not specified")
+                && (p.unit != "undetermined" || !desc.is_empty())
+        });
+        self.search_portions = portions;
+        self.search_portion_idx = 0;
+        true
     }
 
     fn confirm_food_selection(&mut self) {
-        let food_id = match self.search_selected_food_id {
-            Some(id) => id,
-            None => return,
+        let chosen = match (self.search_selected_food_id, &self.search_selected_packaged) {
+            (Some(id), _) => Ok(id),
+            (None, Some(item)) => Err(item.clone()),
+            (None, None) => return,
         };
 
-        let entered: f64 = self.search_qty_buffer.parse().unwrap_or(0.0);
-        if !entered.is_finite() || entered <= 0.0 {
-            self.set_status("Invalid amount");
-            return;
-        }
-
-        let (gram_weight, qty, serving_unit) = if self.is_custom_grams_mode() {
-            // Custom grams mode — entered is raw grams
-            (entered, entered / 100.0, Some(grams_label(entered)))
-        } else if let Some(portion) = self.search_portions.get(self.search_portion_idx) {
-            // Named portion — entered is a count (e.g., 2 = two servings)
-            let grams = portion.gram_weight * entered;
-            let desc = portion.description.as_deref().unwrap_or(&portion.unit);
-            (grams, entered, Some(desc.to_owned()))
-        } else {
-            (entered, entered / 100.0, Some(grams_label(entered)))
+        let editing = match self.editing_entry_id {
+            Some(id) => match self.diary_entries.iter().find(|e| e.id == id) {
+                Some(entry) => Some(entry.clone()),
+                None => return self.set_status("Entry changed. Reopen the diary."),
+            },
+            None => None,
         };
-
-        if !gram_weight.is_finite() || gram_weight <= 0.0 {
-            self.set_status("Invalid serving weight");
-            return;
-        }
-        if let Some(entry_id) = self.editing_entry_id {
-            let result = self.db.set_serving_and_meal(
-                entry_id,
-                qty,
-                gram_weight,
-                serving_unit.as_deref(),
-                Some(&self.search_meal),
-            );
-            if self.check_write(result).is_none() {
-                return;
-            }
-            if let Some(old_entry) = self.diary_entries.iter().find(|e| e.id == entry_id) {
-                self.push_undo(UndoAction::EditServing {
-                    entry_id,
-                    old_meal: old_entry.meal.clone(),
-                    old_qty: old_entry.serving_qty,
-                    old_gram_weight: old_entry.gram_weight,
-                    old_serving_unit: old_entry.serving_unit.clone(),
-                });
-            }
-            self.set_status("Entry updated (Ctrl+Z to undo)");
+        let same_serving = editing
+            .as_ref()
+            .filter(|_| self.typed_serving() == self.field_opened);
+        let (gram_weight, qty, serving_unit) = if let Some(entry) = same_serving {
+            // Only the meal may have changed.
+            (
+                entry.gram_weight,
+                entry.serving_qty,
+                entry.serving_unit.clone(),
+            )
         } else {
-            // Add new entry
-            let result = self.db.add_diary_entry(
-                self.selected_date,
-                &self.search_meal,
-                food_id,
-                qty,
-                serving_unit.as_deref(),
-                gram_weight,
-            );
-            let Some(new_id) = self.check_write(result) else {
+            let Some((entered, grams)) = self.accepted(self.typed_amount()) else {
                 return;
             };
-            self.push_undo(UndoAction::AddEntry { entry_id: new_id });
-            self.set_status("Food added (Ctrl+Z to undo)");
+            match self.search_portions.get(self.search_portion_idx) {
+                Some(portion) => {
+                    let desc = portion.description.as_deref().unwrap_or(&portion.unit);
+                    (grams, entered, Some(desc.to_owned()))
+                }
+                None => (grams, entered / 100.0, Some(grams_label(entered))),
+            }
+        };
+
+        let mut added = None;
+        if same_serving.is_some_and(|entry| entry.meal == self.search_meal) {
+            // Nothing to save.
+        } else if let Some(seen) = editing {
+            let result = self.replace_serving(seen, qty, gram_weight, serving_unit.as_deref());
+            let Some(old_entry) = self.field_saved(result) else {
+                return;
+            };
+            self.push_undo(UndoAction::EditServing {
+                old_meal: old_entry.meal.clone(),
+                old_qty: old_entry.serving_qty,
+                old_gram_weight: old_entry.gram_weight,
+                old_serving_unit: old_entry.serving_unit.clone(),
+                expected: Box::new(DiaryEntry {
+                    meal: self.search_meal.clone(),
+                    serving_qty: qty,
+                    gram_weight,
+                    serving_unit,
+                    ..old_entry
+                }),
+            });
+            self.set_status("Entry updated · Ctrl+Z to undo");
+        } else {
+            // Add new entry
+            let (day, unit) = (self.selected_date, serving_unit.as_deref());
+            let result = match &chosen {
+                Ok(food) => self
+                    .db
+                    .add_diary_entry(day, &self.search_meal, *food, qty, unit, gram_weight)
+                    .map(|entry| (*food, entry)),
+                Err(item) => crate::desktop::log_packaged(
+                    &self.db,
+                    item,
+                    (day, &self.search_meal),
+                    (qty, unit, gram_weight),
+                ),
+            };
+            let Some((food_id, entry)) = self.check_write(result) else {
+                return;
+            };
+            added = Some(entry);
+            let notice = self.sync_panel.catalog_notice(&self.db, food_id);
+            self.set_status(notice.as_deref().unwrap_or("Food added · Ctrl+Z to undo"));
         }
 
         self.input_mode = InputMode::Normal;
+        self.clear_creation_context();
         self.input_buffer.clear();
         self.search_results.clear();
         self.search_selected_food_id = None;
+        self.search_selected_packaged = None;
         self.editing_entry_id = None;
         self.serving_amount_selected = false;
         self.refresh_diary();
-    }
-
-    fn handle_edit_serving_key(&mut self, key: KeyEvent) {
-        match key.code {
-            KeyCode::Esc => {
-                self.input_mode = InputMode::Normal;
-                self.input_buffer.clear();
-            }
-            KeyCode::Char(c) if c.is_ascii_digit() || c == '.' => {
-                self.input_buffer.push(c);
-            }
-            KeyCode::Backspace => {
-                self.input_buffer.pop();
-            }
-            KeyCode::Enter => {
-                if let Ok(grams) = self.input_buffer.parse::<f64>() {
-                    if grams > 0.0 {
-                        if let Some(entry) = self.diary_entries.get(self.diary_cursor) {
-                            let qty = grams / 100.0; // rough
-                            self.check_write(
-                                self.db.update_diary_entry_serving(entry.id, qty, grams),
-                            );
-                            self.refresh_diary();
-                            self.set_status(&format!("Updated to {}", grams_label(grams)));
-                        }
-                    }
-                }
-                self.input_mode = InputMode::Normal;
-                self.input_buffer.clear();
-            }
-            _ => {}
+        if let Some(entry_id) = added {
+            self.push_added(entry_id);
         }
     }
 
-    fn handle_select_meal_key(&mut self, key: KeyEvent) {
-        match key.code {
-            KeyCode::Esc => {
-                self.input_mode = InputMode::Normal;
-            }
-            KeyCode::Char(c) => {
-                // Match by number (1-9) or first letter of meal name
-                let meal = if let Some(digit) = c.to_digit(10) {
-                    self.meals.get((digit as usize).saturating_sub(1)).cloned()
-                } else {
-                    let c_lower = c.to_ascii_lowercase();
-                    self.meals
-                        .iter()
-                        .find(|m| {
-                            m.chars().next().map(|ch| ch.to_ascii_lowercase()) == Some(c_lower)
-                        })
-                        .cloned()
-                };
+    /// The amount in the serving form and its weight, or why it can't be saved.
+    pub(crate) fn typed_amount(&self) -> Result<(f64, f64)> {
+        let entered = numbers::parse(&self.search_qty_buffer)?;
+        let portion = self.search_portions.get(self.search_portion_idx);
+        // A count of a named portion (2 = two servings), or raw grams
+        let grams = portion.map_or(entered, |portion| portion.gram_weight * entered);
+        // An entry keeps the serving it already has.
+        if self.editing_entry_id.is_none() || self.typed_serving() != self.field_opened {
+            numbers::GRAMS.check(grams)?;
+        }
+        Ok((entered, grams))
+    }
 
-                if let Some(meal_name) = meal {
-                    if let Some(DiaryRow::FoodEntry { entry_idx }) =
-                        self.diary_rows.get(self.diary_cursor)
-                    {
-                        if let Some(entry) = self.diary_entries.get(*entry_idx) {
-                            if entry.meal != meal_name {
-                                self.move_entry(
-                                    entry.id,
-                                    entry.meal.clone(),
-                                    meal_name.clone(),
-                                    usize::MAX,
-                                );
-                            }
-                            self.refresh_diary();
-                            self.set_status(&format!("Moved to {}", meal_name));
-                        }
-                    }
-                    self.input_mode = InputMode::Normal;
-                }
-            }
-            _ => {}
+    /// The portion and amount in the serving form, as one text.
+    fn typed_serving(&self) -> String {
+        format!("{} {}", self.search_portion_idx, self.search_qty_buffer)
+    }
+
+    /// Save the serving form over the entry it opened with, or over whatever
+    /// that has become once the user was told. Returns the replaced entry.
+    fn replace_serving(
+        &self,
+        seen: DiaryEntry,
+        qty: f64,
+        grams: f64,
+        unit: Option<&str>,
+    ) -> Result<DiaryEntry> {
+        let tx = self.db.write_transaction()?;
+        let replaced = if self.replace_anyway {
+            // One that is gone fails below.
+            self.db.diary_entry(seen.id).unwrap_or(seen)
+        } else {
+            seen
+        };
+        self.db
+            .edit_current_serving(&replaced, qty, grams, unit, &self.search_meal)?;
+        tx.commit()?;
+        Ok(replaced)
+    }
+
+    /// Undo for an entry just added, as the diary now shows it.
+    fn push_added(&mut self, entry_id: i64) {
+        match self.diary_entries.iter().find(|e| e.id == entry_id) {
+            Some(entry) => self.push_undo(UndoAction::AddEntry(Box::new(entry.clone()))),
+            None => self.undo_stack.clear(),
         }
     }
 
     fn open_weight_input(&mut self) {
-        self.input_mode = InputMode::WeightInput;
+        let Some(kg) = self.read(self.db.weight_on(self.selected_date)) else {
+            return;
+        };
         self.weight_unit_focus = false;
         self.weight_unit_open = false;
-        self.weight_dirty = false;
-        self.show_weight_value(self.db.get_weight(self.selected_date));
-    }
-
-    fn show_weight_value(&mut self, kg: Option<f64>) {
+        self.field_seen = kg;
         self.weight_input_kg = kg;
-        self.input_buffer = kg
-            .map(|w| format!("{:.1}", if self.weight_unit_kg { w } else { w * 2.20462 }))
-            .unwrap_or_default();
+        self.open_field(InputMode::WeightInput, self.weight_text(kg));
     }
 
-    fn weight_value_kg(&self) -> Result<Option<f64>> {
+    fn weight_text(&self, kg: Option<f64>) -> String {
+        kg.map(|w| format!("{:.1}", if self.weight_unit_kg { w } else { w * 2.20462 }))
+            .unwrap_or_default()
+    }
+
+    /// The weight in the field, or `None` when what was typed isn't one.
+    fn weight_value_kg(&mut self) -> Option<Option<f64>> {
         if self.weight_input_kg.is_some() {
-            return Ok(self.weight_input_kg);
+            return Some(self.weight_input_kg);
         }
-        let value = optional_number(
-            &self.input_buffer,
-            |v: &f64| v.is_finite() && *v > 0.0,
-            "Enter a positive weight",
-        )?;
-        Ok(value.map(|v| if self.weight_unit_kg { v } else { v / 2.20462 }))
+        let limit = if self.weight_unit_kg {
+            numbers::WEIGHT_KG
+        } else {
+            numbers::WEIGHT_LB
+        };
+        let typed = self.accepted(typed_number(&self.input_buffer, limit))?;
+        Some(typed.map(|v| if self.weight_unit_kg { v } else { v / 2.20462 }))
     }
 
     fn handle_weight_input_key(&mut self, key: KeyEvent) {
@@ -6367,13 +7303,14 @@ impl App {
                     self.weight_unit_focus = false;
                     let use_kg = self.weight_unit_cursor == 0;
                     if use_kg != self.weight_unit_kg {
-                        let Some(kg) = self.check_write(self.weight_value_kg()) else {
+                        let Some(kg) = self.weight_value_kg() else {
                             return;
                         };
                         let result = self.db.set_setting_bool("weight_unit_kg", use_kg);
                         if self.check_write(result).is_some() {
                             self.weight_unit_kg = use_kg;
-                            self.show_weight_value(kg);
+                            self.weight_input_kg = kg;
+                            self.input_buffer = self.weight_text(kg);
                         }
                     }
                 }
@@ -6408,76 +7345,91 @@ impl App {
                 self.input_mode = InputMode::Normal;
                 self.input_buffer.clear();
             }
-            KeyCode::Char(c) if c.is_ascii_digit() || c == '.' => {
-                self.weight_dirty = true;
+            KeyCode::Char(c) if number_key(c) => {
                 self.weight_input_kg = None;
                 self.input_buffer.push(c);
             }
             KeyCode::Backspace => {
-                self.weight_dirty = true;
                 self.weight_input_kg = None;
                 self.input_buffer.pop();
             }
             KeyCode::Right | KeyCode::Tab => {
                 self.weight_unit_focus = true;
             }
-            KeyCode::Enter => {
-                if self.weight_dirty {
-                    let Some(value) = self.check_write(self.weight_value_kg()) else {
-                        return;
-                    };
-                    if let Some(kg) = value {
-                        let result = self.db.set_weight_value(self.selected_date, kg);
-                        if self.diary_write(result).is_none() {
-                            return;
-                        }
-                        let unit = if self.weight_unit_kg { "kg" } else { "lbs" };
-                        self.set_status(&format!("⚖ Weight: {}{}", self.input_buffer, unit));
-                    } else {
-                        if self
-                            .diary_write(self.db.delete_weight(self.selected_date))
-                            .is_none()
-                        {
-                            return;
-                        }
-                        self.set_status("⚖ Weight cleared");
-                    }
-                }
-                self.input_mode = InputMode::Normal;
-                self.input_buffer.clear();
-                self.weight_unit_focus = false;
-            }
+            KeyCode::Enter => self.save_weight_input(),
             _ => {}
         }
     }
 
+    fn save_weight_input(&mut self) {
+        // The same text in either unit is the weight the field opened with.
+        if self.input_buffer != self.weight_text(self.field_seen) {
+            let Some(value) = self.weight_value_kg() else {
+                return;
+            };
+            let saved =
+                self.save_day_value(
+                    self.field_seen,
+                    Database::weight_on,
+                    |db, day| match value {
+                        Some(kg) => db.log_weight(day, kg, None),
+                        None => db.delete_weight(day).map(|_| ()),
+                    },
+                );
+            if !saved {
+                return;
+            }
+            let unit = if self.weight_unit_kg { "kg" } else { "lbs" };
+            self.set_status(&match value {
+                Some(_) => format!("⚖ Weight: {}{}", self.input_buffer, unit),
+                None => "⚖ Weight cleared".into(),
+            });
+        }
+        self.close_field();
+        self.weight_unit_focus = false;
+    }
+
+    fn open_body_fat_input(&mut self) {
+        let percent = self.db.body_fat_on(self.selected_date);
+        self.open_number_field(InputMode::BodyFatInput, percent, |v| format!("{v:.1}"));
+    }
+
+    fn save_body_fat_input(&mut self) {
+        if self.input_buffer != self.field_opened {
+            let typed = typed_number(&self.input_buffer, numbers::BODY_FAT);
+            let Some(percent) = self.accepted(typed) else {
+                return;
+            };
+            let saved =
+                self.save_day_value(
+                    self.field_seen,
+                    Database::body_fat_on,
+                    |db, day| match percent {
+                        Some(percent) => db.log_body_fat(day, percent, None),
+                        None => db.delete_body_fat(day).map(|_| ()),
+                    },
+                );
+            if !saved {
+                return;
+            }
+            self.set_status(&match percent {
+                Some(percent) => format!("Body fat: {percent:.1}%"),
+                None => "Body fat cleared".into(),
+            });
+        }
+        self.close_field();
+    }
+
     fn handle_body_fat_input_key(&mut self, key: KeyEvent) {
         match key.code {
-            KeyCode::Esc => {
-                self.input_mode = InputMode::Normal;
-                self.input_buffer.clear();
-            }
-            KeyCode::Char(c) if c.is_ascii_digit() || c == '.' => {
+            KeyCode::Esc => self.close_field(),
+            KeyCode::Char(c) if number_key(c) => {
                 self.input_buffer.push(c);
             }
             KeyCode::Backspace => {
                 self.input_buffer.pop();
             }
-            KeyCode::Enter => {
-                if self.input_buffer.trim().is_empty() {
-                    self.diary_write(self.db.delete_body_fat(self.selected_date));
-                    self.set_status("Body fat cleared");
-                } else if let Ok(val) = self.input_buffer.parse::<f64>() {
-                    if val > 0.0 && val <= 100.0 {
-                        self.diary_write(self.db.log_body_fat(self.selected_date, val, None));
-                        self.set_status(&format!("Body fat: {:.1}%", val));
-                    } else {
-                        self.set_status("Body fat must be between 0 and 100%");
-                    }
-                }
-                self.input_mode = InputMode::Normal;
-                self.input_buffer.clear();
-            }
+            KeyCode::Enter => self.save_body_fat_input(),
             _ => {}
         }
     }
@@ -6493,6 +7445,7 @@ impl App {
             KeyCode::F(10) => self.save_custom_food(),
             KeyCode::Enter if idx + 1 == fields.len() => self.save_custom_food(),
             KeyCode::Esc => {
+                self.clear_creation_context();
                 self.input_mode = InputMode::Normal;
                 self.create_food_values = Default::default();
             }
@@ -6517,36 +7470,46 @@ impl App {
             self.set_status("Name cannot be empty");
             return;
         }
-        let serving_name = self.create_food_values[1].trim().to_string();
-        let serving_grams: f64 = self.create_food_values[2].trim().parse().unwrap_or(0.0);
-        if !serving_grams.is_finite() || serving_grams <= 0.0 {
-            self.create_food_field = CreateFoodField::ServingGrams;
-            self.set_status("Serving weight must be > 0");
-            return;
-        }
+        let mut serving_name = self.create_food_values[1].trim().to_string();
+        let serving_grams = match typed_number(&self.create_food_values[2], numbers::GRAMS) {
+            Ok(Some(grams)) => grams,
+            other => {
+                self.create_food_field = CreateFoodField::ServingGrams;
+                match other {
+                    Err(error) => self.refuse(error),
+                    _ => self.set_status("Serving weight must be > 0"),
+                }
+                return;
+            }
+        };
 
         let mut nutrients = [None; 7];
         for (i, slot) in nutrients.iter_mut().enumerate() {
-            let raw = self.create_food_values[i + 3].trim();
-            if raw.is_empty() {
-                continue;
-            }
-            let field = CreateFoodField::ALL[i + 3];
-            let value = raw.parse::<f64>().map(|n| n * (100.0 / serving_grams));
-            match value {
-                Ok(n) if n.is_finite() && n >= 0.0 => *slot = Some(n),
-                _ => {
-                    self.create_food_field = field;
-                    self.set_status(&format!("Enter a nonnegative number for {}", field.label()));
-                    return;
+            match typed_number(&self.create_food_values[i + 3], numbers::FOOD_NUTRIENT) {
+                Ok(value) => *slot = value.map(|n| n * (100.0 / serving_grams)),
+                Err(error) => {
+                    self.create_food_field = CreateFoodField::ALL[i + 3];
+                    return self.refuse(error);
                 }
             }
         }
+        if serving_name.is_empty() {
+            serving_name = if self.create_food_in_ml() {
+                format!("{} ml", nutrition::format_grams(serving_grams))
+            } else {
+                grams_label(serving_grams)
+            };
+        }
         let serving = Some((serving_name.as_str(), serving_grams));
-        match self.db.insert_custom_food(&name, nutrients, serving) {
-            Ok(_id) => {
-                self.rebuild_search_index();
+        match self.db.insert_labelled_food(
+            &name,
+            nutrients,
+            serving,
+            self.create_food_barcode.as_deref(),
+        ) {
+            Ok(id) => {
                 self.set_status(&format!("Created: {}", name));
+                self.finish_food_creation(id, name);
             }
             Err(e) => {
                 self.set_status(&format!("Error: {}", e));
@@ -6554,8 +7517,40 @@ impl App {
             }
         }
 
-        self.input_mode = InputMode::Normal;
         self.create_food_values = Default::default();
+    }
+
+    fn clear_creation_context(&mut self) {
+        self.create_from_search = false;
+        self.create_food_barcode = None;
+        self.create_food_online = None;
+    }
+
+    fn finish_food_creation(&mut self, id: i64, name: String) {
+        self.rebuild_search_index();
+        self.create_food_barcode = None;
+        self.create_food_online = None;
+        self.input_mode = InputMode::Normal;
+        if !self.create_from_search {
+            return;
+        }
+
+        // Use the exact id and serving just saved, even for identical names
+        // or large containers that search would otherwise default to 100 g.
+        let portions = self.db.get_food_portions(id).unwrap_or_default();
+        if portions.is_empty() {
+            self.clear_creation_context();
+            self.set_status("Error: Saved to library but could not load the serving");
+            return;
+        }
+        self.editing_entry_id = None;
+        self.search_selected_food_id = Some(id);
+        self.search_selected_food_name = name;
+        self.search_portions = portions;
+        self.search_portion_idx = 0;
+        self.search_qty = 1.0;
+        self.update_qty_from_portion();
+        self.input_mode = InputMode::ConfirmServing;
     }
 
     /// Which profile cursor indices are navigable, in display order.
@@ -6569,7 +7564,7 @@ impl App {
     ///   "targets" → 6,7,8 = INLINE_TARGET_IDS[0..3] (Protein, Carbs, Fat RDA/UL)
     ///   "recommended" → nothing extra after NutritionMode
     fn profile_navigable_indices(&self) -> Vec<usize> {
-        let profile = self.db.get_profile().unwrap_or_default();
+        let profile = self.drawn(self.db.get_profile());
         let mut indices: Vec<usize> = vec![0, 1, 2, 3, 4, 9, 5];
         match profile.nutrition_mode.as_str() {
             "macros" => {
@@ -6588,11 +7583,20 @@ impl App {
     pub fn is_on_inline_target(&self) -> bool {
         self.profile_cursor >= 6
             && self.profile_cursor <= 8
-            && self
-                .db
-                .get_profile()
-                .map(|p| p.nutrition_mode == "targets")
-                .unwrap_or(false)
+            && self.drawn(self.db.get_profile()).nutrition_mode == "targets"
+    }
+
+    /// Whether Profile is asking to reset the target under the cursor.
+    fn asks_to_reset_target(&self) -> bool {
+        self.view == View::Profile
+            && self.target_confirm_revert.is_some()
+            && self.is_on_inline_target()
+    }
+
+    fn ask_to_reset_target(&mut self, nid: i64) {
+        if let Some(Some(_)) = self.read(self.db.custom_target(nid)) {
+            self.target_confirm_revert = Some(nid);
+        }
     }
 
     /// Returns the index of the profile-trend chart whose block (the
@@ -6671,19 +7675,20 @@ impl App {
         let cur_pos = navigable.iter().position(|&i| i == self.profile_cursor);
 
         // Handle confirmation popup for inline target reset
-        if self.is_on_inline_target() {
+        if self.asks_to_reset_target() {
             if let Some(revert_id) = self.target_confirm_revert {
                 match key.code {
                     KeyCode::Char('y') | KeyCode::Enter => {
-                        self.db.delete_custom_target(revert_id);
-                        let name = Self::chart_metric_name(revert_id);
-                        self.set_status(&format!("{} reset to default", name));
-                        self.target_confirm_revert = None;
+                        if self.db.delete_custom_target(revert_id) {
+                            let name = Self::chart_metric_name(revert_id);
+                            self.set_status(&format!("{} reset to default", name));
+                        } else {
+                            self.set_status("Could not reset nutrient targets");
+                        }
                     }
-                    _ => {
-                        self.target_confirm_revert = None;
-                    }
+                    _ => {}
                 }
+                self.target_confirm_revert = None;
                 return;
             }
         }
@@ -6716,10 +7721,7 @@ impl App {
                     self.start_inline_target_edit(nid);
                 }
                 KeyCode::Char('d') => {
-                    let nid = INLINE_TARGET_IDS[self.profile_cursor - 6];
-                    if self.db.get_custom_target(nid).is_some() {
-                        self.target_confirm_revert = Some(nid);
-                    }
+                    self.ask_to_reset_target(INLINE_TARGET_IDS[self.profile_cursor - 6]);
                 }
                 _ => {}
             }
@@ -6876,7 +7878,9 @@ impl App {
                     }
                     ProfileField::CalorieTarget => {
                         // Only editable when activity_level == "custom".
-                        let profile = self.db.get_profile().unwrap_or_default();
+                        let Some(profile) = self.read(self.db.get_profile()) else {
+                            return;
+                        };
                         if profile.activity_level.as_deref() == Some("custom") {
                             self.start_profile_edit(field);
                         } else {
@@ -6900,12 +7904,17 @@ impl App {
     }
 
     fn start_profile_edit(&mut self, field: ProfileField) {
+        let Some(profile) = self.read(self.db.get_profile()) else {
+            return;
+        };
         self.input_mode = InputMode::EditProfile;
         self.profile_editing = true;
+        self.profile_edit_target = None;
         self.profile_dirty = false;
         self.profile_unit_focus = false;
         self.profile_unit_open = false;
-        let profile = self.db.get_profile().unwrap_or_default();
+        self.field_seen = field.number(&profile);
+        self.replace_anyway = false;
         self.input_buffer = match field {
             ProfileField::Sex | ProfileField::NutritionMode => String::new(),
             ProfileField::Age => profile.age.map(|a| a.to_string()).unwrap_or_default(),
@@ -6946,18 +7955,20 @@ impl App {
         self.activity_input_kcal_buf.clear();
         self.activity_input_included = true;
         self.activity_input_focus = 0;
-        self.editing_activity_id = None;
+        self.editing_activity = None;
+        self.replace_anyway = false;
     }
 
     /// Open the activity input form pre-filled to edit an existing entry.
     pub fn start_activity_edit(&mut self, idx: usize) {
         if let Some(act) = self.daily_activities.get(idx).cloned() {
             self.input_mode = InputMode::ActivityInput;
-            self.activity_input_name = act.name;
+            self.activity_input_name.clone_from(&act.name);
             self.activity_input_kcal_buf = act.kcal.to_string();
             self.activity_input_included = act.included;
             self.activity_input_focus = 0;
-            self.editing_activity_id = Some(act.id);
+            self.editing_activity = Some(act);
+            self.replace_anyway = false;
         }
     }
 
@@ -6966,7 +7977,7 @@ impl App {
         self.activity_input_name.clear();
         self.activity_input_kcal_buf.clear();
         self.activity_input_focus = 0;
-        self.editing_activity_id = None;
+        self.editing_activity = None;
     }
 
     pub fn start_activity_catalog_search(&mut self) {
@@ -6991,8 +8002,8 @@ impl App {
     pub fn refresh_catalog_results(&mut self) {
         let q = self.catalog_query.trim();
         let q_opt = if q.is_empty() { None } else { Some(q) };
-        self.catalog_results =
-            crate::activities::search_catalog(self.db.conn(), q_opt, None, 50).unwrap_or_default();
+        let found = crate::activities::search_catalog(self.db.conn(), q_opt, None, 50);
+        self.catalog_results = self.read(found).unwrap_or_default();
         if self.catalog_pick_idx >= self.catalog_results.len() {
             self.catalog_pick_idx = self.catalog_results.len().saturating_sub(1);
         }
@@ -7002,29 +8013,27 @@ impl App {
         let Some(activity) = self.catalog_results.get(self.catalog_pick_idx).cloned() else {
             return false;
         };
-        let dur: i64 = match self.catalog_duration_buf.trim().parse() {
-            Ok(n)
-                if (crate::activities::MIN_DURATION_MINUTES
-                    ..=crate::activities::MAX_DURATION_MINUTES)
-                    .contains(&n) =>
-            {
-                n
-            }
-            _ => return false,
+        let typed = typed_whole(&self.catalog_duration_buf, numbers::ACTIVITY_MINUTES);
+        let Some(Some(dur)) = self.accepted(typed) else {
+            return false;
         };
-        let weight = self
-            .db
-            .latest_weight_on_or_before(self.selected_date)
-            .map(|(_, w, _)| w);
+        let dur = i64::from(dur);
+        let Some(weight) = self.read(self.db.last_weight(self.selected_date)) else {
+            return false;
+        };
+        let weight = weight.map(|(_, w, _)| w);
         let kcal = crate::activities::kcal_from_met(activity.met, weight, dur);
-        self.diary_write(self.db.add_activity_full(
+        let saved = self.db.add_activity_full(
             self.selected_date,
             &activity.name,
             kcal as i32,
             true,
             Some(activity.id),
             Some(dur),
-        ));
+        );
+        if self.diary_write(saved).is_none() {
+            return false;
+        }
         self.set_status(&format!(
             "Logged '{}' for {} min (-{} kcal)",
             activity.name, dur, kcal,
@@ -7077,8 +8086,8 @@ impl App {
             }
 
             // Duration entry stage.
-            (1, Char(c)) if c.is_ascii_digit() => {
-                if self.catalog_duration_buf.len() < 4 {
+            (1, Char(c)) if number_key(c) => {
+                if self.catalog_duration_buf.len() < 5 {
                     self.catalog_duration_buf.push(c);
                 }
             }
@@ -7100,34 +8109,57 @@ impl App {
     /// Returns true on success.
     fn save_activity_input(&mut self) -> bool {
         let name = self.activity_input_name.trim().to_string();
-        let kcal: i32 = match self.activity_input_kcal_buf.trim().parse() {
-            Ok(n) if n > 0 => n,
-            _ => return false,
-        };
-        if name.is_empty() {
+        let typed = typed_whole(&self.activity_input_kcal_buf, numbers::ACTIVITY_KCAL);
+        let Some(typed) = self.accepted(typed) else {
+            self.activity_input_focus = 1;
             return false;
-        }
+        };
+        let Some(kcal) = typed.filter(|_| !name.is_empty()) else {
+            return false;
+        };
         let included = self.activity_input_included;
-        let editing = self.editing_activity_id.is_some();
-        if let Some(id) = self.editing_activity_id {
-            self.diary_write(self.db.update_activity(id, &name, kcal, included));
+        let shown = |a: ActivityEntry| (a.name, a.kcal, a.included);
+        let form = (name.clone(), kcal, included);
+        let editing = self.editing_activity.clone();
+        let verb = if editing.is_some() {
+            "Updated"
         } else {
-            self.diary_write(
-                self.db
-                    .add_activity(self.selected_date, &name, kcal, included),
-            );
+            "Logged"
+        };
+        if let Some((id, seen)) = editing.map(|seen| (seen.id, shown(seen))) {
+            if seen != form {
+                let saved = self.save_field(
+                    seen,
+                    |db| {
+                        let now = db.activity(id)?;
+                        Ok(shown(now.context("Activity no longer available")?))
+                    },
+                    |db| db.update_activity(id, &name, kcal, included),
+                );
+                if saved.is_none() {
+                    // Enter on the same row replaces what was changed elsewhere.
+                    if !self.replace_anyway {
+                        self.activity_input_focus = 0;
+                    }
+                    return false;
+                }
+                self.undo_stack.clear();
+            }
+        } else {
+            let saved = self
+                .db
+                .add_activity(self.selected_date, &name, kcal, included);
+            if self.diary_write(saved).is_none() {
+                self.activity_input_focus = 0;
+                return false;
+            }
         }
-        let verb = if editing { "Updated" } else { "Logged" };
         let suffix = if included { "" } else { ", excluded" };
         self.set_status(&format!(
             "{} activity '{}' (-{} kcal{})",
             verb, name, kcal, suffix
         ));
-        self.input_mode = InputMode::Normal;
-        self.activity_input_name.clear();
-        self.activity_input_kcal_buf.clear();
-        self.activity_input_focus = 0;
-        self.editing_activity_id = None;
+        self.cancel_activity_input();
         self.refresh_diary();
         true
     }
@@ -7160,7 +8192,9 @@ impl App {
                 1 => {
                     // Quick-save: if both fields are filled, save.
                     // Otherwise advance to the include row.
-                    if !self.save_activity_input() {
+                    let empty = self.activity_input_kcal_buf.trim().is_empty()
+                        || self.activity_input_name.trim().is_empty();
+                    if !self.save_activity_input() && empty {
                         self.activity_input_focus = 2;
                     }
                 }
@@ -7184,7 +8218,7 @@ impl App {
             },
             KeyCode::Char(c) => match self.activity_input_focus {
                 0 => self.activity_input_name.push(c),
-                1 if c.is_ascii_digit() => self.activity_input_kcal_buf.push(c),
+                1 if number_key(c) => self.activity_input_kcal_buf.push(c),
                 _ => {}
             },
             _ => {}
@@ -7192,7 +8226,9 @@ impl App {
     }
 
     fn start_inline_target_edit(&mut self, nid: i64) {
-        let profile = self.db.get_profile().unwrap_or_default();
+        let Some(profile) = self.open_target(nid, self.profile_target_col) else {
+            return;
+        };
         let sex = profile.sex.as_deref().unwrap_or("male");
         let age = profile.age.unwrap_or(30);
         let eff = crate::nutrition::get_effective_rda(&self.db, nid, sex, age);
@@ -7205,26 +8241,39 @@ impl App {
         self.profile_dirty = false;
         self.input_mode = InputMode::EditProfile;
         self.profile_editing = true;
+        self.profile_edit_target = Some(nid);
+    }
+
+    /// Change one thing in the profile as it is now. Another program's change
+    /// to the rest stays.
+    fn change_profile(&mut self, change: impl FnOnce(&mut UserProfile)) -> Option<UserProfile> {
+        // One that can't be read stays as it is.
+        self.read(self.db.get_profile())?;
+        let saved = self.db.update_profile(|profile| {
+            change(profile);
+            Ok(())
+        });
+        self.check_write(saved)
     }
 
     fn toggle_sex(&mut self) {
-        let mut profile = self.db.get_profile().unwrap_or_default();
-        profile.sex = Some(match profile.sex.as_deref() {
-            Some("male") => "female".to_string(),
-            _ => "male".to_string(),
+        self.change_profile(|profile| {
+            profile.sex = Some(match profile.sex.as_deref() {
+                Some("male") => "female".to_string(),
+                _ => "male".to_string(),
+            });
         });
-        self.check_write(self.db.save_profile(&profile));
     }
 
     fn cycle_nutrition_mode(&mut self, dir: i32) {
-        let mut profile = self.db.get_profile().unwrap_or_default();
-        let idx = NUTRITION_MODES
-            .iter()
-            .position(|&m| m == profile.nutrition_mode)
-            .unwrap_or(2); // default to "macros"
-        let new_idx = (idx as i32 + dir).rem_euclid(NUTRITION_MODES.len() as i32) as usize;
-        profile.nutrition_mode = NUTRITION_MODES[new_idx].to_string();
-        self.check_write(self.db.save_profile(&profile));
+        self.change_profile(|profile| {
+            let idx = NUTRITION_MODES
+                .iter()
+                .position(|&m| m == profile.nutrition_mode)
+                .unwrap_or(2); // default to "macros"
+            let new_idx = (idx as i32 + dir).rem_euclid(NUTRITION_MODES.len() as i32) as usize;
+            profile.nutrition_mode = NUTRITION_MODES[new_idx].to_string();
+        });
     }
 
     pub(crate) fn goal_factor(&self) -> f64 {
@@ -7267,9 +8316,9 @@ impl App {
         self.input_buffer.clear();
     }
 
-    // Parse only ordinary decimals. Reject partial input, exponents and non-finite
-    // values rather than accepting an invisible change to the calorie estimate.
-    fn parse_goal_kg(&self) -> Result<f64, &'static str> {
+    // Reject partial input and extra decimals rather than accepting an
+    // invisible change to the calorie estimate.
+    fn parse_goal_kg(&self) -> Result<f64, String> {
         if let Some(kg) = self.goal_edit.exact_kg {
             return Ok(kg);
         }
@@ -7277,23 +8326,18 @@ impl App {
         if text.is_empty() {
             return Ok(0.0);
         }
-        let invalid = "Enter a rate such as -0.35";
         if text.len() > 7 {
-            return Err("Rate too long. Del clears it.");
+            return Err("Rate too long. Del clears it.".into());
         }
-        let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
-        if !unsigned.bytes().all(|c| c.is_ascii_digit() || c == b'.') {
-            return Err(invalid);
-        }
-        if unsigned
-            .split_once('.')
+        let value = numbers::parse(text).map_err(|error| match error {
+            NumberError::Ambiguous { .. } => error.to_string(),
+            NumberError::Unreadable => "Enter a rate such as -0.35".into(),
+        })?;
+        if text
+            .split_once(['.', ','])
             .is_some_and(|(_, fraction)| fraction.len() > 2)
         {
-            return Err("Use up to two decimal places");
-        }
-        let value = text.parse::<f64>().map_err(|_| invalid)?;
-        if !value.is_finite() {
-            return Err(invalid);
+            return Err("Use up to two decimal places".into());
         }
         // 2.00 kg converts to 4.40924 lb, displayed as 4.41.
         if !self.weight_unit_kg && value.abs() == 4.41 {
@@ -7302,14 +8346,14 @@ impl App {
         Ok(value / self.goal_factor())
     }
 
-    pub(crate) fn goal_draft_kg(&self) -> Result<f64, &'static str> {
+    pub(crate) fn goal_draft_kg(&self) -> Result<f64, String> {
         let kg = self.parse_goal_kg()?;
-        if kg.abs() <= 2.0 {
+        if numbers::WEEKLY_GOAL_KG.contains(kg) {
             Ok(kg)
         } else if self.weight_unit_kg {
-            Err("Enter -2.00 to +2.00 kg/wk")
+            Err("Enter -2.00 to +2.00 kg/wk".into())
         } else {
-            Err("Enter -4.41 to +4.41 lb/wk")
+            Err("Enter -4.41 to +4.41 lb/wk".into())
         }
     }
 
@@ -7317,17 +8361,14 @@ impl App {
         let Some(&rate) = ui::profile::weight_goal_presets(self).get(preset_idx) else {
             return;
         };
-        let Some(mut profile) = self.check_write(self.db.get_profile()) else {
-            return;
-        };
-        profile.weight_goal_kg_per_week = (rate != 0.0).then_some(rate / self.goal_factor());
-        self.check_write(self.db.save_profile(&profile));
+        let goal = (rate != 0.0).then_some(rate / self.goal_factor());
+        self.change_profile(|profile| profile.weight_goal_kg_per_week = goal);
     }
 
     // A custom value lies between stops. Move to the first stop in the
     // requested direction. At or beyond the last stop, never jump backwards.
     pub fn step_weight_goal_preset(&mut self, dir: i32) {
-        let Some(profile) = self.check_write(self.db.get_profile()) else {
+        let Some(profile) = self.read(self.db.get_profile()) else {
             return;
         };
         let rate = profile.weight_goal_kg_per_week.unwrap_or_default() * self.goal_factor();
@@ -7347,12 +8388,12 @@ impl App {
     /// Cycle the activity level forward (`dir = 1`) or backward (`dir = -1`).
     /// Cycles through the five presets plus a `"custom"` option.
     pub fn cycle_activity_level(&mut self, dir: i32) {
-        let mut profile = self.db.get_profile().unwrap_or_default();
-        let cur = profile.activity_level.as_deref().unwrap_or("moderate");
-        let idx = ACTIVITY_CYCLE.iter().position(|&l| l == cur).unwrap_or(2);
-        let new_idx = (idx as i32 + dir).rem_euclid(ACTIVITY_CYCLE.len() as i32) as usize;
-        profile.activity_level = Some(ACTIVITY_CYCLE[new_idx].to_string());
-        self.check_write(self.db.save_profile(&profile));
+        self.change_profile(|profile| {
+            let cur = profile.activity_level.as_deref().unwrap_or("moderate");
+            let idx = ACTIVITY_CYCLE.iter().position(|&l| l == cur).unwrap_or(2);
+            let new_idx = (idx as i32 + dir).rem_euclid(ACTIVITY_CYCLE.len() as i32) as usize;
+            profile.activity_level = Some(ACTIVITY_CYCLE[new_idx].to_string());
+        });
     }
 
     fn field_has_unit_selector(&self) -> bool {
@@ -7384,29 +8425,24 @@ impl App {
         if self.height_input_cm.is_some() {
             return Ok(self.height_input_cm);
         }
-        const RANGE_ERROR: &str = "Enter a height between 50 and 300 cm";
         if self.height_unit_cm {
-            return optional_number(
-                &self.input_buffer,
-                |v| (50.0..=300.0).contains(v),
-                RANGE_ERROR,
-            );
+            return typed_number(&self.input_buffer, numbers::HEIGHT_CM);
         }
-        if self.height_feet_buf.is_empty() && self.height_inches_buf.is_empty() {
+        let (feet, inches) = (&self.height_feet_buf, &self.height_inches_buf);
+        if feet.is_empty() && inches.is_empty() {
             return Ok(None);
         }
-        let feet = self
-            .height_feet_buf
-            .parse::<u32>()
-            .map_err(|_| anyhow::anyhow!("Enter feet"))?;
-        let inches = optional_number(
-            &self.height_inches_buf,
-            |v: &u32| *v < 12,
-            "Enter inches from 0 to 11",
-        )?
-        .unwrap_or(0);
-        let cm = (f64::from(feet) * 12.0 + f64::from(inches)) * 2.54;
-        anyhow::ensure!((50.0..=300.0).contains(&cm), RANGE_ERROR);
+        let feet = numbers::parse_whole(feet).map_err(|_| anyhow::anyhow!("Enter feet"))?;
+        let inches = if inches.is_empty() {
+            0
+        } else {
+            let inches = numbers::parse_whole(inches).ok();
+            inches
+                .filter(|n| (0..12).contains(n))
+                .context("Enter inches from 0 to 11")?
+        };
+        let cm = (feet as f64 * 12.0 + inches as f64) * 2.54;
+        numbers::HEIGHT_CM.check(cm)?;
         Ok(Some(cm))
     }
 
@@ -7414,7 +8450,7 @@ impl App {
         let field = ProfileField::ALL[self.profile_cursor];
         match field {
             ProfileField::Height => {
-                let Some(cm) = self.check_write(self.height_value_cm()) else {
+                let Some(cm) = self.accepted(self.height_value_cm()) else {
                     self.profile_unit_focus = false;
                     return;
                 };
@@ -7510,15 +8546,7 @@ impl App {
         }
 
         if key.code == KeyCode::Enter {
-            if goal && self.goal_draft_kg().is_err() {
-                return;
-            }
-            if !self.profile_dirty || self.save_profile_field() {
-                self.input_mode = InputMode::Normal;
-                self.profile_editing = false;
-                self.profile_unit_focus = false;
-                self.input_buffer.clear();
-            }
+            self.close_profile_field();
             return;
         }
 
@@ -7543,7 +8571,7 @@ impl App {
                         self.profile_unit_focus = true;
                     }
                 }
-                KeyCode::Char(c) if c.is_ascii_digit() => {
+                KeyCode::Char(c) if number_key(c) => {
                     self.profile_dirty = true;
                     self.height_input_cm = None;
                     if self.height_field == 0 {
@@ -7581,11 +8609,8 @@ impl App {
                     self.goal_edit.selected = false;
                     self.goal_edit.exact_kg = None;
                     match key.code {
-                        KeyCode::Char(c) => self.input_buffer.push(match c {
-                            '−' => '-',
-                            ',' => '.',
-                            _ => c,
-                        }),
+                        KeyCode::Char('−') => self.input_buffer.push('-'),
+                        KeyCode::Char(c) => self.input_buffer.push(c),
                         KeyCode::Backspace => {
                             self.input_buffer.pop();
                         }
@@ -7620,105 +8645,118 @@ impl App {
         }
     }
 
-    fn save_profile_field(&mut self) -> bool {
-        if self.check_write(self.try_save_profile_field()).is_some() {
-            self.set_status("Profile updated");
-            true
-        } else {
-            false
-        }
+    /// Which of the two values a click on a row of targets is for.
+    fn target_column(&self, row: usize, column: usize) -> Option<u8> {
+        let on_target =
+            (6..=8).contains(&row) && self.drawn(self.db.get_profile()).nutrition_mode == "targets";
+        let from = column.checked_sub(ui::profile::TARGETS_FROM)?;
+        on_target.then_some(u8::from(from >= ui::profile::TARGET_WIDTH))
     }
 
-    fn try_save_profile_field(&self) -> Result<()> {
-        // Handle inline target editing (cursor 6-8 in targets mode)
-        if self.is_on_inline_target() {
-            let nid = INLINE_TARGET_IDS[self.profile_cursor - 6];
-            let parsed = optional_number(
-                &self.input_buffer,
-                |v: &f64| v.is_finite() && *v > 0.0,
-                "Enter a positive target or clear the field",
-            )?;
-            // Get existing custom target or start fresh
-            let existing = self.db.get_custom_target(nid);
-            let (mut rda, mut ul) = existing.unwrap_or((None, None));
-            if self.profile_target_col == 0 {
-                rda = parsed;
-            } else {
-                ul = parsed;
-            }
-            if rda.is_some() || ul.is_some() {
-                anyhow::ensure!(
-                    self.db.set_custom_target(nid, rda, ul),
-                    "Target update failed"
-                );
-            } else {
-                self.db.delete_custom_target(nid);
-                anyhow::ensure!(
-                    self.db.get_custom_target(nid).is_none(),
-                    "Target reset failed"
-                );
-            }
-            return Ok(());
+    /// Save what was typed and close the field. Text that can't be saved stays.
+    fn close_profile_field(&mut self) -> bool {
+        if self.profile_dirty && !self.save_profile_field() {
+            return false;
         }
+        self.profile_editing = false;
+        self.profile_unit_focus = false;
+        self.close_field();
+        true
+    }
 
-        let mut profile = self.db.get_profile()?;
-        let field = ProfileField::ALL[self.profile_cursor];
-        let val = self.input_buffer.trim().to_string();
+    /// A click beside the open field does what Enter does. One on the field's
+    /// own row or its unit list leaves it alone.
+    fn click_leaves_profile_field(&mut self, x: u16, y: u16) -> bool {
+        let clicked = self.profile_panel.get().and_then(|panel| {
+            let (col, line) = panel.content_at(x, y)?;
+            if panel.goal_at(col, line).is_some() {
+                return Some(10);
+            }
+            let profile = self.drawn(self.db.get_profile());
+            *ui::profile::profile_line_cursors(&profile).get(line)?
+        });
+        let other_column = self.profile_panel.get().and_then(|panel| {
+            let (col, _) = panel.content_at(x, y)?;
+            Some(self.target_column(clicked?, col)? != self.profile_target_col)
+        });
+        if clicked == Some(self.profile_cursor) && other_column != Some(true) {
+            // A preset takes the place of what was typed.
+            let preset = self.profile_panel.get().and_then(|panel| {
+                let (col, line) = panel.content_at(x, y)?;
+                panel.goal_at(col, line)
+            });
+            if !matches!(preset, Some(ui::profile::GoalTarget::Preset(_))) {
+                return false;
+            }
+            self.cancel_goal_edit();
+            return true;
+        }
+        // Only Enter replaces what was changed elsewhere.
+        self.replace_anyway = false;
+        self.close_profile_field()
+    }
 
+    fn save_profile_field(&mut self) -> bool {
+        let saved = if let Some(nid) = self.profile_edit_target {
+            let typed = typed_number(&self.input_buffer, numbers::NUTRIENT_TARGET);
+            self.accepted(typed)
+                .is_some_and(|value| self.save_target(nid, self.profile_target_col, value))
+        } else {
+            self.save_profile_number(ProfileField::ALL[self.profile_cursor])
+        };
+        if saved {
+            self.set_status("Profile updated");
+        }
+        saved
+    }
+
+    fn save_profile_number(&mut self, field: ProfileField) -> bool {
+        let Some(value) = self.accepted(self.typed_profile_number(field)) else {
+            return false;
+        };
+        // Leave the config file in control until the user chooses a unit.
+        let unit = (field == ProfileField::WeightGoal
+            && self.weight_unit_kg != self.goal_edit.original_unit_kg)
+            .then_some(self.weight_unit_kg);
+        self.save_field(
+            self.field_seen,
+            |db| Ok(field.number(&db.get_profile()?)),
+            |db| {
+                db.update_profile(|profile| {
+                    field.set_number(profile, value);
+                    Ok(())
+                })?;
+                match unit {
+                    Some(kg) => db.set_setting_bool("weight_unit_kg", kg),
+                    None => Ok(()),
+                }
+            },
+        )
+        .is_some()
+    }
+
+    fn typed_profile_number(&self, field: ProfileField) -> Result<Option<f64>> {
+        let text = &self.input_buffer;
+        let whole = |limit| Ok(typed_whole(text, limit)?.map(f64::from));
         match field {
-            ProfileField::Sex => profile.sex = if val.is_empty() { None } else { Some(val) },
-            ProfileField::Age => {
-                profile.age =
-                    optional_number(&val, |_: &u32| true, "Enter a whole number for age")?
-                        .map(|a| a.min(120));
-            }
-            ProfileField::Height => profile.height_cm = self.height_value_cm()?,
-            ProfileField::Activity => {
-                // Activity level is set via the cycle handler; nothing to save here.
-            }
+            ProfileField::Age => whole(numbers::AGE),
+            ProfileField::Height => self.height_value_cm(),
+            // 0 clears the goal.
             ProfileField::CalorieTarget => {
-                profile.calorie_target = optional_number(
-                    &val,
-                    |v: &i32| *v >= 0,
-                    "Enter a non-negative whole number of calories",
-                )?;
+                Ok(whole(numbers::CALORIE_TARGET)?.filter(|kcal| *kcal > 0.0))
             }
-            ProfileField::AdditionalActivity => {
-                profile.additional_activity_kcal = optional_number(
-                    &val,
-                    |v: &f64| v.is_finite(),
-                    "Enter a valid activity offset",
-                )?;
-            }
+            ProfileField::AdditionalActivity => typed_number(text, numbers::EXTRA_ACTIVITY),
             ProfileField::WeightGoal => {
-                let kg = self.parse_goal_kg().map_err(anyhow::Error::msg)?;
-                profile.weight_goal_kg_per_week = (kg != 0.0).then_some(kg.clamp(-2.0, 2.0));
-                // Commit the unit and rate together. A failed write leaves both unchanged.
-                let tx = self.db.conn().unchecked_transaction()?;
-                self.db.save_profile(&profile)?;
-                // Leave the config file in control until the user chooses a unit.
-                if self.weight_unit_kg != self.goal_edit.original_unit_kg {
-                    self.db
-                        .set_setting_bool("weight_unit_kg", self.weight_unit_kg)?;
-                }
-                tx.commit()?;
-                return Ok(());
+                let kg = self.goal_draft_kg().map_err(anyhow::Error::msg)?;
+                Ok((kg != 0.0).then_some(kg))
             }
-            ProfileField::NutritionMode => {} // handled via cycle, not text edit
             ProfileField::ProteinPct | ProfileField::CarbsPct | ProfileField::FatPct => {
-                let pct = val
-                    .parse::<i32>()
-                    .ok()
-                    .filter(|v| (0..=100).contains(v))
-                    .ok_or_else(|| anyhow::anyhow!("Enter a percentage from 0 to 100"))?;
-                match field {
-                    ProfileField::ProteinPct => profile.protein_pct = pct,
-                    ProfileField::CarbsPct => profile.carbs_pct = pct,
-                    _ => profile.fat_pct = pct,
-                }
+                let percent = whole(numbers::MACRO_PERCENT)?;
+                Ok(Some(percent.ok_or(NumberError::Unreadable)?))
             }
+            // Changed with the arrows, never typed.
+            ProfileField::Sex | ProfileField::Activity | ProfileField::NutritionMode => Ok(None),
         }
-        self.db.save_profile(&profile)
     }
 
     /// The database has already updated the index in the same transaction.
@@ -7726,6 +8764,72 @@ impl App {
         self.food_count = self.db.food_count();
         // Refresh log counts for ranking
         self.food_search = FoodSearch::from_db(&self.db);
+    }
+
+    // Keep the same logical item under the cursor when another connection
+    // inserts or removes rows. A numeric row or entry index is not stable.
+    fn refresh_after_external_write(&mut self) {
+        let cursor = self.diary_rows.get(self.diary_cursor).cloned();
+        let selected = match cursor {
+            Some(DiaryRow::FoodEntry { entry_idx }) => {
+                self.diary_entries.get(entry_idx).map(|e| e.id)
+            }
+            Some(DiaryRow::ActivityRow { entry_idx }) => {
+                self.daily_activities.get(entry_idx).map(|e| e.id)
+            }
+            _ => None,
+        };
+        let action = (self.input_mode == InputMode::DayActions)
+            .then(|| self.day_actions().get(self.day_actions_cursor).copied())
+            .flatten();
+        self.food_count = self.db.food_count();
+        self.refresh_diary();
+        self.refresh_day_templates();
+        let same_item = self.diary_rows.iter().position(|row| match (&cursor, row) {
+            (Some(DiaryRow::FoodEntry { .. }), DiaryRow::FoodEntry { entry_idx }) => self
+                .diary_entries
+                .get(*entry_idx)
+                .is_some_and(|e| Some(e.id) == selected),
+            (Some(DiaryRow::ActivityRow { .. }), DiaryRow::ActivityRow { entry_idx }) => self
+                .daily_activities
+                .get(*entry_idx)
+                .is_some_and(|e| Some(e.id) == selected),
+            _ => cursor.as_ref() == Some(row),
+        });
+        // Avoid leaving Delete pointed at a different food if the one we
+        // were viewing was deleted remotely.
+        self.diary_cursor = same_item
+            .or_else(|| {
+                self.diary_rows
+                    .iter()
+                    .position(|row| matches!(row, DiaryRow::AddMeal))
+            })
+            .unwrap_or(0);
+        self.update_diary_scroll();
+        // The menu offers what fits the day and the row under the cursor.
+        if action.is_some() {
+            let actions = self.day_actions();
+            let same = actions.iter().position(|a| Some(*a) == action);
+            self.day_actions_cursor = same.unwrap_or(0);
+        }
+    }
+
+    /// A move is an uncommitted permutation of the diary's rows. A selection, a
+    /// question and an entry's editor also rely on them as they were shown.
+    fn rows_in_use(&self) -> bool {
+        use InputMode::*;
+        self.selection_anchor.is_some()
+            || match self.input_mode {
+                Moving
+                | ConfirmClearDay
+                | ConfirmReplaceWithTemplate
+                | ConfirmClonePreviousDay
+                | ConfirmCloneDayToToday
+                | ConfirmDeleteMeal
+                | ConfirmDeleteEntry => true,
+                ConfirmServing => self.editing_entry_id.is_some(),
+                _ => false,
+            }
     }
 
     pub fn tick(&mut self) {
@@ -7742,16 +8846,18 @@ impl App {
         self.follow_today(Local::now().date_naive());
 
         let data_version = self.db.data_version();
-        if data_version != self.db_data_version_seen {
-            self.food_count = self.db.food_count();
+        let changed = data_version != self.db_data_version_seen || self.day_unreadable;
+        if changed && !self.rows_in_use() {
             self.db_data_version_seen = data_version;
-            self.refresh_diary();
+            self.refresh_after_external_write();
             // A frame drawn between an external write and this tick may
             // have cached the open day's old totals under the new version.
             self.trend_cache.get_mut().0 = None;
         }
         self.flush_pending_search();
         self.flush_pending_recipe_search();
+        self.poll_packaged();
+        self.poll_online();
     }
 }
 
@@ -7773,21 +8879,35 @@ fn grams_label(grams: f64) -> String {
     format!("{}g", nutrition::format_grams(grams))
 }
 
-fn optional_number<T: std::str::FromStr>(
-    raw: &str,
-    valid: impl FnOnce(&T) -> bool,
-    message: &'static str,
-) -> Result<Option<T>> {
-    let raw = raw.trim();
-    if raw.is_empty() {
+/// The daily target (0) or the upper limit (1) of a nutrient's own target.
+fn target_column(target: Option<(Option<f64>, Option<f64>)>, column: u8) -> Option<f64> {
+    target.and_then(|(rda, ul)| if column == 0 { rda } else { ul })
+}
+
+/// Keys a number field takes. Which of them make a number is checked once it
+/// is typed, so `1.500,5` never turns into another number on the way.
+fn number_key(c: char) -> bool {
+    c.is_ascii_digit() || matches!(c, '.' | ',')
+}
+
+/// A number field's value, or `None` when it is empty.
+pub(crate) fn typed_number(text: &str, limit: Limit) -> Result<Option<f64>> {
+    if text.trim().is_empty() {
         return Ok(None);
     }
-    let value = raw
-        .parse()
-        .ok()
-        .filter(valid)
-        .ok_or_else(|| anyhow::anyhow!(message))?;
+    let value = numbers::parse(text)?;
+    limit.check(value)?;
     Ok(Some(value))
+}
+
+/// The same for a field without decimals.
+pub(crate) fn typed_whole(text: &str, limit: Limit) -> Result<Option<i32>> {
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    let value = numbers::parse_whole(text)?;
+    limit.check(value as f64)?;
+    Ok(Some(i32::try_from(value)?))
 }
 
 fn default_trend_chart_metrics() -> [i64; 6] {
@@ -7860,6 +8980,7 @@ struct IdleDiary {
     external_changes: i64,
     local_changes: u64,
     status: Option<String>,
+    sync: Option<&'static str>,
 }
 
 impl IdleDiary {
@@ -7867,6 +8988,7 @@ impl IdleDiary {
         if app.view != View::Diary
             || app.input_mode != InputMode::Normal
             || app.flash.is_some()
+            || app.read_error().is_some()
             || app.pending_search_at.is_some()
             || app.pending_recipe_search_at.is_some()
         {
@@ -7878,6 +9000,7 @@ impl IdleDiary {
             external_changes: app.db_data_version_seen,
             local_changes: app.db.conn().total_changes(),
             status: app.status_msg.clone(),
+            sync: app.sync_panel.indicator(),
         })
     }
 }
@@ -7893,12 +9016,39 @@ fn terminal_hung_up(input: &io::Stdin) -> bool {
 }
 
 pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) -> Result<()> {
+    // `kill -INT` quits as `q` does. Once the screen is closed, it and Ctrl+C
+    // end the program at once again.
+    #[cfg(unix)]
+    let closed = std::sync::Arc::default();
+    #[cfg(unix)]
+    {
+        use signal_hook::{consts::SIGINT, flag};
+        let _ = flag::register_conditional_default(SIGINT, std::sync::Arc::clone(&closed));
+        let _ = flag::register(SIGINT, app.quit_signal.clone());
+    }
+    let result = run_until_closed(terminal, app);
+    app.keep_note_draft();
+    #[cfg(unix)]
+    closed.store(true, std::sync::atomic::Ordering::Relaxed);
+    result
+}
+
+fn run_until_closed(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    app: &mut App,
+) -> Result<()> {
     use std::io::IsTerminal;
 
     let input = io::stdin();
     let interactive = input.is_terminal();
     let mut previous = None;
+    app.init_sync();
+    if interactive && io::stdout().is_terminal() {
+        app.updates.on_launch(chrono::Utc::now().timestamp());
+    }
     loop {
+        app.poll_sync();
+        app.poll_updates();
         // A detached PTY can lose its master without receiving SIGHUP.
         if interactive && !input.is_terminal() {
             return Ok(());
@@ -7912,11 +9062,18 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App)
             terminal.draw(|f| ui::render(f, app))?;
         }
         previous = current;
+        if let Some(text) = app.take_copied() {
+            let screen = terminal.backend_mut();
+            io::Write::write_all(screen, crate::details::clipboard_sequence(&text).as_bytes())?;
+            io::Write::flush(screen)?;
+        }
 
         // Use short poll during active flash so the animation renders smoothly
         let poll_ms = if app.flash.is_some()
             || app.pending_search_at.is_some()
             || app.pending_recipe_search_at.is_some()
+            || app.online_busy()
+            || app.packaged_busy()
         {
             30
         } else {
@@ -7951,6 +9108,12 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App)
                             app.handle_mouse(mouse);
                         }
                     }
+                    Event::Paste(text) => {
+                        if let Some(m) = last_mouse_move.take() {
+                            app.handle_mouse(m);
+                        }
+                        app.handle_paste(&text);
+                    }
                     _ => {}
                 }
                 // The Unix poll backend skips its input queue on a zero timeout.
@@ -7976,6 +9139,31 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App)
         }
     }
 }
+
+#[cfg(test)]
+mod click_tests;
+#[cfg(test)]
+mod conflict_tests;
+#[cfg(test)]
+mod draw_tests;
+#[cfg(test)]
+mod input_tests;
+#[cfg(test)]
+mod key_tests;
+#[cfg(test)]
+mod mouse_tests;
+#[cfg(test)]
+mod online_tests;
+#[cfg(test)]
+mod packaged_tests;
+#[cfg(test)]
+mod popup_tests;
+#[cfg(test)]
+mod serving_tests;
+#[cfg(test)]
+mod shared_diary_tests;
+#[cfg(test)]
+mod test_support;
 
 #[cfg(test)]
 mod tests {
@@ -8050,6 +9238,32 @@ mod tests {
     }
 
     #[test]
+    fn day_targets_respect_saved_overrides_and_keep_folate_measures_separate() {
+        let app = test_app();
+        let profile = crate::db::UserProfile::default();
+        let goals = |id, budget| {
+            app.cached_targets()
+                .goal(id, &profile, budget)
+                .map(|t| (t.rda, t.ul))
+                .unwrap_or_default()
+        };
+        let sat = nutrition::SATURATED_FAT;
+        let total = nutrition::TOTAL_FOLATE;
+        assert_eq!(goals(sat, Some(2250.0)), (Some(25.0), Some(25.0)));
+        assert_eq!(goals(sat, None), (None, None));
+        assert_eq!(goals(total, None), (None, None));
+        assert!(app.db.set_custom_target(sat, Some(18.0), None));
+        assert!(app.db.set_custom_target(total, Some(321.0), Some(900.0)));
+        assert_eq!(goals(sat, Some(1800.0)), (Some(18.0), Some(20.0)));
+        assert_eq!(goals(total, None), (Some(321.0), Some(900.0)));
+        assert_eq!(goals(nutrition::FOLATE, None), (Some(400.0), None));
+        assert_eq!(goals(nutrition::FOLIC_ACID, None), (None, Some(1000.0)));
+        assert!(app.db.set_custom_target(sat, None, Some(19.0)));
+        assert_eq!(goals(sat, Some(1800.0)), (Some(20.0), Some(19.0)));
+        assert_eq!(goals(sat, None), (None, Some(19.0)));
+    }
+
+    #[test]
     fn cached_targets_track_local_and_sibling_writes_and_partial_overrides() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = test_app();
@@ -8111,108 +9325,50 @@ mod tests {
     fn help_overlay_traps_mouse_clicks() {
         use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 
-        // Sanity: we know overlay sits at (0, 2, 80, 20) on the
-        // 80x24 fallback terminal `handle_mouse` uses when there's no
-        // real TTY behind it (test environment).
+        // The overlay sits at (0, 2, 80, 20) on an 80x24 terminal, whatever
+        // the size of the one running the tests.
+        let mouse = |app: &mut App, kind, column, row| {
+            let modifiers = crossterm::event::KeyModifiers::NONE;
+            app.handle_mouse_at(
+                MouseEvent {
+                    kind,
+                    column,
+                    row,
+                    modifiers,
+                },
+                80,
+                24,
+            );
+        };
         let mut app = test_app();
         app.show_help = true;
 
         // Click well above the overlay: closes the help.
-        app.handle_mouse(MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Left),
-            column: 1,
-            row: 0,
-            modifiers: crossterm::event::KeyModifiers::NONE,
-        });
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 1, 0);
         assert!(!app.show_help, "click outside overlay should close help");
 
         // Reopen and click inside the overlay: stays open.
         app.show_help = true;
-        app.handle_mouse(MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Left),
-            column: 40,
-            row: 10,
-            modifiers: crossterm::event::KeyModifiers::NONE,
-        });
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 40, 10);
         assert!(app.show_help, "click inside overlay should keep help open");
 
         // Scroll wheel scrolls the help body, not the underlying view.
         let before = app.help_scroll;
-        app.handle_mouse(MouseEvent {
-            kind: MouseEventKind::ScrollDown,
-            column: 0,
-            row: 0,
-            modifiers: crossterm::event::KeyModifiers::NONE,
-        });
+        mouse(&mut app, MouseEventKind::ScrollDown, 0, 0);
         assert_eq!(app.help_scroll, before + 1);
     }
 
-    const UNDO_LIMIT: usize = 50;
-
-    /// Mirrors App::push_undo logic for isolated testing without constructing App
-    fn push_capped(stack: &mut Vec<UndoAction>, action: UndoAction) {
-        if stack.len() >= UNDO_LIMIT {
-            stack.remove(0);
-        }
-        stack.push(action);
-    }
-
     #[test]
-    fn test_undo_stack_caps_at_50() {
-        let mut stack = Vec::new();
-
-        for i in 0..60 {
-            push_capped(&mut stack, UndoAction::AddEntry { entry_id: i });
+    fn undo_keeps_the_last_50_steps() {
+        let mut app = test_app();
+        for entry_id in 0..60 {
+            app.push_undo(UndoAction::DeleteEntry { entry_id });
         }
-
-        assert_eq!(stack.len(), 50);
-        // Oldest entries should have been dropped; first remaining is entry_id 10
-        if let UndoAction::AddEntry { entry_id } = &stack[0] {
-            assert_eq!(*entry_id, 10);
-        } else {
-            panic!("Expected AddEntry");
-        }
-        // Last entry should be entry_id 59
-        if let UndoAction::AddEntry { entry_id } = &stack[49] {
-            assert_eq!(*entry_id, 59);
-        } else {
-            panic!("Expected AddEntry");
-        }
-    }
-
-    #[test]
-    fn test_undo_stack_under_limit_not_trimmed() {
-        let mut stack = Vec::new();
-
-        for i in 0..25 {
-            push_capped(&mut stack, UndoAction::AddEntry { entry_id: i });
-        }
-
-        assert_eq!(stack.len(), 25);
-        if let UndoAction::AddEntry { entry_id } = &stack[0] {
-            assert_eq!(*entry_id, 0);
-        } else {
-            panic!("Expected AddEntry");
-        }
-    }
-
-    #[test]
-    fn test_undo_stack_exactly_at_limit() {
-        let mut stack = Vec::new();
-
-        for i in 0..50 {
-            push_capped(&mut stack, UndoAction::AddEntry { entry_id: i });
-        }
-
-        assert_eq!(stack.len(), 50);
-        // Push one more — should evict the oldest
-        push_capped(&mut stack, UndoAction::AddEntry { entry_id: 100 });
-        assert_eq!(stack.len(), 50);
-        if let UndoAction::AddEntry { entry_id } = &stack[0] {
-            assert_eq!(*entry_id, 1);
-        } else {
-            panic!("Expected AddEntry");
-        }
+        let kept = app.undo_stack.iter().map(|action| match action {
+            UndoAction::DeleteEntry { entry_id } => *entry_id,
+            _ => unreachable!(),
+        });
+        assert_eq!(kept.collect::<Vec<_>>(), (10..60).collect::<Vec<_>>());
     }
 
     // ── Chart Metric Helpers ──
@@ -8324,6 +9480,238 @@ mod tests {
             .unwrap();
         let config = crate::config::Config::default();
         App::new(config, db)
+    }
+
+    #[test]
+    fn synced_rows_keep_delete_and_cut_on_the_original_food() -> Result<()> {
+        for selecting in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let other = Database::open(Some(&dir.path().to_owned()))?;
+            other.set_setting(crate::legal::ACK_SETTING_KEY, "2026-01-01T00:00:00")?;
+            let day = Local::now().date_naive();
+            let food = other.create_custom_food("Soup", 100.0, 10.0, 10.0, 2.0)?;
+            let soup = other.add_diary_entry(day, "Lunch", food, 1.0, None, 100.0)?;
+            let bread = other.create_custom_food("Bread", 100.0, 10.0, 10.0, 2.0)?;
+            let bread = other.add_diary_entry(day, "Lunch", bread, 1.0, None, 100.0)?;
+            let mut app = App::new(
+                Config::default(),
+                Database::open(Some(&dir.path().to_owned()))?,
+            );
+            app.confirm_before_delete = false;
+            app.diary_cursor = app.diary_rows.iter().position(|row| {
+                matches!(row, DiaryRow::FoodEntry { entry_idx } if app.diary_entries[*entry_idx].id == bread)
+            }).unwrap();
+            if selecting {
+                app.selection_anchor = Some(app.diary_cursor);
+            }
+            other.add_diary_entry(day, "Breakfast", food, 1.0, None, 90.0)?;
+            app.tick();
+            if selecting {
+                app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
+            } else {
+                app.handle_key(key(KeyCode::Char('d')));
+            }
+            assert!(other.diary_entry(soup).is_ok());
+            assert!(other.diary_entry(bread).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn synced_template_waits_for_move_and_then_appears_in_day_actions() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Database::open(Some(&dir.path().to_owned()))?;
+        db.set_setting(crate::legal::ACK_SETTING_KEY, "2026-01-01T00:00:00")?;
+        let day = Local::now().date_naive();
+        let food = db.create_custom_food("Soup", 100.0, 10.0, 10.0, 2.0)?;
+        let first = db.add_diary_entry(day, "Breakfast", food, 1.0, None, 100.0)?;
+        let second = db.add_diary_entry(day, "Breakfast", food, 2.0, None, 200.0)?;
+        let mut app = App::new(
+            Config::default(),
+            Database::open(Some(&dir.path().to_owned()))?,
+        );
+        app.diary_cursor = app.diary_rows.iter().position(|row| {
+            matches!(row, DiaryRow::FoodEntry { entry_idx } if app.diary_entries[*entry_idx].id == first)
+        }).unwrap();
+        app.handle_key(key(KeyCode::Char('m')));
+        app.handle_key(key(KeyCode::Down));
+        db.save_day_as_template(day, "Usual")?;
+        app.tick();
+        assert!(!app.has_day_templates);
+        app.handle_key(key(KeyCode::Enter));
+        app.tick();
+        assert_eq!(db.get_diary_entries(day)?[0].id, second);
+        assert!(app.day_actions().iter().any(|action| action.0 == "a"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_newer_serving_wins_over_an_open_form_and_undo() -> Result<()> {
+        for before_save in [true, false] {
+            let mut app = test_app();
+            let food = seed_food_for_app(&app);
+            let id = app
+                .db
+                .add_diary_entry(app.selected_date, "Lunch", food, 1.0, None, 100.0)?;
+            app.refresh_diary();
+            app.open_edit_entry(0);
+            app.search_qty_buffer = "150".into();
+            if before_save {
+                app.db.set_serving(id, 2.0, 200.0, None)?;
+            }
+            app.confirm_food_selection();
+            if !before_save {
+                assert_eq!(app.db.diary_entry(id)?.gram_weight, 150.0);
+                app.db.set_serving(id, 2.0, 200.0, None)?;
+                app.undo();
+            }
+            assert!(app.write_failed);
+            assert_eq!(app.db.diary_entry(id)?.gram_weight, 200.0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn water_drag_saves_once_and_stale_pours_do_not_block_undo() -> Result<()> {
+        let mut app = test_app();
+        let day = app.selected_date;
+        app.db.add_daily_meal(day, "Tea")?;
+        app.push_undo(UndoAction::AddMeal {
+            date: day,
+            name: "Tea".into(),
+        });
+        app.water_drag_start_ml = Some(0);
+        for ml in (40..=2400).step_by(40) {
+            app.set_water_to(ml);
+        }
+        assert_eq!(app.db.daily_water(day), 0);
+        app.finish_water_drag();
+        assert_eq!(app.db.daily_water(day), 2400);
+        assert_eq!(app.undo_stack.len(), 2);
+        assert_eq!(app.db.undo_last_water(day)?, Some(2400));
+        app.db.log_water(day, 300)?;
+        app.undo();
+        assert_eq!(app.undo_stack.len(), 1);
+        app.undo();
+        assert!(!app
+            .db
+            .get_daily_meals(day)?
+            .iter()
+            .any(|name| name == "Tea"));
+        assert_eq!(app.db.daily_water(day), 300);
+        Ok(())
+    }
+
+    #[test]
+    fn body_fat_edit_preserves_live_notes_only() -> Result<()> {
+        let mut app = test_app();
+        let day = app.selected_date;
+        app.db.log_body_fat(day, 21.0, Some("DEXA"))?;
+        for expected in [Some("DEXA"), None] {
+            if expected.is_none() {
+                app.db.delete_body_fat(day)?;
+            }
+            app.open_body_fat_input();
+            app.input_buffer = "20.5".into();
+            app.handle_key(key(KeyCode::Enter));
+            let note: Option<String> = app.db.conn().query_row(
+                "SELECT note FROM body_fat_log WHERE deleted_at IS NULL",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(note.as_deref(), expected);
+            assert_eq!(app.db.get_body_fat(day), Some(20.5));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn barcode_scanner_enter_shows_both_readings_before_selection() -> Result<()> {
+        let mut app = test_app();
+        for (name, code) in [
+            ("UPC label", "00012345000058"),
+            ("EAN label", "00000001234558"),
+        ] {
+            let id = app.db.create_custom_food(name, 100., 2., 1., 4.)?;
+            crate::barcode::assign(app.db.conn(), id, code)?;
+        }
+        app.input_mode = InputMode::Search;
+        // The screen can already show both labels between two scanned digits.
+        for digit in "01234558".chars() {
+            app.handle_search_key(key(KeyCode::Char(digit)));
+            app.tick();
+        }
+        app.handle_search_key(key(KeyCode::Enter));
+        assert!(matches!(app.input_mode, InputMode::Search));
+        assert_eq!(app.search_results.len(), 2);
+        let second = app.search_results[1].food_id;
+        app.handle_search_key(key(KeyCode::Down));
+        app.handle_search_key(key(KeyCode::Enter));
+        assert_eq!(app.search_selected_food_id, Some(second));
+        assert!(matches!(app.input_mode, InputMode::ConfirmServing));
+
+        app.input_mode = InputMode::RecipeSearch;
+        for digit in "01234558".chars() {
+            app.handle_recipe_search_key(key(KeyCode::Char(digit)));
+            app.tick();
+        }
+        app.handle_recipe_search_key(key(KeyCode::Enter));
+        assert!(matches!(app.input_mode, InputMode::RecipeSearch));
+        assert!(app.recipe_ingredients.is_empty());
+        app.handle_recipe_search_key(key(KeyCode::Down));
+        app.handle_recipe_search_key(key(KeyCode::Enter));
+        assert_eq!(app.recipe_ingredients[0].food_id, second);
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_barcode_can_be_saved_and_searched_from_the_picker() {
+        for (printed, query) in [
+            ("036000291452", "0036000291452"),
+            ("04963406", "049000006346"),
+        ] {
+            let mut app = test_app();
+            app.input_buffer = printed.into();
+            app.search_results.clear();
+            app.packaged.asked = Some(printed.into());
+            app.search_cursor = app.last_search_row();
+            app.select_search_result();
+            assert_eq!(app.create_food_barcode.as_deref(), Some(printed));
+            app.open_food_form(CreateFoodMethod::Manual);
+            app.create_food_values =
+                ["Yogurt", "tub", "120", "140", "", "", "", "", "", ""].map(String::from);
+            app.save_custom_food();
+            assert!(app.create_food_barcode.is_none());
+            assert_eq!(app.db.search_foods(query, 1)[0].1, "Yogurt");
+        }
+    }
+
+    #[test]
+    fn unnamed_portion_and_repeated_recipe_food_have_a_usable_serving() -> Result<()> {
+        let mut app = test_app();
+        app.create_food_values =
+            ["Granola", "", "45", "200", "", "", "", "", "", ""].map(String::from);
+        app.save_custom_food();
+        let id = app.db.search_foods("Granola", 1)[0].0;
+        let portion = &app.db.get_food_portions(id)?[0];
+        assert_eq!(
+            portion.description.as_deref().unwrap_or(&portion.unit),
+            "45g"
+        );
+        app.open_food_form(CreateFoodMethod::Recipe);
+        app.recipe_name = "Mix".into();
+        for gram_weight in [100.0, 50.0] {
+            app.recipe_ingredients.push(RecipeIngredient {
+                food_id: id,
+                food_name: "Granola".into(),
+                gram_weight,
+            });
+        }
+        app.save_recipe();
+        assert_eq!(app.input_mode, InputMode::Normal);
+        let id = app.db.search_foods("Mix", 1)[0].0;
+        assert_eq!(app.db.get_food_portions(id)?[0].gram_weight, 150.0);
+        Ok(())
     }
 
     // ── Default Chart Metrics ──
@@ -8626,6 +10014,39 @@ mod tests {
         assert!(matches!(app.view, View::Diary));
     }
 
+    #[test]
+    fn configured_view_and_dates_survive_first_run() {
+        for (name, expected) in [
+            ("dashboard", View::Dashboard),
+            ("Nutrients", View::Dashboard),
+            ("Trends", View::Trends),
+            ("profile", View::Profile),
+            ("invalid", View::Diary),
+        ] {
+            let mut config = Config::default();
+            config.display.default_view = name.into();
+            let mut app = App::new(config, Database::open_in_memory().unwrap());
+            assert_eq!(app.input_mode, InputMode::FirstRunStorage);
+            app.handle_key(key(KeyCode::Enter));
+            assert_eq!(app.input_mode, InputMode::FirstRunDisclaimer);
+            app.handle_key(key(KeyCode::Enter));
+            assert_eq!(app.view, expected);
+            app.selected_date = NaiveDate::from_ymd_opt(2040, 2, 29).unwrap();
+            for (fmt, full, short) in [
+                ("iso", "2040-02-29", "02-29"),
+                ("US", "02/29/2040", "02/29"),
+                ("eu", "29/02/2040", "29/02"),
+                ("%d.%m.%Y", "29.02.2040", "29.02"),
+                ("long", "February 29, 2040", "Feb 29"),
+                ("%Q", "2040-02-29", "02-29"),
+            ] {
+                app.config.display.date_format = fmt.into();
+                assert!(app.date_title(80).contains(full));
+                assert_eq!(app.short_date(app.selected_date), short);
+            }
+        }
+    }
+
     // ── Input Mode ──
 
     #[test]
@@ -8645,14 +10066,39 @@ mod tests {
     }
 
     #[test]
-    fn fresh_app_starts_in_first_run_disclaimer() {
-        let app = fresh_app();
-        assert!(matches!(app.input_mode, InputMode::FirstRunDisclaimer));
+    fn first_run_choice_is_not_acknowledgement() {
+        let mut app = fresh_app();
+        assert_eq!(app.input_mode, InputMode::FirstRunStorage);
+        app.handle_key(key(KeyCode::Char('a')));
+        assert_eq!(app.input_mode, InputMode::FirstRunStorage);
+        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.input_mode, InputMode::FirstRunDisclaimer);
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.sync_panel.first_hosted);
+        app.handle_key(key(KeyCode::Left));
+        app.handle_key(key(KeyCode::Enter));
+        assert!(!app.sync_panel.first_hosted);
+        assert!(app.db.get_setting(crate::legal::ACK_SETTING_KEY).is_none());
+    }
+
+    fn notice() -> App {
+        let mut app = fresh_app();
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.input_mode, InputMode::FirstRunDisclaimer);
+        app
+    }
+
+    fn details() -> App {
+        let mut app = notice();
+        app.handle_key(key(KeyCode::Char('d')));
+        assert_eq!(app.input_mode, InputMode::FirstRunDetails);
+        app
     }
 
     #[test]
     fn first_run_disclaimer_opens_diary() {
-        let mut app = fresh_app();
+        let mut app = notice();
         app.handle_key(key(KeyCode::Enter));
         assert!(matches!(app.input_mode, InputMode::Normal));
         // Acknowledgement was persisted.
@@ -8661,45 +10107,45 @@ mod tests {
 
     #[test]
     fn first_run_disclaimer_a_key_also_advances() {
-        let mut app = fresh_app();
+        let mut app = notice();
         app.handle_key(key(KeyCode::Char('a')));
         assert!(matches!(app.input_mode, InputMode::Normal));
     }
 
     #[test]
     fn first_run_disclaimer_scroll_keys_do_not_advance() {
-        let mut app = fresh_app();
+        let mut app = details();
         app.handle_key(key(KeyCode::Down));
         app.handle_key(key(KeyCode::Down));
-        assert!(matches!(app.input_mode, InputMode::FirstRunDisclaimer));
+        assert!(matches!(app.input_mode, InputMode::FirstRunDetails));
         assert_eq!(app.first_run_disclaimer_scroll, 2);
         app.handle_key(key(KeyCode::Up));
         assert_eq!(app.first_run_disclaimer_scroll, 1);
         app.handle_key(key(KeyCode::Home));
         assert_eq!(app.first_run_disclaimer_scroll, 0);
-        // Still on the disclaimer overlay until they press Enter.
-        assert!(matches!(app.input_mode, InputMode::FirstRunDisclaimer));
+        // Reading details never acknowledges.
+        assert!(matches!(app.input_mode, InputMode::FirstRunDetails));
         // No ack was stamped yet.
         assert!(app.db.get_setting(crate::legal::ACK_SETTING_KEY).is_none());
     }
 
     #[test]
     fn first_run_disclaimer_page_keys_scroll_by_eight() {
-        let mut app = fresh_app();
+        let mut app = details();
         app.handle_key(key(KeyCode::PageDown));
         assert_eq!(app.first_run_disclaimer_scroll, 8);
         app.handle_key(key(KeyCode::PageDown));
         assert_eq!(app.first_run_disclaimer_scroll, 16);
         app.handle_key(key(KeyCode::PageUp));
         assert_eq!(app.first_run_disclaimer_scroll, 8);
-        assert!(matches!(app.input_mode, InputMode::FirstRunDisclaimer));
+        assert!(matches!(app.input_mode, InputMode::FirstRunDetails));
     }
 
     #[test]
     fn first_run_disclaimer_mouse_wheel_scrolls() {
         use crossterm::event::{MouseEvent, MouseEventKind};
 
-        let mut app = fresh_app();
+        let mut app = details();
         let scroll = |kind: MouseEventKind| MouseEvent {
             kind,
             column: 10,
@@ -8713,13 +10159,13 @@ mod tests {
         app.handle_mouse(scroll(MouseEventKind::ScrollUp));
         assert_eq!(app.first_run_disclaimer_scroll, 2);
         // Wheel doesn't dismiss or ack.
-        assert!(matches!(app.input_mode, InputMode::FirstRunDisclaimer));
+        assert!(matches!(app.input_mode, InputMode::FirstRunDetails));
         assert!(app.db.get_setting(crate::legal::ACK_SETTING_KEY).is_none());
     }
 
     #[test]
     fn first_run_disclaimer_ctrl_c_quits_without_acking() {
-        let mut app = fresh_app();
+        let mut app = notice();
         let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
         app.handle_key(ctrl_c);
         assert!(app.should_quit);
@@ -8728,7 +10174,7 @@ mod tests {
 
     #[test]
     fn first_run_disclaimer_uppercase_a_acks() {
-        let mut app = fresh_app();
+        let mut app = notice();
         app.handle_key(key(KeyCode::Char('A')));
         assert!(matches!(app.input_mode, InputMode::Normal));
         assert!(app.db.get_setting(crate::legal::ACK_SETTING_KEY).is_some());
@@ -8736,7 +10182,7 @@ mod tests {
 
     #[test]
     fn first_run_disclaimer_jk_aliases_scroll() {
-        let mut app = fresh_app();
+        let mut app = details();
         app.handle_key(key(KeyCode::Char('j')));
         app.handle_key(key(KeyCode::Char('j')));
         app.handle_key(key(KeyCode::Char('j')));
@@ -8744,13 +10190,13 @@ mod tests {
         app.handle_key(key(KeyCode::Char('k')));
         assert_eq!(app.first_run_disclaimer_scroll, 2);
         // Still on the disclaimer; no ack stamped.
-        assert!(matches!(app.input_mode, InputMode::FirstRunDisclaimer));
+        assert!(matches!(app.input_mode, InputMode::FirstRunDetails));
         assert!(app.db.get_setting(crate::legal::ACK_SETTING_KEY).is_none());
     }
 
     #[test]
     fn first_run_disclaimer_ack_timestamp_is_rfc3339() {
-        let mut app = fresh_app();
+        let mut app = notice();
         app.handle_key(key(KeyCode::Enter));
         let stamp = app
             .db
@@ -9073,19 +10519,16 @@ mod tests {
     }
 
     #[test]
-    fn test_weight_goal_clamps_extremes() {
+    fn a_weekly_goal_past_its_limit_is_refused() {
         let mut app = test_app();
         app.profile_cursor = 10;
         app.input_mode = InputMode::EditProfile;
         app.profile_editing = true;
         app.weight_unit_kg = true;
-        // 5 kg/week is unsafe — should clamp to 2 kg/week
         app.input_buffer = "5.0".to_string();
-        app.save_profile_field();
-        assert_eq!(
-            app.db.get_profile().unwrap().weight_goal_kg_per_week,
-            Some(2.0)
-        );
+        assert!(!app.save_profile_field());
+        assert_eq!(app.input_buffer, "5.0");
+        assert_eq!(app.db.get_profile().unwrap().weight_goal_kg_per_week, None);
     }
 
     #[test]
@@ -9163,7 +10606,7 @@ mod tests {
 
         // Open the edit popup
         app.start_activity_edit(idx);
-        assert_eq!(app.editing_activity_id, Some(id));
+        assert_eq!(app.editing_activity.as_ref().map(|a| a.id), Some(id));
         assert_eq!(app.activity_input_name, "Run");
         assert_eq!(app.activity_input_kcal_buf, "200");
 
@@ -9327,8 +10770,13 @@ mod tests {
         assert_eq!(app.theme.preset_name, "terminal");
         app.options_cursor = App::OPT_THEME;
         app.handle_options_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.theme.preset_name, "sakura");
+        assert_eq!(app.theme.meal_lunch, ratatui::style::Color::Indexed(111));
+        app.handle_options_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(app.theme.preset_name, "warm-coffee");
         assert_eq!(app.theme.meal_lunch, ratatui::style::Color::Indexed(111));
+        app.handle_options_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        assert_eq!(app.theme.preset_name, "sakura");
         app.handle_options_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
         assert_eq!(app.theme.preset_name, "terminal");
         assert_eq!(app.db.get_setting_i64("theme_preset_index", -1), 2);
@@ -9404,7 +10852,7 @@ mod tests {
 
         // Entering the confirm state must not have deleted anything yet.
         app.deleting_meal_name = "Lunch".to_string();
-        app.input_mode = InputMode::ConfirmDeleteMeal;
+        app.ask(InputMode::ConfirmDeleteMeal);
         assert_eq!(app.db.get_diary_entries(date).unwrap().len(), 1);
 
         // Any key other than y/Enter cancels — and leaves the data alone.
@@ -9418,7 +10866,7 @@ mod tests {
 
         // Confirming does delete.
         app.deleting_meal_name = "Lunch".to_string();
-        app.input_mode = InputMode::ConfirmDeleteMeal;
+        app.ask(InputMode::ConfirmDeleteMeal);
         app.handle_confirm_delete_meal_key(key(KeyCode::Char('y')));
         assert_eq!(app.input_mode, InputMode::Normal);
         assert!(app.db.get_diary_entries(date).unwrap().is_empty());
@@ -9434,7 +10882,7 @@ mod tests {
             .unwrap();
         app.refresh_diary();
 
-        app.confirm_clear_day();
+        app.ask(InputMode::ConfirmClearDay);
         app.handle_confirm_clear_day_key(key(KeyCode::Esc));
         assert_eq!(app.input_mode, InputMode::Normal);
         assert_eq!(
@@ -9443,9 +10891,30 @@ mod tests {
             "cancelling Clear Day must not clear the day"
         );
 
-        app.confirm_clear_day();
+        app.ask(InputMode::ConfirmClearDay);
         app.handle_confirm_clear_day_key(key(KeyCode::Enter));
         assert!(app.db.get_diary_entries(date).unwrap().is_empty());
+    }
+
+    #[test]
+    fn meal_template_adds_to_a_day_and_cannot_replace_it() -> Result<()> {
+        let mut app = test_app();
+        let food = seed_food_for_app(&app);
+        let date = app.selected_date;
+        app.db
+            .add_diary_entry(date, "Lunch", food, 1.0, None, 100.0)?;
+        app.db.save_template(date, "Favourite", Some("Lunch"))?;
+        app.db
+            .add_diary_entry(date, "Dinner", food, 1.0, None, 100.0)?;
+        app.refresh_diary();
+        app.open_apply_day_template_picker();
+        app.handle_key(key(KeyCode::Char('r')));
+        assert_eq!(app.input_mode, InputMode::ApplyDayTemplate);
+        assert_eq!(app.db.get_diary_entries(date)?.len(), 2);
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.diary_entries.len(), 3);
+        assert!(app.diary_entries.iter().any(|entry| entry.meal == "Dinner"));
+        Ok(())
     }
 
     #[test]
@@ -9468,7 +10937,7 @@ mod tests {
         // Cancelling returns to the picker and leaves the day intact —
         // replace is the destructive variant, so this is the path that
         // matters.
-        app.input_mode = InputMode::ConfirmReplaceWithTemplate;
+        app.ask(InputMode::ConfirmReplaceWithTemplate);
         app.handle_confirm_replace_with_template_key(key(KeyCode::Char('n')));
         assert_eq!(app.input_mode, InputMode::ApplyDayTemplate);
         assert_eq!(
@@ -9479,7 +10948,7 @@ mod tests {
 
         // Confirming replaces: the day ends up with only the template's
         // single entry, not the two it had.
-        app.input_mode = InputMode::ConfirmReplaceWithTemplate;
+        app.ask(InputMode::ConfirmReplaceWithTemplate);
         app.handle_confirm_replace_with_template_key(key(KeyCode::Enter));
         assert_eq!(app.input_mode, InputMode::Normal);
         let after = app.db.get_diary_entries(date).unwrap();
@@ -9525,14 +10994,15 @@ mod tests {
     #[test]
     fn sleep_input_accepts_decimal_and_h_colon_mm() {
         // Decimal hours, the original format, still works.
-        assert_eq!(parse_sleep_input("7"), Some(7.0));
-        assert_eq!(parse_sleep_input("7.5"), Some(7.5));
-        assert_eq!(parse_sleep_input("  8  "), Some(8.0));
+        assert_eq!(parse_sleep_input("7"), Ok(7.0));
+        assert_eq!(parse_sleep_input("7.5"), Ok(7.5));
+        assert_eq!(parse_sleep_input("7,5"), Ok(7.5));
+        assert_eq!(parse_sleep_input("  8  "), Ok(8.0));
 
         // Hours and minutes.
-        assert_eq!(parse_sleep_input("7:30"), Some(7.5));
-        assert_eq!(parse_sleep_input("0:45"), Some(0.75));
-        assert_eq!(parse_sleep_input(":30"), Some(0.5));
+        assert_eq!(parse_sleep_input("7:30"), Ok(7.5));
+        assert_eq!(parse_sleep_input("0:45"), Ok(0.75));
+        assert_eq!(parse_sleep_input(":30"), Ok(0.5));
         let seven_five = parse_sleep_input("7:05").unwrap();
         assert!((seven_five - (7.0 + 5.0 / 60.0)).abs() < 1e-9);
     }
@@ -9541,21 +11011,22 @@ mod tests {
     fn sleep_input_rejects_nonsense_instead_of_logging_it() {
         // Previously an unparseable value was silently dropped and the
         // user got no feedback at all.
-        assert_eq!(parse_sleep_input(""), None);
-        assert_eq!(parse_sleep_input("abc"), None);
-        // Half-typed: "7:" must not be read as 7 hours.
-        assert_eq!(parse_sleep_input("7:"), None);
-        // Minutes have to be minutes.
-        assert_eq!(parse_sleep_input("7:60"), None);
-        assert_eq!(parse_sleep_input("7:99"), None);
-        assert_eq!(parse_sleep_input("7:3.5"), None);
-        // Out of range.
-        assert_eq!(parse_sleep_input("0"), None);
-        assert_eq!(parse_sleep_input("-1"), None);
-        assert_eq!(parse_sleep_input("24.5"), None);
-        assert_eq!(parse_sleep_input("25:00"), None);
-        // Exactly 24 is allowed.
-        assert_eq!(parse_sleep_input("24"), Some(24.0));
+        for text in [
+            "", "abc", //
+            // Half-typed: "7:" must not be read as 7 hours.
+            "7:", // Minutes have to be minutes.
+            "7:60", "7:99", "7:3.5", // Out of range.
+            "-1", "24.5", "25:00",
+        ] {
+            assert_eq!(
+                parse_sleep_input(text).unwrap_err(),
+                "Enter sleep as 7.5 or 7:30 (up to 24h)",
+                "{text:?}"
+            );
+        }
+        // Both ends are allowed.
+        assert_eq!(parse_sleep_input("0"), Ok(0.0));
+        assert_eq!(parse_sleep_input("24"), Ok(24.0));
     }
 
     #[test]
@@ -10210,21 +11681,18 @@ mod tests {
     fn clicking_diary_sidebar_nutrient_name_column_opens_rda_editor() {
         let mut app = test_app();
         app.view = View::Diary;
-        let (term_w, _) = crossterm::terminal::size().unwrap_or((80, 24));
-        let sidebar_start = (term_w as f64 * 0.65) as u16;
         // The sidebar content starts at row 6 (tab=3 + date_header=2
         // + sidebar padding=1). Line 4 of the sidebar map is Protein
         // (see sidebar_line_nutrients). So row 6+4=10 hits Protein,
-        // at column sidebar_start+2 (well inside the name column).
+        // two columns into the sidebar (well inside the name column).
         let protein_line_idx = 4u16;
-        let click_x = sidebar_start + 2;
-        let click_y = 6 + protein_line_idx;
-        app.handle_mouse(crossterm::event::MouseEvent {
+        let click = crossterm::event::MouseEvent {
             kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
-            column: click_x,
-            row: click_y,
+            column: ui::sidebar_start(120) + 2,
+            row: 6 + protein_line_idx,
             modifiers: crossterm::event::KeyModifiers::NONE,
-        });
+        };
+        app.handle_mouse_at(click, 120, 40);
         assert!(
             matches!(app.input_mode, InputMode::NutrientTargetEdit),
             "click on the Protein label in the diary sidebar should open the RDA editor; got input_mode={:?}",
@@ -10253,20 +11721,17 @@ mod tests {
         app.input_mode = InputMode::NutrientTargets;
         app.target_edit_return_mode = InputMode::NutrientTargets;
 
-        // Compute where Fiber's row lives so the click actually hits
-        // the inner area of the popup. Layout mirrors
-        // nutrient_targets_overlay_rect + the header offset in
-        // render_nutrient_targets.
-        let (term_w, term_h) = crossterm::terminal::size().unwrap_or((80, 24));
-        let area = ratatui::layout::Rect::new(0, 0, term_w, term_h);
-        let overlay =
-            crate::ui::nutrient_targets_overlay_rect(area, app.filtered_target_list().len());
-        let inner_y = overlay.y + 1;
-        let click_x = overlay.x + overlay.width / 2;
-        // First inner row is the header; +1 lands on the first nutrient
-        // (Protein), +2 on Fiber. Cursor is already on Fiber so the
-        // first click registers as a same-row click and opens edit.
-        let click_y = inner_y + 1 + 1;
+        // The cursor is already on Fiber, the second row, so the first
+        // click registers as a same-row click and opens edit.
+        let backend = ratatui::backend::TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| ui::render(f, &app)).unwrap();
+        let hits = app.popup.borrow().hits.clone();
+        let (row, _) = hits
+            .into_iter()
+            .find(|(_, hit)| *hit == Hit::Row(1))
+            .unwrap();
+        let (click_x, click_y) = (row.x + row.width / 2, row.y);
 
         // Down on the highlighted Fiber row → opens the editor.
         app.handle_mouse(MouseEvent {
@@ -10429,17 +11894,14 @@ mod tests {
     fn clicking_diary_sidebar_energy_row_does_not_open_editor() {
         let mut app = test_app();
         app.view = View::Diary;
-        let (term_w, _) = crossterm::terminal::size().unwrap_or((80, 24));
-        let sidebar_start = (term_w as f64 * 0.65) as u16;
         // Sidebar line 0 is Energy (calories) at content row 6.
-        let click_x = sidebar_start + 2;
-        let click_y = 6u16;
-        app.handle_mouse(crossterm::event::MouseEvent {
+        let click = crossterm::event::MouseEvent {
             kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
-            column: click_x,
-            row: click_y,
+            column: ui::sidebar_start(120) + 2,
+            row: 6,
             modifiers: crossterm::event::KeyModifiers::NONE,
-        });
+        };
+        app.handle_mouse_at(click, 120, 40);
         assert!(
             matches!(app.input_mode, InputMode::Normal),
             "click on the Energy row should NOT open the editor (target lives in profile.calorie_target); got input_mode={:?}",
@@ -10523,16 +11985,16 @@ mod tests {
             .expect("test_app should have an AddMeal row");
         assert_ne!(app.diary_cursor, add_meal_idx);
 
-        let (_, term_h) = crossterm::terminal::size().unwrap_or((80, 24));
-        let y = find_screen_y_for_diary_row(&app, add_meal_idx, term_h)
-            .expect("AddMeal row should render");
+        let y =
+            find_screen_y_for_diary_row(&app, add_meal_idx, 24).expect("AddMeal row should render");
 
-        app.handle_mouse(crossterm::event::MouseEvent {
+        let click = crossterm::event::MouseEvent {
             kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
             column: 10,
             row: y,
             modifiers: crossterm::event::KeyModifiers::NONE,
-        });
+        };
+        app.handle_mouse_at(click, 80, 24);
 
         assert!(matches!(app.input_mode, InputMode::AddMealInput));
     }
@@ -10953,6 +12415,72 @@ mod tests {
     }
 
     #[test]
+    fn meal_time_survives_cut_paste_undo_and_suffixed_copies() -> Result<()> {
+        let (mut app, today, _) = cut_fixture();
+        let set_time = |app: &App, meal: &str, time: &str| {
+            crate::desktop::dispatch(
+                &app.db,
+                "setDailyMealTime",
+                serde_json::json!([today, meal, time]),
+            )
+        };
+        let time = |app: &App, name: &str| {
+            app.db.clipboard_meals(today, &[name.to_owned()]).unwrap()[0]
+                .time
+                .clone()
+        };
+        let lunch = |app: &App| {
+            app.diary_rows
+                .iter()
+                .position(
+                    |r| matches!(r, DiaryRow::MealHeader { meal_name } if meal_name == "Lunch"),
+                )
+                .unwrap()
+        };
+        set_time(&app, "Lunch", "12:45")?;
+        app.diary_cursor = lunch(&app);
+        app.cut_current_meal();
+        app.paste_day();
+        assert_eq!(time(&app, "Lunch").as_deref(), Some("12:45"));
+        app.undo();
+        // Simulate a changed tombstone. Undo must use the cut snapshot.
+        app.db.conn().execute(
+            "UPDATE daily_meals SET meal_time=NULL WHERE date=?1 AND deleted_at IS NOT NULL",
+            [today.to_string()],
+        )?;
+        app.undo();
+        assert_eq!(time(&app, "Lunch").as_deref(), Some("12:45"));
+        app.diary_cursor = lunch(&app);
+        assert!(app.copy_current_meal());
+        set_time(&app, "Lunch", "13:05")?;
+        app.paste_day();
+        assert_eq!(time(&app, "Lunch 2").as_deref(), Some("12:45"));
+        assert_eq!(time(&app, "Lunch").as_deref(), Some("13:05"));
+        Ok(())
+    }
+
+    #[test]
+    fn meal_time_edited_on_desktop_survives_paste_undo() -> Result<()> {
+        for name in ["Breakfast", "Lunch 2"] {
+            let (mut app, today, _) = cut_fixture();
+            app.copy_current_day();
+            app.handle_key(key(KeyCode::Right));
+            app.paste_day();
+            let tomorrow = today.succ_opt().unwrap();
+            crate::desktop::dispatch(
+                &app.db,
+                "setDailyMealTime",
+                serde_json::json!([tomorrow, name, "08:45"]),
+            )?;
+            app.undo();
+            let meals = app.db.clipboard_meals(tomorrow, &app.meals)?;
+            let meal = meals.iter().find(|m| m.name == name).unwrap();
+            assert_eq!(meal.time.as_deref(), Some("08:45"));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn paste_after_cut_revives_the_slot_and_leaves_cut_as_the_next_undo() {
         let (mut app, today, before) = cut_fixture();
         let meals = app.meals.clone();
@@ -11044,17 +12572,31 @@ mod tests {
             .unwrap();
         app.handle_key(ctrl('v'));
         assert_eq!(app.diary_entries.len(), 6);
+        // The diary's contents refuse this undo, so the step goes. A diary
+        // that can't be written for now keeps it.
+        app.handle_key(ctrl('z'));
+        assert!(app.write_failed && app.undo_stack.is_empty());
+        assert_eq!(app.db.get_diary_entries(today).unwrap().len(), 6);
+        let pasted = app.meals.clone();
+        assert_ne!(pasted, meals);
+        app.copy_current_day();
+        app.handle_key(ctrl('v'));
+        assert_eq!(app.diary_entries.len(), 12);
+        app.db
+            .conn()
+            .execute_batch("DROP TRIGGER fail_slot; PRAGMA query_only = 1")
+            .unwrap();
         app.handle_key(ctrl('z'));
         assert!(app.write_failed);
-        assert_eq!(app.db.get_diary_entries(today).unwrap().len(), 6);
+        assert_eq!(app.db.get_diary_entries(today).unwrap().len(), 12);
         assert_eq!(app.undo_stack.len(), 1);
         app.db
             .conn()
-            .execute_batch("DROP TRIGGER fail_slot")
+            .execute_batch("PRAGMA query_only = 0")
             .unwrap();
         app.handle_key(ctrl('z'));
-        assert_eq!(app.diary_entries.len(), 3);
-        assert_eq!(app.meals, meals);
+        assert_eq!(app.diary_entries.len(), 6);
+        assert_eq!(app.meals, pasted);
         assert!(app.undo_stack.is_empty());
     }
 
@@ -11138,6 +12680,105 @@ mod tests {
 
         app.undo();
         assert_eq!(all_diary_rows(&app, today), before);
+    }
+
+    #[test]
+    fn unicode_limits_preserve_draft_and_let_the_user_correct_it() -> Result<()> {
+        use crate::db::{MAX_MEAL_CHARS, MAX_NOTE_CHARS, MAX_TEMPLATE_CHARS};
+        let mut app = test_app();
+        let id = seed_food_for_app(&app);
+        app.db
+            .add_diary_entry(app.selected_date, "Lunch", id, 1.0, None, 120.0)?;
+        for (mode, limit) in [
+            (InputMode::AddMealInput, MAX_MEAL_CHARS),
+            (InputMode::SaveDayTemplate, MAX_TEMPLATE_CHARS),
+            (InputMode::NoteInput, MAX_NOTE_CHARS),
+        ] {
+            app.input_mode = mode;
+            app.input_buffer = "茶".repeat(limit);
+            assert!(app.input_warning().is_none());
+            app.handle_key(key(KeyCode::Char('湯')));
+            assert!(app
+                .status_msg
+                .as_ref()
+                .unwrap()
+                .contains(&limit.to_string()));
+            app.handle_key(key(KeyCode::Enter));
+            assert_eq!(app.input_mode, mode);
+            assert_eq!(app.input_buffer.chars().count(), limit + 1);
+            app.handle_key(key(KeyCode::Backspace));
+            assert!(app.input_warning().is_none());
+            app.handle_key(key(KeyCode::Enter));
+            assert_eq!(app.input_mode, InputMode::Normal);
+        }
+        assert_eq!(
+            app.db.get_note(app.selected_date).unwrap().chars().count(),
+            MAX_NOTE_CHARS
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn serving_recipe_and_activity_warnings_use_character_counts() {
+        use crate::db::{MAX_ACTIVITY_CHARS, MAX_FOOD_CHARS, MAX_SERVING_CHARS};
+        let mut app = test_app();
+        app.input_mode = InputMode::CreateFood;
+        app.create_food_values[0] = "麥".repeat(MAX_FOOD_CHARS);
+        app.create_food_values[1] = "杯".repeat(MAX_SERVING_CHARS);
+        for field in [CreateFoodField::Name, CreateFoodField::ServingName] {
+            app.create_food_field = field;
+            assert!(app.input_warning().is_none());
+            app.handle_key(key(KeyCode::Char('a')));
+            assert!(app.input_warning().is_some());
+            app.handle_key(key(KeyCode::Backspace));
+            assert!(app.input_warning().is_none());
+        }
+        app.input_mode = InputMode::CreateFoodRecipe;
+        app.recipe_name = app.create_food_values[0].clone();
+        app.recipe_serving_name = app.create_food_values[1].clone();
+        for field in [RecipeField::Name, RecipeField::ServingName] {
+            app.recipe_field = field;
+            assert!(app.input_warning().is_none());
+            app.handle_key(key(KeyCode::Char('a')));
+            assert!(app.input_warning().is_some());
+            app.handle_key(key(KeyCode::Backspace));
+            assert!(app.input_warning().is_none());
+        }
+        app.input_mode = InputMode::ActivityInput;
+        app.activity_input_name = "走".repeat(MAX_ACTIVITY_CHARS);
+        assert!(app.input_warning().is_none());
+        app.handle_key(key(KeyCode::Char('!')));
+        assert!(app.input_warning().is_some());
+        app.activity_input_focus = 1;
+        app.activity_input_kcal_buf = "120".into();
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.input_mode, InputMode::ActivityInput);
+        assert_eq!(app.activity_input_focus, 0);
+        assert!(app.activity_input_name.ends_with('!'));
+    }
+
+    #[test]
+    fn manual_calorie_goal_allows_zero_to_clear_and_rejects_overflow() {
+        let mut app = test_app();
+        app.input_mode = InputMode::EditProfile;
+        app.profile_cursor = 4;
+        app.input_buffer = "1000000".into();
+        assert!(app.input_warning().is_none());
+        app.handle_key(key(KeyCode::Char('0')));
+        assert!(app.input_warning().unwrap().contains("1,000,000"));
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.input_mode, InputMode::EditProfile);
+        app.handle_key(key(KeyCode::Backspace));
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(
+            app.db.get_profile().unwrap().calorie_target,
+            Some(1_000_000)
+        );
+        app.start_profile_edit(ProfileField::CalorieTarget);
+        app.input_buffer.clear();
+        app.handle_key(key(KeyCode::Char('0')));
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.db.get_profile().unwrap().calorie_target, None);
     }
 
     #[test]
@@ -11325,8 +12966,8 @@ mod tests {
             .unwrap();
 
         // Simulate AddEntry undo action (as would be pushed by search → add flow)
-        app.push_undo(UndoAction::AddEntry { entry_id });
         app.refresh_diary();
+        app.push_added(entry_id);
         assert_eq!(app.diary_entries.len(), 1);
 
         app.undo();
@@ -11391,22 +13032,6 @@ mod tests {
         let profile = app.db.get_profile().unwrap();
         assert_eq!(profile.age, Some(25));
         assert!(!app.profile_editing);
-    }
-
-    #[test]
-    fn test_profile_edit_age_clamps_to_120() {
-        let mut app = test_app();
-        app.view = View::Profile;
-        app.profile_cursor = 1;
-        app.input_mode = InputMode::Normal;
-        send_key(&mut app, KeyCode::Enter);
-
-        for c in "999".chars() {
-            send_key(&mut app, KeyCode::Char(c));
-        }
-        send_key(&mut app, KeyCode::Enter);
-        let profile = app.db.get_profile().unwrap();
-        assert_eq!(profile.age, Some(120));
     }
 
     #[test]
@@ -11704,9 +13329,10 @@ mod tests {
         app.db.log_weight(date, 80.0, None).unwrap();
         assert!(app.db.get_weight(date).is_some());
 
-        app.input_mode = InputMode::WeightInput;
+        app.open_weight_input();
+        app.handle_weight_input_key(key(KeyCode::Backspace));
         app.input_buffer.clear();
-        app.handle_weight_input_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        app.handle_weight_input_key(key(KeyCode::Enter));
 
         assert!(app.db.get_weight(date).is_none());
         assert!(matches!(app.input_mode, InputMode::Normal));
@@ -11746,7 +13372,7 @@ mod tests {
         app.db.log_sleep(date, 7.5).unwrap();
         assert!(app.db.get_sleep(date).is_some());
 
-        app.input_mode = InputMode::SleepInput;
+        app.open_sleep_input();
         app.input_buffer.clear();
         app.handle_sleep_input_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
 
@@ -11772,7 +13398,7 @@ mod tests {
         app.db.log_body_fat(date, 18.0, None).unwrap();
         assert!(app.db.get_body_fat(date).is_some());
 
-        app.input_mode = InputMode::BodyFatInput;
+        app.open_body_fat_input();
         app.input_buffer.clear();
         app.handle_body_fat_input_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
 
@@ -12197,7 +13823,7 @@ mod tests {
     }
 
     #[test]
-    fn catalog_duration_caps_at_four_chars() {
+    fn catalog_duration_caps_at_five_chars() {
         let mut app = open_catalog_modal();
         app.handle_activity_catalog_search_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         for c in "999999".chars() {
@@ -12206,7 +13832,7 @@ mod tests {
                 KeyModifiers::NONE,
             ));
         }
-        assert!(app.catalog_duration_buf.len() <= 4);
+        assert_eq!(app.catalog_duration_buf.len(), 5);
     }
 
     #[test]
@@ -12293,7 +13919,7 @@ mod tests {
 
         assert!(
             app.pending_search_at.is_some(),
-            "marking dirty must arm the debounce timer",
+            "marking dirty must leave a search pending",
         );
         // No search ran — same result count + last_searched_input
         // untouched.
@@ -12302,9 +13928,9 @@ mod tests {
     }
 
     #[test]
-    fn flush_pending_search_is_noop_before_debounce_window() {
+    fn one_letter_waits_for_a_pause_in_typing() {
         let mut app = test_app();
-        app.input_buffer = "chicken".to_string();
+        app.input_buffer = "c".to_string();
         app.mark_search_dirty();
         let stamp = app.pending_search_at;
 
@@ -12313,15 +13939,18 @@ mod tests {
         // Still pending — the just-set timestamp can't have elapsed.
         assert_eq!(app.pending_search_at, stamp);
         assert_eq!(app.last_searched_input, "");
+
+        app.pending_search_at = Some(long_ago());
+        app.flush_pending_search();
+        assert!(app.pending_search_at.is_none());
+        assert_eq!(app.last_searched_input, "c");
     }
 
     #[test]
-    fn flush_pending_search_runs_once_window_elapses() {
+    fn flush_pending_search_records_what_it_ran_for() {
         let mut app = test_app();
         app.input_buffer = "chicken".to_string();
         app.mark_search_dirty();
-        // Simulate the debounce window having expired.
-        app.pending_search_at = Some(long_ago());
 
         app.flush_pending_search();
 
@@ -12339,14 +13968,12 @@ mod tests {
     fn flush_pending_search_short_circuits_when_input_unchanged() {
         let mut app = test_app();
         app.input_buffer = "chicken".to_string();
-        app.pending_search_at = Some(long_ago());
+        app.mark_search_dirty();
         app.flush_pending_search();
         assert_eq!(app.last_searched_input, "chicken");
 
         // Simulate another dirty mark with the same final input.
         app.mark_search_dirty();
-        // Pretend the debounce window has elapsed again.
-        app.pending_search_at = Some(long_ago());
         let results_before = app.search_results.clone();
         app.flush_pending_search();
 
@@ -12391,12 +14018,11 @@ mod tests {
 
     #[test]
     fn force_flush_runs_regardless_of_timer() {
-        // The Enter handler can't wait for the debounce — it calls
+        // The Enter handler can't wait for the next tick — it calls
         // force_flush so the user picks from fresh results.
         let mut app = test_app();
         app.input_buffer = "salmon".to_string();
-        app.mark_search_dirty(); // timestamp = now → too soon for the
-                                 // timed flush.
+        app.mark_search_dirty();
 
         app.force_flush_pending_search();
 
@@ -12405,21 +14031,62 @@ mod tests {
     }
 
     #[test]
-    fn recipe_search_debounce_has_the_same_shape() {
-        // Recipe search is a separate state machine but the gate is
-        // the same. One pin so a future refactor doesn't drift.
+    fn enter_never_picks_a_result_of_an_earlier_text() -> Result<()> {
+        let mut app = test_app();
+        // The rest of the first code is still on its way after eight digits.
+        for (name, code) in [
+            ("Short code", "00000012345670"),
+            ("Long code", "01234567012346"),
+        ] {
+            let id = app.db.create_custom_food(name, 100., 2., 1., 4.)?;
+            crate::barcode::assign(app.db.conn(), id, code)?;
+        }
+        app.open_search_for_meal("Lunch");
+        for digit in "1234567012346".chars() {
+            app.handle_key(key(KeyCode::Char(digit)));
+            if app.input_buffer.len() <= 8 {
+                app.tick();
+            }
+        }
+        assert_eq!(app.search_results[0].description, "Short code");
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.input_mode, InputMode::ConfirmServing);
+        assert_eq!(app.search_selected_food_name, "Long code");
+        Ok(())
+    }
+
+    #[test]
+    fn a_quick_search_answers_the_key_that_asked_for_it() {
+        let mut app = test_app();
+        let id = seed_food_for_app(&app);
+        app.open_search_for_meal("Lunch");
+        app.tick();
+        for c in "test".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        app.tick();
+        assert_eq!(app.last_searched_input, "test");
+        assert_eq!(app.search_results[0].food_id, id);
+
+        app.open_ingredient_search();
+        for c in "test".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        app.tick();
+        assert_eq!(app.last_searched_recipe_input, "test");
+        assert_eq!(app.recipe_search_results[0].food_id, id);
+    }
+
+    #[test]
+    fn recipe_search_has_the_same_shape() {
+        // Recipe search is a separate state machine but works the same.
+        // One pin so a future refactor doesn't drift.
         let mut app = test_app();
         app.recipe_search_buffer = "rice".to_string();
         app.mark_recipe_search_dirty();
         assert!(app.pending_recipe_search_at.is_some());
         assert_eq!(app.last_searched_recipe_input, "");
 
-        // Too-soon flush is a no-op.
-        app.flush_pending_recipe_search();
-        assert!(app.pending_recipe_search_at.is_some());
-
-        // After the window elapses the flush runs and records.
-        app.pending_recipe_search_at = Some(long_ago());
         app.flush_pending_recipe_search();
         assert!(app.pending_recipe_search_at.is_none());
         assert_eq!(app.last_searched_recipe_input, "rice");

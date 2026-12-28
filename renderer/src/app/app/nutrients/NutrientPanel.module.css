@@ -1,0 +1,303 @@
+.panel {
+  container: overview / inline-size;
+  display: grid;
+  gap: var(--gutter);
+  grid-template-columns: minmax(0, 1fr);
+  font-variant-numeric: tabular-nums;
+}
+
+.summary {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px 4px;
+}
+
+.panel[data-nutrient-overview="full"] .summary, .card {
+  background: var(--panel);
+  padding: var(--tile-padding);
+  border: 1px solid var(--border);
+  border-radius: var(--card-radius);
+  box-shadow: var(--tile-shadow);
+}
+
+.stat {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
+  border-radius: var(--control-radius);
+  font-size: 14px;
+  padding: 6px 0;
+  line-height: 1.3;
+  color: var(--text-dim);
+  font-weight: 500;
+}
+
+.summary [data-status="met"] { --ink: var(--good); }
+.summary [data-status="under"] { --ink: var(--warn); }
+.summary [data-status="over"] { --ink: var(--danger); }
+.stat:is(:hover, [aria-pressed="true"]) {
+  background: color-mix(in srgb, var(--ink) 9%, transparent);
+  color: var(--foreground);
+}
+.stat[aria-pressed="true"] { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ink) 50%, transparent); }
+.stat svg { color: var(--ink); width: 22px; height: 22px; }
+.stat strong {
+  font: 600 26px/1.1 var(--mono-font);
+  letter-spacing: -.04em;
+  color: var(--foreground);
+}
+
+.share {
+  grid-column: 1 / -1;
+  display: flex;
+  height: 7px;
+  gap: 3px;
+  border-radius: var(--meter-radius);
+  overflow: hidden;
+}
+
+.share:empty { background: var(--border); }
+.share span { background: var(--ink); }
+
+.toolbar, .filters, .heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.filters {
+  justify-content: flex-start;
+  padding: 3px;
+  border: 1px solid var(--border);
+  border-radius: calc(var(--control-radius) + 3px);
+  gap: 2px;
+  background: color-mix(in srgb, var(--background) 55%, transparent);
+}
+.filters button {
+  border-radius: var(--control-radius);
+  padding: 7px 11px;
+  color: var(--text-dim);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+
+.filters span { font: 500 11px var(--mono-font); margin-left: 2px; }
+.filters button:hover { color: var(--foreground); background: var(--surface-light); }
+.filters button[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--accent) 13%, var(--surface));
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.search { position: relative; width: clamp(178px, 32cqi, 340px); max-width: 100%; }
+.search svg {
+  position: absolute;
+  left: 12px;
+  top: 50%;
+  translate: 0 -50%;
+  color: var(--text-dim);
+  pointer-events: none;
+}
+
+.search input {
+  background: color-mix(in srgb, var(--background) 55%, transparent);
+  border: 1px solid var(--border);
+  border-radius: calc(var(--control-radius) + 3px);
+  font-size: 13px;
+  line-height: 1.4;
+  padding: 9px 12px 9px 36px;
+  width: 100%;
+  min-width: 0;
+}
+
+.search input::placeholder { color: var(--text-faint); }
+.search input:hover { border-color: var(--border-field); }
+
+.columns, .column {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+  gap: var(--gutter);
+}
+
+.panel[data-nutrient-overview="diary"] .card {
+  border: none;
+  border-radius: 0;
+  padding: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.heading {
+  justify-content: flex-start;
+  color: var(--section-ink);
+  padding: 1px 0 10px;
+  margin-bottom: 2px;
+  border-bottom: 1px solid var(--border);
+}
+.heading h3 {
+  font: var(--title-weight) var(--section-size)/1.35 var(--title-font);
+  letter-spacing: var(--title-spacing);
+}
+.heading span { margin-left: auto; font-size: 12px; color: var(--text-faint); }
+.hint { font-size: 12px; line-height: 1.6; color: var(--text-dim); }
+
+@container overview (min-width: 790px) {
+  .columns:has(> :nth-child(2)) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+/* Quieter in the diary, where space separates the groups instead of lines. */
+:global(.desktop-shell) .panel[data-nutrient-overview="diary"] .columns {
+  --nutrient-track-gap: 5px;
+  --nutrient-track-height: 3px;
+  row-gap: 21px;
+}
+:global(.desktop-shell) .panel[data-nutrient-overview="diary"] .column { gap: 17px; }
+:global(.desktop-shell) .panel[data-nutrient-overview="diary"] .heading {
+  /* The count lines up with the percentages, before the pencils. */
+  padding: 1px 30px 6px 0;
+  margin-bottom: 0;
+  border: none;
+}
+:global(.desktop-shell) .panel[data-nutrient-overview="diary"] .heading h3 { letter-spacing: -.02em; }
+:global(.desktop-shell) .panel[data-nutrient-overview="diary"] .heading span { font-size: 11.5px; }
+:global(.desktop-shell) .panel[data-nutrient-overview="diary"] .share { height: 6px; }
+:global(.desktop-shell) .panel[data-nutrient-overview="diary"] .hint { margin-top: 2px; }
+
+/* The diary already supplies its own card and padding. Two smaller columns
+   can fit here earlier than they do in the full nutrient report. */
+@container overview (min-width: 680px) {
+  :global(.desktop-shell:not([data-density="relaxed"])) .panel[data-nutrient-overview="diary"] .columns {
+    --nutrient-pad: 5px;
+  }
+  :global(.desktop-shell) .panel[data-nutrient-overview="diary"] .columns:has(> :nth-child(2)) {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    column-gap: 24px;
+  }
+  :global(.desktop-shell) .panel[data-nutrient-overview="diary"] .heading h3 { font-size: 15px; }
+  :global(.desktop-shell) .panel[data-nutrient-overview="diary"] .summary { row-gap: 6px; }
+  :global(.desktop-shell) .panel[data-nutrient-overview="diary"] .stat { font-size: 13px; }
+  :global(.desktop-shell) .panel[data-nutrient-overview="diary"] .stat strong { font-size: 22px; }
+}
+
+@container overview (min-width: 830px) {
+  :global(.desktop-shell) .panel[data-nutrient-overview="diary"] .columns:has(> :nth-child(2)) { column-gap: 28px; }
+}
+
+@container overview (max-width: 660px) {
+  .search { width: 100%; }
+  .summary { row-gap: 9px; }
+  .stat { gap: 6px; font-size: 12px; }
+  .stat strong { font-size: 20px; }
+  .stat svg { width: 17px; height: 17px; }
+  .filters { width: 100%; }
+  .filters button { flex: 1 auto; padding-inline: 4px; }
+}
+
+@container overview (max-width: 510px) {
+  .stat { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 6px; }
+  .stat svg { justify-self: end; }
+  .stat strong { justify-self: start; }
+  .stat span { grid-column: 1 / -1; text-align: center; }
+}
+
+@container overview (max-width: 400px) {
+  .stat { font-size: 11px; }
+  .card { padding-inline: 8px; }
+  .filters button { font-size: 11px; }
+  .filters span { display: none; }
+  .heading span { font-size: 11px; }
+}
+
+@media (pointer: coarse) {
+  .filters button { min-height: 36px; }
+  .search input { font-size: 16px; }
+}
+
+/* On a phone the counts are the filters. The page has its search above them,
+   the diary folds its list away below them. */
+@media (max-width: 760px) {
+  .panel {
+    container-type: normal;
+    grid-template-columns: minmax(0, 1fr) 57px;
+    gap: 12px 9px;
+  }
+  .panel > * { grid-column: 1 / -1; }
+  .panel > .toolbar { display: contents; }
+  .search { grid-column: 1 / -1; width: 100%; }
+  .search svg { left: 15px; width: 17px; height: 17px; }
+  .search input {
+    height: 48px;
+    padding: 0 12px 0 43px;
+    font-size: 16px;
+    border-radius: min(15px, calc(var(--control-radius) * 1.5));
+  }
+  .panel[data-nutrient-overview="full"] .search { order: -1; grid-column: 1; }
+  .toggle {
+    order: -1;
+    grid-column: 2;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 3px;
+    height: 48px;
+    border: 1px solid var(--border);
+    border-radius: min(15px, calc(var(--control-radius) * 1.5));
+    color: var(--text-dim);
+  }
+  .toggle[aria-expanded="true"] {
+    color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 11%, transparent);
+    border-color: color-mix(in srgb, var(--accent) 36%, transparent);
+  }
+  .toggle svg:last-child, .disclose svg { width: 15px; height: 15px; }
+
+  .panel[data-nutrient-overview] .summary { row-gap: 10px; padding: 14px 15px 15px; border-radius: var(--phone-radius); }
+  .panel .stat { display: grid; grid-template-columns: 1fr 1fr; gap: 1px 7px; min-height: 52px; font-size: 12.5px; font-weight: 400; }
+  .panel .stat svg { justify-self: end; width: 18px; height: 18px; }
+  .panel .stat strong { justify-self: start; font: 600 19px/1.4 var(--body-font); letter-spacing: 0; }
+  .stat span { grid-column: 1 / -1; text-align: center; }
+  :global(.desktop-shell) .panel .share { height: 5px; }
+
+  .filters {
+    justify-content: end;
+    padding: 0;
+    border: 0;
+    background: none;
+  }
+  .panel > .toolbar > .filters { grid-column: 1; }
+  .filters button:not(:last-child) { display: none; }
+  .filters button, .targets { flex: none; min-height: 44px; padding: 0 7px; font-size: 13px; }
+  .filters button:hover { background: none; }
+  .targets { grid-column: 2; padding: 0; font-weight: 600; text-align: right; color: var(--accent); }
+
+  .panel > .toolbar > .filters, .targets { margin-block: -8px; }
+
+  .columns { margin-top: 0; }
+  .columns, .columns .column { gap: 22px; }
+  .panel .columns .card { padding: 0; border: 0; background: none; box-shadow: none; }
+  .panel[data-nutrient-overview] .columns .heading { padding: 0 1px 8px; margin: 0; border-bottom: 1px solid var(--border); }
+  .panel[data-nutrient-overview] .heading h3 { font-size: 17px; letter-spacing: var(--title-spacing); }
+  .panel[data-nutrient-overview] .heading span { font: 400 12px var(--mono-font); color: var(--text-dim); }
+  .hint { padding-inline: 2px; }
+
+  /* In the diary everything shares the card. */
+  .panel[data-nutrient-overview="diary"] { gap: 0 9px; padding: 0 15px; }
+  .panel[data-nutrient-overview="diary"] > .summary { padding: 16px 0; }
+  .disclose {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    min-height: 49px;
+    border-top: 1px solid var(--border);
+    font-size: 14px;
+    font-weight: 600;
+  }
+  .panel[data-nutrient-overview="diary"] > .columns { margin-top: 2px; }
+  .panel[data-nutrient-overview="diary"] > .hint { margin: 10px 0 17px; }
+}

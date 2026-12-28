@@ -1,33 +1,74 @@
-use nutriterm::{app, config, db, food, import, import_csv, nutrition, search, ui};
+// Modified for Nutriterm 1.0 from v0.6.1 on 2026-12-20.
+use nutriterm::backups::{self, Keeper};
+use nutriterm::numbers::{self, Limit, NumberError};
+use nutriterm::packaged::{self, Packaged};
+use nutriterm::{
+    app, barcode_library, config, db, desktop, food, food_facts, import, import_csv, mcp,
+    nutrition, search, ui,
+};
 
-use std::io;
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::io::{self, IsTerminal, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use chrono::NaiveDate;
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::Shell;
-use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
+use crossterm::event::{
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
+use unicode_width::UnicodeWidthStr;
 
+use crate::barcode_library::Library;
 use crate::config::Config;
 use crate::db::Database;
+
+/// Commands print through these two. The standard ones panic when the text
+/// can't be written, which can be after the diary was changed.
+macro_rules! println {
+    () => { print_line(format_args!(""))? };
+    ($($arg:tt)*) => { print_line(format_args!($($arg)*))? };
+}
+macro_rules! eprintln {
+    ($($arg:tt)*) => {{ let _ = writeln!(io::stderr(), $($arg)*); }};
+}
+
+fn print_line(line: std::fmt::Arguments) -> Result<()> {
+    written(writeln!(io::stdout(), "{line}"))
+}
+
+/// A reader that closed the pipe, as `head` does, has what it wanted.
+fn written(result: io::Result<()>) -> Result<()> {
+    match result {
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        result => result.context("Can't write the output"),
+    }
+}
 
 #[derive(Parser)]
 #[command(
     name = "nutriterm",
     about = "A terminal-based TUI calorie and nutrition tracker",
+    after_help = "Copyright 2026 Richly Labs Inc. and contributors. GNU AGPLv3 only. Redistribution permitted under LICENSE. No warranty.",
     version
 )]
 struct Cli {
     /// Path to config file
     #[arg(short, long, global = true)]
     config: Option<PathBuf>,
+
+    /// Back up and upgrade an older diary. Version 0.6.1 will need the backup.
+    #[arg(long, global = true)]
+    upgrade_diary: bool,
 
     /// Open the TUI with this preset for one session
     #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(
@@ -47,6 +88,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Connect this diary to an optional self-hosted server
+    Sync {
+        #[command(subcommand)]
+        action: SyncCommand,
+    },
     // ── Food logging ─────────────────────────────────────────────────
     /// Quick-add a food from the command line
     Log {
@@ -65,19 +111,25 @@ enum Command {
         qty: f64,
         /// Gram weight override. When omitted, uses the food's default
         /// portion × qty.
-        #[arg(long, value_parser = positive_number)]
+        #[arg(long, value_parser = within(numbers::GRAMS))]
         grams: Option<f64>,
         /// Date (YYYY-MM-DD). Defaults to today.
         #[arg(long)]
         date: Option<String>,
+        /// Ask Open Food Facts about a barcode that isn't found here. Sends only the barcode.
+        #[arg(long, conflicts_with = "id")]
+        online: bool,
     },
     /// Preview search results for a food query without logging anything
     Search {
         /// Food name to search for
         food: String,
-        /// Maximum results to show
+        /// Maximum foods to show, and as many packaged foods
         #[arg(long, default_value = "10")]
         limit: usize,
+        /// Also search Open Food Facts. Sends only these words.
+        #[arg(long)]
+        online: bool,
     },
     /// List today's (or another day's) diary entries with IDs
     List {
@@ -101,7 +153,7 @@ enum Command {
         #[arg(long, value_parser = positive_number)]
         qty: Option<f64>,
         /// New total gram weight. Overrides the portion and resets the count to one unless --qty is given.
-        #[arg(long, value_parser = positive_number)]
+        #[arg(long, value_parser = within(numbers::GRAMS))]
         grams: Option<f64>,
     },
     /// Move a diary entry to a different meal
@@ -133,7 +185,7 @@ enum Command {
     /// Log a weight measurement
     Weight {
         /// Weight in kilograms
-        #[arg(value_parser = positive_number)]
+        #[arg(value_parser = within(numbers::WEIGHT_KG))]
         value: f64,
         /// Date (YYYY-MM-DD). Defaults to today.
         #[arg(long)]
@@ -146,7 +198,7 @@ enum Command {
     #[command(name = "bodyfat")]
     BodyFat {
         /// Body fat percentage (0-100)
-        #[arg(value_parser = finite_number)]
+        #[arg(value_parser = number)]
         value: f64,
         /// Date (YYYY-MM-DD). Defaults to today.
         #[arg(long)]
@@ -158,8 +210,8 @@ enum Command {
     /// Add water intake (ml), or undo the last entry with --undo
     Water {
         /// Milliliters consumed (ignored when --undo is set)
-        #[arg(default_value = "0")]
-        amount_ml: i32,
+        #[arg(default_value = "0", value_parser = whole_number)]
+        amount_ml: i64,
         /// Date (YYYY-MM-DD). Defaults to today.
         #[arg(long)]
         date: Option<String>,
@@ -170,7 +222,7 @@ enum Command {
     /// Log sleep hours
     Sleep {
         /// Hours of sleep (e.g. 7.5)
-        #[arg(value_parser = finite_number)]
+        #[arg(value_parser = number)]
         hours: f64,
         /// Date (YYYY-MM-DD). Defaults to today.
         #[arg(long)]
@@ -189,8 +241,8 @@ enum Command {
         /// Activity name (e.g. "Running")
         name: String,
         /// Calories burned
-        #[arg(long)]
-        kcal: i32,
+        #[arg(long, value_parser = whole_number)]
+        kcal: i64,
         /// Date (YYYY-MM-DD). Defaults to today.
         #[arg(long)]
         date: Option<String>,
@@ -203,20 +255,28 @@ enum Command {
     /// Print calorie and macro summary
     Summary {
         /// Show today's summary (default)
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["week", "month"])]
         today: bool,
         /// Show this week's summary
-        #[arg(long)]
+        #[arg(long, conflicts_with = "month")]
         week: bool,
         /// Show this month's summary
         #[arg(long)]
         month: bool,
         /// Summary for a specific date (YYYY-MM-DD). Overrides --today.
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["week", "month"])]
         date: Option<String>,
     },
     /// Save a complete SQLite snapshot in a new directory
     Backup { directory: PathBuf },
+    /// List the automatic backups, or restore one into a new directory
+    Restore {
+        /// Date of an automatic backup, or any backup's directory
+        #[arg(requires = "directory")]
+        backup: Option<String>,
+        /// New directory for the restored diary
+        directory: Option<PathBuf>,
+    },
     /// Print the disclaimer
     Legal,
     /// Export diary data as CSV or JSON (last 31 days by default)
@@ -283,8 +343,8 @@ enum Command {
         #[arg(long)]
         name: Option<String>,
         /// New kcal
-        #[arg(long)]
-        kcal: Option<i32>,
+        #[arg(long, value_parser = whole_number)]
+        kcal: Option<i64>,
         /// Include in the calorie budget
         #[arg(long, conflicts_with = "exclude")]
         include: bool,
@@ -352,15 +412,19 @@ enum Command {
         action: TargetsAction,
     },
 
-    // ── Bulk import (Cronometer / MFP) ───────────────────────────────
-    /// Import a Cronometer, MyFitnessPal or Lose It! CSV export from a directory
+    /// Connect an AI assistant on this computer (MCP over standard input and output)
+    Mcp {
+        /// Only let it read the diary
+        #[arg(long)]
+        read_only: bool,
+    },
+
+    /// Import food, activity or measurement CSVs from a tracker or a custom spreadsheet
     #[command(name = "import-data")]
     ImportData {
-        /// Directory containing the source CSVs. Source (Cronometer
-        /// or MFP) is detected from filenames; pass --source to
-        /// override.
+        /// Folder of unzipped UTF-8 CSV files (64 MiB total). See docs/import.md.
         path: PathBuf,
-        /// Force a specific source (cronometer | mfp | loseit).
+        /// Source (cronometer, mfp, loseit, opennutritracker, sparkyfitness, opencalory, yazio [experimental] or csv).
         /// Defaults to auto-detect.
         #[arg(long)]
         source: Option<String>,
@@ -368,43 +432,354 @@ enum Command {
         /// categories and dates only, or append. Back up before replacing.
         #[arg(long, default_value = "skip")]
         mode: String,
+        /// Unit of the weights in a Lose It! or MyFitnessPal export, which
+        /// doesn't name it. Defaults to the unit you chose for your weight,
+        /// or lb.
+        #[arg(long, value_parser = ["lb", "kg"])]
+        weight_unit: Option<String>,
         /// Preview counts and compare earlier imports without saving any rows
         #[arg(long)]
         dry_run: bool,
     },
 }
 
-fn main() -> Result<()> {
-    let cli = Cli::parse();
-    let json = cli.json;
-    match dispatch(cli) {
-        Ok(()) => Ok(()),
-        Err(e) if json => {
-            // In JSON mode, errors must be parseable too. Emit on
-            // stderr (where errors traditionally go) so a `--json`
-            // pipeline through `jq` on stdout still works for the
-            // success path, while a script can pull the error frame
-            // off stderr without needing to special-case text.
-            let payload = serde_json::json!({
-                "schema_version": SCHEMA_VERSION,
-                "ok": false,
-                "error": format!("{:#}", e),
-            });
-            // serde_json::to_string_pretty can only fail for non-UTF-8
-            // strings (impossible here) — but if it ever did, fall back
-            // to text so the user still sees something.
-            match serde_json::to_string_pretty(&payload) {
-                Ok(s) => eprintln!("{}", s),
-                Err(_) => eprintln!("{:#}", e),
-            }
-            std::process::exit(1);
-        }
-        Err(e) => Err(e),
+#[derive(Subcommand)]
+enum SyncCommand {
+    /// Save a private device file locally without sending any data
+    Connect {
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        token_file: PathBuf,
+    },
+    /// Show the configured server without making a network request
+    Status,
+    /// Compare changes without transferring local edits to the server
+    Preview {
+        /// Rehearse selecting a side, including any resulting removals
+        #[arg(long, value_enum)]
+        prefer: Option<Preference>,
+    },
+    /// Apply a reviewed preview, optionally resolving all listed conflicts
+    Apply {
+        #[arg(long)]
+        preview: String,
+        /// Confirm the removal counts shown by the preview
+        #[arg(long)]
+        confirm_removals: bool,
+        #[arg(long, value_enum)]
+        prefer: Option<Preference>,
+    },
+    /// Sync an already paired diary, stopping on any conflicts
+    Now,
+    /// List the optional catalog foods in this diary, or copy them to custom foods
+    Portable {
+        /// Use custom copies with the same nutrients, which sync to every device
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Forget the device key here and keep the local diary
+    Disconnect,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum Preference {
+    Local,
+    Remote,
+}
+
+/// The `--config` this command was given, for a printed command that has to
+/// reach the same diary when it is pasted into a shell.
+fn same_config(given: Option<&Path>) -> String {
+    let Some(path) = given else {
+        return String::new();
+    };
+    let path = path.display().to_string();
+    let plain = |c: char| c.is_alphanumeric() || "/._-".contains(c);
+    if path.chars().all(plain) {
+        format!(" --config {path}")
+    } else {
+        format!(" --config '{}'", path.replace('\'', r"'\''"))
     }
 }
 
+fn cmd_sync(config: &Config, given: Option<&Path>, action: SyncCommand, json: bool) -> Result<()> {
+    use nutriterm::{connection, sync::Resolution};
+    let same_config = same_config(given);
+    let dir = Database::resolve_data_dir(config.data_dir.as_ref());
+    match action {
+        SyncCommand::Status => (),
+        SyncCommand::Connect { server, token_file } => {
+            Database::open(Some(&dir))?;
+            connection::connect(&dir, &server, &token_file)?;
+        }
+        SyncCommand::Disconnect => connection::disconnect(&dir)?,
+        SyncCommand::Portable { apply } => {
+            let db = Database::open(Some(&dir))?;
+            let result = nutriterm::sync::make_portable(&db, apply)?;
+            if json {
+                return print_json(serde_json::to_value(&result)?);
+            }
+            if result.foods.is_empty() {
+                println!("This diary uses no foods from optional catalogs.");
+                return Ok(());
+            }
+            println!(
+                "Optional foods {} · Diary entries {} · Template items {} · Recipe ingredients {}",
+                result.foods.len(),
+                result.entries,
+                result.template_items,
+                result.ingredients
+            );
+            for food in &result.foods {
+                println!(
+                    "  {} ({} {})",
+                    food.name.escape_debug(),
+                    food.source.escape_debug(),
+                    food.id.escape_debug()
+                );
+            }
+            if result.applied {
+                println!("Now custom foods with the same nutrients. Amounts are unchanged. Run nutriterm sync preview to share them.");
+            } else {
+                println!("Nothing saved. Back up first, then run nutriterm sync portable --apply to use custom copies.");
+            }
+            return Ok(());
+        }
+        transfer => {
+            let (apply, preview, prefer, confirmed) = match transfer {
+                SyncCommand::Preview { prefer } => (false, None, prefer, false),
+                SyncCommand::Apply {
+                    preview,
+                    prefer,
+                    confirm_removals,
+                } => (true, Some(preview), prefer, confirm_removals),
+                SyncCommand::Now => (true, None, None, false),
+                _ => unreachable!(),
+            };
+            let db = Database::open(Some(&dir))?;
+            import::ensure_bundled(db.conn(), true)?;
+            let choice = prefer.map(|p| match p {
+                Preference::Local => Resolution::Local,
+                Preference::Remote => Resolution::Remote,
+            });
+            if let Some(id) = preview.as_deref().filter(|_| !confirmed) {
+                let plan = connection::preview_choices(
+                    &db,
+                    &dir,
+                    choice.map(nutriterm::sync::Choices::All),
+                    id,
+                )?;
+                if plan.removed_local + plan.removed_remote > 0 {
+                    bail!("This would remove {} records here and {} on the server. Review with sync preview and repeat with --confirm-removals.",plan.removed_local,plan.removed_remote);
+                }
+            }
+            let report = connection::exchange(&db, &dir, apply, choice, preview.as_deref())?;
+            if apply && !report.applied {
+                if report.removed_local + report.removed_remote > 0 {
+                    bail!("Sync paused. {} removals here and {} on the server. Run nutriterm sync preview.",report.removed_local,report.removed_remote);
+                }
+                bail!(
+                    "{} conflicting records. Run nutriterm sync preview to review them.",
+                    report.conflicts.len()
+                );
+            }
+            if json {
+                return print_json(serde_json::to_value(&report)?);
+            }
+            let unresolved = !report.applied && !report.conflicts.is_empty() && choice.is_none();
+            if unresolved {
+                println!("Preview · revision {} · choose a side to calculate transfer and removal counts", report.revision);
+            } else {
+                println!(
+                    "{} · revision {} · {} to server · {} to device (including deletions)",
+                    if report.applied { "Synced" } else { "Preview" },
+                    report.revision,
+                    report.uploaded,
+                    report.downloaded
+                );
+            }
+            if report.optional_foods > 0 {
+                println!(
+                    "Optional catalog foods {} · Every device needs the same catalog and phones pause. Review custom copies with nutriterm sync portable.",
+                    report.optional_foods
+                );
+            }
+            if !report.applied {
+                if !unresolved {
+                    println!(
+                        "{} removed here · {} removed on server · {} merged automatically",
+                        report.removed_local, report.removed_remote, report.auto_merged
+                    );
+                }
+                for key in &report.conflicts {
+                    let title = report.titles.get(key).unwrap_or(key);
+                    println!("Conflict: {}", title.escape_debug());
+                    for field in report.differences.get(key).into_iter().flatten() {
+                        println!(
+                            "  {} · This device {} · Server {}",
+                            field.field,
+                            field.local.escape_debug(),
+                            field.remote.escape_debug()
+                        );
+                    }
+                }
+                if unresolved {
+                    println!("Back up first. Preview one side for all conflicts or choose each record in the TUI.");
+                    println!("nutriterm sync preview --prefer local{same_config}");
+                    println!("nutriterm sync preview --prefer remote{same_config}");
+                    return Ok(());
+                }
+                let preference = match choice {
+                    Some(Resolution::Local) => " --prefer local",
+                    Some(Resolution::Remote) => " --prefer remote",
+                    None => "",
+                };
+                let confirm = if report.removed_local + report.removed_remote > 0 {
+                    " --confirm-removals"
+                } else {
+                    ""
+                };
+                println!(
+                    "nutriterm sync apply --preview {}{preference}{confirm}{same_config}",
+                    report.preview_id
+                );
+            }
+            return Ok(());
+        }
+    }
+    let server = connection::server(&dir)?;
+    if json {
+        return print_json(serde_json::json!({"server": server, "connected": server.is_some()}));
+    }
+    if let Some(url) = server {
+        println!("Self-hosted · {url}");
+        if !connection::has_synced(&Database::open(Some(&dir))?, &dir)? {
+            println!("Run nutriterm sync preview before the first transfer.");
+        }
+    } else {
+        println!("Standalone · data stays on this device.");
+    }
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let (json, result) = match Cli::try_parse() {
+        Ok(cli) => (cli.json, dispatch(cli)),
+        // The text for --help or --version.
+        Err(e) if !e.use_stderr() => (false, written(e.print())),
+        Err(e) => {
+            let json = std::env::args_os()
+                .take_while(|arg| arg != "--")
+                .any(|arg| arg == "--json");
+            if json {
+                print_json_error(&usage_error(&e));
+                std::process::exit(2);
+            }
+            e.exit();
+        }
+    };
+    match result.map_err(plain_if_busy) {
+        Err(e) if json => {
+            print_json_error(&format!("{e:#}"));
+            std::process::exit(1);
+        }
+        result => result,
+    }
+}
+
+/// SQLite calls it "database is locked", which sounds like a password.
+fn plain_if_busy(error: anyhow::Error) -> anyhow::Error {
+    use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
+    let busy = error.chain().any(|cause| {
+        let code = cause
+            .downcast_ref::<rusqlite::Error>()
+            .and_then(rusqlite::Error::sqlite_error_code);
+        matches!(code, Some(DatabaseBusy | DatabaseLocked))
+    });
+    if busy {
+        return anyhow!("Diary in use by another program.");
+    }
+    error
+}
+
+/// In JSON mode, errors must be parseable too. Emit on stderr (where errors
+/// traditionally go) so a `--json` pipeline through `jq` on stdout still
+/// works for the success path, while a script can pull the error frame off
+/// stderr without needing to special-case text.
+fn print_json_error(error: &str) {
+    let payload = serde_json::json!({
+        "schema_version": SCHEMA_VERSION,
+        "ok": false,
+        "error": error,
+    });
+    eprintln!("{payload:#}");
+}
+
+/// What was wrong with the arguments, without the usage text that follows.
+fn usage_error(error: &clap::Error) -> String {
+    use clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand;
+    let text = error.render().to_string();
+    let part = if error.kind() == DisplayHelpOnMissingArgumentOrSubcommand {
+        text.lines().find(|line| line.starts_with("Usage:"))
+    } else {
+        text.split("\n\n").next()
+    };
+    let part = part.unwrap_or(&text).trim();
+    part.strip_prefix("error: ").unwrap_or(part).to_owned()
+}
+
+/// `NUTRITERM_DATA_DIR`, also when it isn't valid text. A relative path
+/// would start another diary in whatever folder the command runs in.
+fn data_dir_from_environment() -> Result<Option<PathBuf>> {
+    let dir = std::env::var_os("NUTRITERM_DATA_DIR")
+        .filter(|dir| !dir.to_string_lossy().trim().is_empty())
+        .map(PathBuf::from);
+    if let Some(dir) = &dir {
+        ensure!(
+            dir.is_absolute(),
+            "NUTRITERM_DATA_DIR isn't an absolute path: {}",
+            dir.display()
+        );
+    }
+    Ok(dir)
+}
+
 fn dispatch(cli: Cli) -> Result<()> {
+    // With --json there is one result and no progress.
+    let protocol = matches!(cli.command, Some(Command::Mcp { .. }));
+    import::set_quiet(cli.json || protocol);
+    // These two answer even when the config file can't be read.
+    if let Some(Command::Legal | Command::Completions { .. }) = cli.command {
+        return run_command(cli, Config::default());
+    }
     let mut config = config::load_config(cli.config.clone())?;
+    if config.data_dir.is_none() {
+        config.data_dir = data_dir_from_environment()?;
+    }
+    // A mistyped path would open the usual diary in place of the one that
+    // file names. With the variable set, the diary was chosen there.
+    if let (None, Some(path)) = (&config.data_dir, &cli.config) {
+        ensure!(path.exists(), "Config file not found: {}", path.display());
+    }
+    let unknown = config.unknown_keys();
+    let note = (!unknown.is_empty()).then(|| {
+        let path = config::config_path(cli.config.clone());
+        format!("Ignored in {}: {}", path.display(), unknown.join(", "))
+    });
+    // With --json a failure leaves nothing but its JSON error on stderr.
+    let (before, after) = if cli.json { (None, note) } else { (note, None) };
+    if let Some(note) = before {
+        eprintln!("{note}");
+    }
+    run_command(cli, config)?;
+    if let Some(note) = after {
+        eprintln!("{note}");
+    }
+    Ok(())
+}
+
+fn run_command(cli: Cli, mut config: Config) -> Result<()> {
     if let Some(theme) = cli.theme {
         if cli.command.is_some() {
             bail!("--theme is only available when opening the TUI");
@@ -412,8 +787,35 @@ fn dispatch(cli: Cli) -> Result<()> {
         config.theme.preset = Some(theme);
     }
 
+    if !matches!(
+        &cli.command,
+        Some(Command::Legal | Command::Completions { .. })
+    ) {
+        use std::io::IsTerminal;
+        let dir = Database::resolve_data_dir(config.data_dir.as_ref());
+        let interactive = cli.command.is_none()
+            && !cli.json
+            && io::stdin().is_terminal()
+            && io::stderr().is_terminal();
+        if (cli.upgrade_diary || interactive) && Database::needs_upgrade(&dir)? {
+            if !cli.upgrade_diary {
+                eprintln!("Older versions, including Nutriterm 0.6.1, cannot open this diary after upgrading. Close them first.");
+                eprint!("Type upgrade to save a backup beside the diary and upgrade it, or press Enter to quit: ");
+                io::stderr().flush()?;
+                let mut answer = String::new();
+                io::stdin().read_line(&mut answer)?;
+                if answer.trim() != "upgrade" {
+                    return Ok(());
+                }
+            }
+            Database::upgrade_diary(&dir)?;
+        }
+    }
     match cli.command {
         None => run_tui(config),
+        Some(Command::Sync { action }) => {
+            cmd_sync(&config, cli.config.as_deref(), action, cli.json)
+        }
 
         // Food logging
         Some(Command::Log {
@@ -423,18 +825,26 @@ fn dispatch(cli: Cli) -> Result<()> {
             qty,
             grams,
             date,
+            online,
         }) => {
             let db = Database::open(config.data_dir.as_ref())?;
             if id.is_some_and(|id| id > 0) || (id.is_none() && !food.is_empty()) {
                 import::ensure_bundled(db.conn(), cli.json)?;
             }
-            cmd_log(&db, &food, id, &meal, qty, grams, date.as_deref(), cli.json)?;
+            let date = date.as_deref();
+            cmd_log(&db, &food, id, &meal, qty, grams, date, online, cli.json)?;
             Ok(())
         }
-        Some(Command::Search { food, limit }) => {
+        Some(Command::Search {
+            food,
+            limit,
+            online,
+        }) => {
+            ensure!(!food.trim().is_empty(), "Pass a food name.");
+            ensure!(limit > 0, "--limit must be at least 1.");
             let db = Database::open(config.data_dir.as_ref())?;
             import::ensure_bundled(db.conn(), cli.json)?;
-            cmd_search(&db, &food, limit, cli.json)
+            cmd_search(&db, &food, limit, online, cli.json)
         }
         Some(Command::List { date }) => {
             let db = Database::open(config.data_dir.as_ref())?;
@@ -534,6 +944,13 @@ fn dispatch(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
+        Some(Command::Restore { backup, directory }) => {
+            let dir = Database::resolve_data_dir(config.data_dir.as_ref());
+            match (backup, directory) {
+                (Some(backup), Some(directory)) => cmd_restore(&dir, &backup, &directory, cli.json),
+                _ => cmd_backups(&dir, cli.json),
+            }
+        }
         Some(Command::Legal) => {
             let text = nutriterm::legal::LEGAL_PANEL_LINES.join("\n");
             if cli.json {
@@ -632,6 +1049,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             cmd_info(&config, &db, cli.json, config::config_path(cli.config))
         }
         Some(Command::Schema) => cmd_schema(),
+        Some(Command::Mcp { read_only }) => cmd_mcp(&config, read_only),
         Some(Command::Completions { shell }) => {
             let mut cmd = Cli::command();
             let bin_name = match std::env::args_os().next().map(PathBuf::from) {
@@ -640,8 +1058,11 @@ fn dispatch(cli: Cli) -> Result<()> {
                 }
                 _ => "nutriterm",
             };
-            clap_complete::generate(shell, &mut cmd, bin_name, &mut io::stdout());
-            Ok(())
+            // Writing straight to stdout would panic when it is closed.
+            let mut script = Vec::new();
+            clap_complete::generate(shell, &mut cmd, bin_name, &mut script);
+            let mut out = io::stdout().lock();
+            written(out.write_all(&script).and_then(|()| out.flush()))
         }
 
         // Profile / settings / targets
@@ -662,10 +1083,19 @@ fn dispatch(cli: Cli) -> Result<()> {
             path,
             source,
             mode,
+            weight_unit,
             dry_run,
         }) => {
             let mut db = Database::open(config.data_dir.as_ref())?;
-            cmd_import_user_data(&mut db, &path, source.as_deref(), &mode, dry_run, cli.json)?;
+            cmd_import_user_data(
+                &mut db,
+                &path,
+                source.as_deref(),
+                &mode,
+                weight_unit.as_deref(),
+                dry_run,
+                cli.json,
+            )?;
             Ok(())
         }
     }
@@ -728,7 +1158,7 @@ enum TemplateAction {
         /// Target date (defaults to today)
         #[arg(long)]
         date: Option<String>,
-        /// Clear the day's existing entries first instead of appending
+        /// Clear existing entries first (day templates only)
         #[arg(long)]
         replace: bool,
     },
@@ -781,7 +1211,11 @@ enum MealsAction {
     /// comma-separated list: "Breakfast,Lunch,Snacks,Dinner".
     Reorder {
         /// Comma-separated meal names in the desired order
-        order: String,
+        #[arg(required_unless_present = "meals")]
+        order: Option<String>,
+        /// One meal name, for names with a comma. Repeat in the desired order.
+        #[arg(long = "meal", conflicts_with = "order")]
+        meals: Vec<String>,
         #[arg(long)]
         date: Option<String>,
     },
@@ -794,32 +1228,35 @@ enum CustomFoodAction {
         /// Food name
         name: String,
         /// Calories per 100g
-        #[arg(long, value_parser = non_negative_number)]
+        #[arg(long, value_parser = within(numbers::FOOD_NUTRIENT))]
         kcal: f64,
         /// Protein per 100g (grams)
-        #[arg(long, value_parser = non_negative_number)]
+        #[arg(long, value_parser = within(numbers::FOOD_NUTRIENT))]
         protein: f64,
         /// Carbs per 100g (grams)
-        #[arg(long, value_parser = non_negative_number)]
+        #[arg(long, value_parser = within(numbers::FOOD_NUTRIENT))]
         carbs: f64,
         /// Fat per 100g (grams)
-        #[arg(long, value_parser = non_negative_number)]
+        #[arg(long, value_parser = within(numbers::FOOD_NUTRIENT))]
         fat: f64,
         /// Fiber per 100g (grams)
-        #[arg(long, value_parser = non_negative_number)]
+        #[arg(long, value_parser = within(numbers::FOOD_NUTRIENT))]
         fiber: Option<f64>,
         /// Sugar per 100g (grams)
-        #[arg(long, value_parser = non_negative_number)]
+        #[arg(long, value_parser = within(numbers::FOOD_NUTRIENT))]
         sugar: Option<f64>,
         /// Sodium per 100g (mg)
-        #[arg(long, value_parser = non_negative_number)]
+        #[arg(long, value_parser = within(numbers::FOOD_NUTRIENT))]
         sodium: Option<f64>,
         /// Serving name (e.g. "slice", "cup"). Defaults to "100g".
         #[arg(long = "serving-name")]
         serving_name: Option<String>,
         /// Gram weight of one serving. Defaults to 100g.
-        #[arg(long = "serving-grams", value_parser = positive_number)]
+        #[arg(long = "serving-grams", value_parser = within(numbers::GRAMS))]
         serving_grams: Option<f64>,
+        /// UPC, EAN or GTIN on the label, including leading zeroes
+        #[arg(long)]
+        barcode: Option<String>,
     },
     /// Remove a custom food from search while keeping past diary entries
     Delete {
@@ -842,7 +1279,7 @@ enum RecipeAction {
         /// Recipe name
         name: String,
         /// Number of servings this recipe yields
-        #[arg(long, default_value = "1", value_parser = positive_number)]
+        #[arg(long, default_value = "1", value_parser = within(numbers::RECIPE_SERVINGS))]
         servings: f64,
         /// Ingredient in the form "FOOD_ID:GRAMS" (e.g. "1234:150"
         /// or "-1:30" for custom foods). Repeat for each ingredient.
@@ -858,36 +1295,36 @@ enum ProfileAction {
     /// Update one or more profile fields. Pass only the flags you
     /// want to change.
     Set {
-        #[arg(long)]
+        #[arg(long, value_parser = whole_within::<u32>(numbers::AGE))]
         age: Option<u32>,
         /// "male" or "female"
         #[arg(long)]
         sex: Option<String>,
-        #[arg(long = "height-cm", value_parser = finite_number)]
+        #[arg(long = "height-cm", value_parser = number)]
         height_cm: Option<f64>,
         /// sedentary | light | moderate | active | very_active | custom
         #[arg(long)]
         activity: Option<String>,
         /// Weight-change goal in kg/week. Negative = loss, positive = gain.
-        #[arg(long = "weight-goal", value_parser = finite_number, allow_negative_numbers = true)]
+        #[arg(long = "weight-goal", value_parser = number, allow_hyphen_values = true)]
         weight_goal_kg_per_week: Option<f64>,
-        /// Set the base daily calorie budget and switch activity to custom.
-        #[arg(long = "calorie-target")]
+        /// Set a custom daily calorie budget. Use 0 to clear the manual goal.
+        #[arg(long = "calorie-target", value_parser = whole_within::<i32>(numbers::CALORIE_TARGET))]
         calorie_target: Option<i32>,
         /// Nutrition mode: macros | targets | recommended
         #[arg(long = "nutrition-mode")]
         nutrition_mode: Option<String>,
         /// Protein %
-        #[arg(long = "protein-pct")]
-        protein_pct: Option<i32>,
+        #[arg(long = "protein-pct", value_parser = whole_number)]
+        protein_pct: Option<i64>,
         /// Carbs %
-        #[arg(long = "carbs-pct")]
-        carbs_pct: Option<i32>,
+        #[arg(long = "carbs-pct", value_parser = whole_number)]
+        carbs_pct: Option<i64>,
         /// Fat %
-        #[arg(long = "fat-pct")]
-        fat_pct: Option<i32>,
+        #[arg(long = "fat-pct", value_parser = whole_number)]
+        fat_pct: Option<i64>,
         /// Extra daily activity calories (can be negative).
-        #[arg(long = "additional-activity-kcal", value_parser = finite_number, allow_negative_numbers = true)]
+        #[arg(long = "additional-activity-kcal", value_parser = within(numbers::EXTRA_ACTIVITY), allow_hyphen_values = true)]
         additional_activity_kcal: Option<f64>,
         /// Enable TEF contribution to the calorie budget
         #[arg(long = "tef", conflicts_with = "no_tef")]
@@ -941,35 +1378,51 @@ enum TargetsAction {
 // Number arguments
 // ─────────────────────────────────────────────────────────────────────
 
-fn finite_number(s: &str) -> std::result::Result<f64, String> {
-    let v: f64 = s
-        .trim()
-        .parse()
-        .map_err(|_| format!("'{s}' isn't a number"))?;
-    if v.is_finite() {
-        Ok(v)
-    } else {
-        Err(format!("'{s}' isn't a finite number"))
+/// A point or a comma marks the decimals, as in every form. A script may
+/// also have written `5e-05`.
+fn number(text: &str) -> Result<f64, NumberError> {
+    numbers::parse(text).or_else(|error| {
+        let exponent = text.trim().parse().ok().filter(|n: &f64| n.is_finite());
+        exponent.ok_or(error)
+    })
+}
+
+/// A finite number above zero, for a count of portions.
+fn positive_number(text: &str) -> Result<f64> {
+    let value = number(text)?;
+    ensure!(value > 0.0, "must be a positive number");
+    Ok(value)
+}
+
+/// A finite number that can't be negative: a nutrient target.
+fn non_negative_number(text: &str) -> Result<f64> {
+    let value = number(text)?;
+    ensure!(value >= 0.0, "can't be negative");
+    Ok(value)
+}
+
+fn within(limit: Limit) -> impl Fn(&str) -> Result<f64> + Clone + Send + Sync + 'static {
+    move |text| {
+        let value = number(text)?;
+        limit.check(value)?;
+        Ok(value)
     }
 }
 
-/// A finite number above zero: an amount, a weight.
-fn positive_number(s: &str) -> std::result::Result<f64, String> {
-    let v = finite_number(s)?;
-    if v > 0.0 {
-        Ok(v)
-    } else {
-        Err("must be a positive number".to_string())
+fn whole_number(text: &str) -> Result<i64> {
+    match numbers::parse_whole(text) {
+        Err(NumberError::Unreadable) => bail!("Enter a whole number"),
+        read => Ok(read?),
     }
 }
 
-/// A finite number that can't be negative: a nutrient amount.
-fn non_negative_number(s: &str) -> std::result::Result<f64, String> {
-    let v = finite_number(s)?;
-    if v >= 0.0 {
-        Ok(v)
-    } else {
-        Err("can't be negative".to_string())
+fn whole_within<T: TryFrom<i64> + 'static>(
+    limit: Limit,
+) -> impl Fn(&str) -> Result<T> + Clone + Send + Sync + 'static {
+    move |text| {
+        let value = whole_number(text)?;
+        limit.check(value as f64)?;
+        T::try_from(value).ok().context("Enter a whole number")
     }
 }
 
@@ -985,6 +1438,10 @@ fn run_tui(config: Config) -> Result<()> {
         eprintln!("Press Enter to continue without food data, or Ctrl+C to quit.");
         let _ = io::stdin().read_line(&mut String::new());
     }
+    let backups = Keeper::start(
+        Database::resolve_data_dir(config.data_dir.as_ref()),
+        Duration::from_secs(1),
+    );
     let mut app = app::App::new(config, db);
     // Leave the terminal as it was found however the TUI ends. A panic
     // on this thread: the hook, set before raw mode so no step is left
@@ -1007,6 +1464,8 @@ fn run_tui(config: Config) -> Result<()> {
     let restore = TerminalGuard;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+    // An old Windows console can't mark pastes, and works without.
+    let _ = execute!(stdout, EnableBracketedPaste);
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
     terminal.hide_cursor()?;
@@ -1021,21 +1480,38 @@ fn run_tui(config: Config) -> Result<()> {
 
     // Before the exit below, which skips destructors.
     drop(restore);
+    if let Some(notice) = app.sync_exit_notice() {
+        eprintln!("{notice}");
+    }
+    let updated = app.finish_updates();
+    // Closing the diary puts its latest changes in its one file. A new
+    // version also needs it closed.
+    drop(backups);
+    drop(app);
 
     match result {
+        #[cfg(unix)]
+        Ok(()) if updated.is_some() => {
+            use std::os::unix::process::CommandExt;
+            let program = updated.unwrap_or_default();
+            let error = std::process::Command::new(&program)
+                .args(std::env::args_os().skip(1))
+                .exec();
+            eprintln!("Nutriterm is updated. Open it again to continue. {error}");
+            std::process::exit(1);
+        }
         Ok(()) => std::process::exit(0),
         Err(e) => {
             // A disconnected terminal can also close stderr.
-            use std::io::Write;
-            let _ = writeln!(io::stderr(), "{e}");
+            eprintln!("{e}");
             std::process::exit(1);
         }
     }
 }
 
 /// Put the terminal back: cooked mode, the main screen, no mouse
-/// capture, a visible cursor. Each step is best effort, and running it
-/// twice is harmless.
+/// capture, a visible cursor, plain pastes. Each step is best effort,
+/// and running it twice is harmless.
 fn restore_terminal() {
     let _ = disable_raw_mode();
     let _ = execute!(
@@ -1044,6 +1520,7 @@ fn restore_terminal() {
         DisableMouseCapture,
         crossterm::cursor::Show
     );
+    let _ = execute!(io::stdout(), DisableBracketedPaste);
 }
 
 /// Restores the terminal when dropped, so a `?` out of the TUI's setup
@@ -1065,6 +1542,9 @@ impl Drop for TerminalGuard {
 /// into every JSON response (including errors) so AI agents and
 /// scripts can pin against it.
 pub const SCHEMA_VERSION: u32 = 1;
+
+const NO_LABEL_WEIGHT: &str =
+    "This food is counted in servings and has no weight. Use --qty with the number of servings.";
 
 /// Round to 1 decimal place. Use for kcal, grams, mL, percentages —
 /// values where 1 decimal matches what the TUI renders and trims the
@@ -1102,9 +1582,19 @@ fn print_json(mut value: serde_json::Value) -> Result<()> {
 fn parse_date_or_today(date: Option<&str>) -> Result<NaiveDate> {
     match date {
         None => Ok(chrono::Local::now().date_naive()),
-        Some(s) => NaiveDate::parse_from_str(s, "%Y-%m-%d")
-            .with_context(|| format!("invalid date '{}'; expected YYYY-MM-DD", s)),
+        Some(s) => parse_date(s, "date"),
     }
+}
+
+/// Four digits for the year, or `26-12-23` would be a day in the year 26.
+fn parse_date(s: &str, what: &str) -> Result<NaiveDate> {
+    let error = || format!("invalid {what} '{s}'; expected YYYY-MM-DD");
+    let year = s.split('-').next().unwrap_or_default();
+    ensure!(
+        year.len() == 4 && year.bytes().all(|b| b.is_ascii_digit()),
+        error()
+    );
+    NaiveDate::parse_from_str(s, "%Y-%m-%d").with_context(error)
 }
 
 /// Match the day's spelling, including custom headings. Keep accepting
@@ -1146,17 +1636,23 @@ fn cmd_log(
     qty: f64,
     grams: Option<f64>,
     date: Option<&str>,
+    online: bool,
     json: bool,
 ) -> Result<()> {
     let date = parse_date_or_today(date)?;
     let meal_name = canonical_meal_name(db, date, meal)?;
+    let barcode = nutriterm::normalize_barcode(food).is_some();
+    ensure!(
+        barcode || !online,
+        "--online needs a barcode. Find one with `nutriterm search --online`."
+    );
 
     // Resolve the food: explicit id beats name search.
-    let (food_id, description) = if let Some(fid) = id {
+    let (food_id, description, others) = if let Some(fid) = id {
         let food = db
             .get_food(fid)?
             .ok_or_else(|| anyhow!("Food id {} not found.", fid))?;
-        (fid, food.description)
+        (fid, food.description, Vec::new())
     } else {
         if food.is_empty() {
             return Err(anyhow!(
@@ -1166,35 +1662,90 @@ fn cmd_log(
         let candidates = db.search_foods(food, 50);
         let search_engine = search::FoodSearch::from_db(db);
         let results = search_engine.rank(food, candidates, 50);
-        let result = results
-            .first()
-            .ok_or_else(|| anyhow!("No food found matching '{food}'. {}", missing_food_hint(db)))?;
-        if !search::complete_match(food, result) {
+        if barcode && results.is_empty() {
+            let (mut found, _) = packaged_labels(db, food, online)?;
+            if found.len() > 1 {
+                let codes = found
+                    .iter()
+                    .map(|item| format!("{} {}", item.gtin, item.food.title()))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                bail!("Several foods match this barcode. Check the label and use all 14 digits.\n{codes}");
+            }
+            if let Some(item) = found.pop() {
+                let (portion, weight) = item.portion();
+                let unit = grams.is_none().then_some(portion);
+                let grams = grams.unwrap_or(weight * qty);
+                numbers::GRAMS.check(grams)?;
+                let amount = (qty, unit.as_deref(), grams);
+                let (id, entry) = desktop::log_packaged(db, &item, (date, &meal_name), amount)?;
+                let logged = Logged {
+                    entry,
+                    food: (id, &item.food.title()),
+                    amount,
+                    per_serving: false,
+                    macros: item.macros(),
+                    others: &[],
+                };
+                return report_logged(&logged, date, &meal_name, json);
+            }
+        }
+        let Some(result) = results.first() else {
+            let hint = match barcode {
+                true => "To ask Open Food Facts, add --online.",
+                false => missing_food_hint(db),
+            };
+            bail!("No food found matching '{food}'. {hint}");
+        };
+        // A scanned code may have several matching labels. Never silently
+        // choose between them, even if one was recently used.
+        if barcode && results.len() != 1 {
+            let ids = results
+                .iter()
+                .map(|item| format!("#{} {}", item.food_id, item.description))
+                .collect::<Vec<_>>()
+                .join("\n");
+            bail!("Several foods match this barcode. Check the label and log with --id.\n{ids}");
+        }
+        if !barcode && !search::complete_match(food, result) {
             bail!("Only a partial match for '{food}'. Use `nutriterm search` and log with --id.");
         }
         if let Some(other) = search::other_preparation(food, &results) {
             bail!(
-                "Both raw and cooked foods match '{food}'. Specify the preparation or log with --id.\n#{} {}\n#{} {}",
+                "Both uncooked and cooked foods match '{food}'. Specify the preparation or log with --id.\n#{} {}\n#{} {}",
                 result.food_id,
                 result.description,
                 other.food_id,
                 other.description
             );
         }
-        if !search::names_food(food, &result.description) {
+        if !barcode && !search::names_food(food, &result.description) {
             bail!(
                 "Cannot confidently match '{food}' to #{} {}. Check `nutriterm search` and log with --id.",
                 result.food_id, result.description
             );
         }
-        (result.food_id, result.description.clone())
+        // A name that isn't the food's own may have meant another one.
+        let words = |name: &str| {
+            name.split(|c: char| !c.is_alphanumeric())
+                .filter(|word| !word.is_empty())
+                .map(str::to_lowercase)
+                .collect::<Vec<_>>()
+        };
+        let others = if words(food) == words(&result.description) {
+            Vec::new()
+        } else {
+            results[1..].iter().take(3).cloned().collect()
+        };
+        (result.food_id, result.description.clone(), others)
     };
 
     let default = db.search_details(&[food_id])?.remove(0);
-    let gram_weight = grams.unwrap_or(default.default_portion_g.unwrap_or(100.0) * qty);
-    if !gram_weight.is_finite() || gram_weight <= 0.0 {
-        bail!("Invalid serving weight");
+    if default.per_serving && grams.is_some() {
+        bail!(NO_LABEL_WEIGHT);
     }
+    let gram_weight = grams.unwrap_or(default.default_portion_g.unwrap_or(100.0) * qty);
+    numbers::GRAMS.check(gram_weight)?;
     let serving_desc = grams
         .is_none()
         .then_some(default.default_portion_label)
@@ -1209,7 +1760,81 @@ fn cmd_log(
         gram_weight,
     )?;
 
-    let macros = db.search_macros(food_id)?;
+    let logged = Logged {
+        entry: entry_id,
+        food: (food_id, &description),
+        amount: (qty, serving_desc.as_deref(), gram_weight),
+        per_serving: default.per_serving,
+        macros: db.search_macros(food_id)?,
+        others: &others,
+    };
+    report_logged(&logged, date, &meal_name, json)
+}
+
+/// The labels for a barcode that the diary doesn't have: from the downloaded
+/// library, or else online if that was asked for, and whether it was.
+fn packaged_labels(db: &Database, barcode: &str, online: bool) -> Result<(Vec<Packaged>, bool)> {
+    let library = Library::beside(db, false);
+    let found = library.map_or(Ok(Vec::new()), |library| library.find_typed(barcode))?;
+    if found.is_empty() && online {
+        return Ok((labels_online(barcode)?, true));
+    }
+    Ok((found, false))
+}
+
+/// What Open Food Facts has for each reading of the digits. A label without
+/// calories can't be logged as it is.
+fn labels_online(barcode: &str) -> Result<Vec<Packaged>> {
+    let (mut found, mut known) = (Vec::new(), false);
+    for gtin in nutriterm::barcode_readings(barcode) {
+        let Some(food) = food_facts::look_up(&gtin).map_err(online_error)? else {
+            continue;
+        };
+        known = true;
+        if food.nutrients.contains_key(&nutrition::ENERGY_KCAL) {
+            found.push(Packaged {
+                gtin,
+                food,
+                country: None,
+            });
+        }
+    }
+    if found.is_empty() {
+        bail!(match known {
+            true => "Open Food Facts has no nutrition facts for this product.",
+            false => "Open Food Facts doesn't have this product.",
+        });
+    }
+    Ok(found)
+}
+
+fn online_error(error: anyhow::Error) -> anyhow::Error {
+    if error.is::<food_facts::Limited>() {
+        return error;
+    }
+    anyhow!("Couldn't reach Open Food Facts. Check your connection.")
+}
+
+/// What `log` added to the diary.
+struct Logged<'a> {
+    entry: i64,
+    food: (i64, &'a str),
+    amount: (f64, Option<&'a str>, f64),
+    per_serving: bool,
+    macros: search::RowMacros,
+    others: &'a [search::SearchResult],
+}
+
+fn report_logged(logged: &Logged, date: NaiveDate, meal_name: &str, json: bool) -> Result<()> {
+    let Logged {
+        entry: entry_id,
+        food: (food_id, description),
+        amount: (qty, serving_desc, gram_weight),
+        per_serving,
+        macros,
+        others,
+    } = logged;
+    let (qty, gram_weight) = (*qty, *gram_weight);
     let scale = gram_weight / 100.0;
 
     if json {
@@ -1222,21 +1847,27 @@ fn cmd_log(
             "date": date.to_string(),
             "meal": meal_name,
             "serving_qty": r2(qty),
-            "gram_weight": r1(gram_weight),
+            "serving_unit": serving_desc,
+            "gram_weight": (!per_serving).then(|| r1(gram_weight)),
             "calories": macros.kcal.map(|v| r1(v * scale)),
             "protein": macros.protein.map(|v| r2(v * scale)),
             "carbs": macros.carbs.map(|v| r2(v * scale)),
             "fat": macros.fat.map(|v| r2(v * scale)),
+            "other_matches": others.iter().map(|other| serde_json::json!({
+                "food_id": other.food_id,
+                "food_name": other.description,
+            })).collect::<Vec<_>>(),
         });
         print_json(out)?;
     } else {
-        println!(
-            "Logged: {} ({}g) → {} on {}",
-            description,
-            nutrition::format_grams(gram_weight),
-            meal_name,
-            date
-        );
+        let weight = format!("{}g", nutrition::format_grams(gram_weight));
+        let serving = ui::diary::format_serving_label(qty, *serving_desc, gram_weight);
+        let amount = if serving == weight || *per_serving {
+            serving
+        } else {
+            format!("{serving}, {weight}")
+        };
+        println!("Logged: {description} ({amount}) → {meal_name} on {date}");
         println!(
             "  {} kcal  {}g P  {}g C  {}g F",
             food::display_value(macros.kcal.map(|v| v * scale), 0),
@@ -1244,41 +1875,148 @@ fn cmd_log(
             food::display_value(macros.carbs.map(|v| v * scale), 1),
             food::display_value(macros.fat.map(|v| v * scale), 1),
         );
+        // As many as fit in 80 columns, the best one first.
+        let mut line = String::from("  Other matches: ");
+        for (i, other) in others.iter().enumerate() {
+            let name = ui::truncate_str(&other.description, 39);
+            let gap = if i > 0 { " · " } else { "" };
+            let next = format!("{line}{gap}#{} {name}", other.food_id);
+            if i > 0 && next.width() > 80 {
+                break;
+            }
+            line = next;
+        }
+        if !others.is_empty() {
+            println!("{line}");
+        }
     }
     Ok(())
 }
 
-fn cmd_search(db: &Database, food: &str, limit: usize, json: bool) -> Result<()> {
+/// Packaged foods for a name, without those the diary's own search lists. What
+/// was found online comes first, and its number is returned with them.
+fn packaged_foods(
+    db: &Database,
+    food: &str,
+    online: bool,
+    json: bool,
+) -> Result<(usize, Vec<Packaged>)> {
+    let mut found = match online {
+        true => food_facts::search(food).map_err(online_error)?,
+        false => Vec::new(),
+    };
+    let asked = found.len();
+    if let Some(library) = Library::beside(db, false) {
+        let region = packaged::local_region();
+        let mut names = library.search(food, region.as_deref())?;
+        if names.preparing {
+            if !json {
+                eprintln!("Preparing packaged foods for search...");
+            }
+            names = library.search_now(food, region.as_deref())?;
+        }
+        found.extend(names.foods);
+    }
+    let codes: Vec<&str> = found.iter().map(|item| item.gtin.as_str()).collect();
+    let mut listed: HashSet<String> = db.held_barcodes(&codes)?.into_iter().collect();
+    let library = found.split_off(asked);
+    found.retain(|item| listed.insert(item.gtin.clone()));
+    let asked = found.len();
+    let library = library.into_iter();
+    found.extend(library.filter(|item| listed.insert(item.gtin.clone())));
+    Ok((asked, found))
+}
+
+fn print_packaged(items: &[Packaged], width: usize) -> Result<()> {
+    for item in items {
+        let brand = match item.food.brand.is_empty() {
+            true => String::new(),
+            false => format!(" [{}]", item.food.brand),
+        };
+        let (portion, grams) = item.portion();
+        let weight = format!("{grams}g");
+        let label = match portion.as_str() {
+            "serving" => format!("serving, {weight}"),
+            "100 g" => weight,
+            _ => portion,
+        };
+        let (gtin, name) = (&item.gtin, &item.food.name);
+        println!("  {gtin:<width$} {name}{brand}  (default {label})");
+    }
+    Ok(())
+}
+
+fn cmd_search(db: &Database, food: &str, limit: usize, online: bool, json: bool) -> Result<()> {
+    if online {
+        ensure!(
+            nutriterm::normalize_barcode(food).is_some() || food_facts::searchable(food).is_some(),
+            "--online needs a barcode or two letters or more."
+        );
+    }
     let candidates = db.search_foods(food, limit.max(50));
     let search_engine = search::FoodSearch::from_db(db);
     let results = search_engine.rank(food, candidates, limit);
     let ids: Vec<_> = results.iter().map(|r| r.food_id).collect();
     let details = db.search_details(&ids)?;
+    let (from_online, mut packaged) = if nutriterm::normalize_barcode(food).is_none() {
+        packaged_foods(db, food, online, json)?
+    } else if results.is_empty() {
+        let (found, online) = packaged_labels(db, food, online)?;
+        (if online { found.len() } else { 0 }, found)
+    } else {
+        (0, Vec::new())
+    };
+    packaged.truncate(limit);
+    let from_online = from_online.min(limit);
 
     if json {
         let rows: Vec<serde_json::Value> = results
             .iter()
             .zip(details)
             .map(|(r, details)| {
+                let calories = details.calories_per_100g.map(r1);
                 serde_json::json!({
                     "food_id": r.food_id,
                     "description": r.description,
                     "brand": r.brand,
                     "source": details.source,
-                    "calories_per_100g": details.calories_per_100g.map(r1),
-                    "default_portion_g": details.default_portion_g.map(r1),
+                    "gtin": details.gtin,
+                    "calories_per_100g": calories.filter(|_| !details.per_serving),
+                    "calories_per_serving": calories.filter(|_| details.per_serving),
+                    "default_portion_g": details.default_portion_g
+                        .filter(|_| !details.per_serving)
+                        .map(r1),
                     "default_portion_label": details.default_portion_label,
+                })
+            })
+            .collect();
+        let packaged: Vec<serde_json::Value> = packaged
+            .iter()
+            .enumerate()
+            .map(|(i, item)| {
+                let (portion, grams) = item.portion();
+                let macros = item.macros();
+                serde_json::json!({
+                    "gtin": item.gtin,
+                    "description": item.food.name,
+                    "brand": item.food.brand,
+                    "source": "off",
+                    "online": i < from_online,
+                    "calories_per_100g": macros.kcal.map(r1),
+                    "default_portion_g": r1(grams),
+                    "default_portion_label": portion,
                 })
             })
             .collect();
         print_json(serde_json::json!({
             "query": food,
             "results": rows,
+            "packaged": packaged,
         }))?;
         return Ok(());
     }
 
-    if results.is_empty() {
+    if results.is_empty() && packaged.is_empty() {
         println!(
             "No foods found matching '{food}'. {}",
             missing_food_hint(db)
@@ -1286,13 +2024,21 @@ fn cmd_search(db: &Database, food: &str, limit: usize, json: bool) -> Result<()>
         return Ok(());
     }
 
+    let count = results.len() + packaged.len();
     println!(
-        "Top {} result{} for \"{}\":",
-        results.len(),
-        if results.len() == 1 { "" } else { "s" },
-        food
+        "Top {count} result{} for \"{food}\":",
+        if count == 1 { "" } else { "s" },
     );
-    for (r, detail) in results.iter().zip(details) {
+    // Barcodes are longer than the numbers of the diary's own foods.
+    let width = if packaged.is_empty() { 11 } else { 14 };
+    // In the same order as the terminal shows them.
+    let names = results.iter().map(|r| (r.food_id, r.description.as_str()));
+    let lead = packaged::lead(food, names);
+    print_packaged(&packaged[..from_online], width)?;
+    for (i, (r, detail)) in results.iter().zip(details).enumerate() {
+        if i == lead {
+            print_packaged(&packaged[from_online..], width)?;
+        }
         let brand = r
             .brand
             .as_deref()
@@ -1301,16 +2047,26 @@ fn cmd_search(db: &Database, food: &str, limit: usize, json: bool) -> Result<()>
         let grams = detail.default_portion_g.unwrap_or(100.0);
         let weight = format!("{grams}g");
         let label = match detail.default_portion_label {
+            Some(label) if detail.per_serving => label,
             Some(label) if !label.is_empty() && label != weight => format!("{label}, {weight}"),
             _ => weight,
         };
-        println!(
-            "  #{:<10} {}{}  (default {label})",
-            r.food_id, r.description, brand
-        );
+        let id = format!("#{}", r.food_id);
+        println!("  {id:<width$} {}{brand}  (default {label})", r.description);
+    }
+    if lead >= results.len() {
+        print_packaged(&packaged[from_online..], width)?;
     }
     println!();
-    println!("Choose a food and weight with: nutriterm log --id <number> --grams <weight>");
+    if !results.is_empty() {
+        println!("Choose a food and weight with: nutriterm log --id <number> --grams <weight>");
+    }
+    if !packaged.is_empty() {
+        let online = if from_online > 0 { " --online" } else { "" };
+        println!(
+            "Packaged foods (Open Food Facts): nutriterm log <barcode>{online} --grams <weight>"
+        );
+    }
     Ok(())
 }
 
@@ -1318,7 +2074,7 @@ fn cmd_list(db: &Database, date: Option<&str>, json: bool) -> Result<()> {
     let date = parse_date_or_today(date)?;
 
     let entries = db.get_diary_entries(date)?;
-    let activities = db.daily_activities(date);
+    let activities = db.activities_on(date)?;
 
     if json {
         let entry_rows: Vec<serde_json::Value> = entries
@@ -1331,7 +2087,7 @@ fn cmd_list(db: &Database, date: Option<&str>, json: bool) -> Result<()> {
                     "food_name": e.food_name,
                     "serving_qty": r2(e.serving_qty),
                     "serving_unit": e.serving_unit,
-                    "gram_weight": r1(e.gram_weight),
+                    "gram_weight": e.grams().map(r1),
                     "calories": e.calories.map(r1),
                     "protein": e.protein.map(r2),
                     "carbs": e.carbs.map(r2),
@@ -1378,11 +2134,11 @@ fn cmd_list(db: &Database, date: Option<&str>, json: bool) -> Result<()> {
         for e in &entries {
             let name = ui::truncate_str(&e.food_name, 39);
             println!(
-                "  {:<8} {:<11} {:<40} {:>6.0} {:>6}",
+                "  {:<8} {:<11} {:<40} {:>6} {:>6}",
                 e.id,
                 e.meal,
                 name,
-                e.gram_weight,
+                e.grams().map_or("-".into(), |g| format!("{g:.0}")),
                 food::display_value(e.calories, 0)
             );
         }
@@ -1410,21 +2166,32 @@ fn cmd_list(db: &Database, date: Option<&str>, json: bool) -> Result<()> {
     Ok(())
 }
 
+fn activity_with_id(db: &Database, id: i64) -> Result<db::ActivityEntry> {
+    db.activity(id)?
+        .ok_or_else(|| anyhow!("Activity #{id} not found."))
+}
+
 fn cmd_delete(db: &Database, id: i64, activity: bool, json: bool) -> Result<()> {
-    if activity {
+    // Name what goes, since the CLI can't bring it back.
+    let tx = db.write_transaction()?;
+    let (what, kind, field, name, date) = if activity {
+        let seen = activity_with_id(db, id)?;
         db.delete_activity(id)?;
+        ("activity", "activity", "name", seen.name, seen.date)
     } else {
+        let seen = db.diary_entry(id)?;
         db.delete_diary_entry(id)?;
-    }
+        let name = seen.food_name;
+        ("entry", "diary_entry", "food_name", name, seen.date)
+    };
+    tx.commit()?;
     if json {
         print_json(serde_json::json!({
             "schema_version": SCHEMA_VERSION,
-            "ok": true, "id": id, "kind": if activity { "activity" } else { "diary_entry" },
+            "ok": true, "id": id, "kind": kind, field: name, "date": date.to_string(),
         }))?;
-    } else if activity {
-        println!("Deleted activity #{}.", id);
     } else {
-        println!("Deleted entry #{}.", id);
+        println!("Deleted {what} #{id}: {name} on {date}.");
     }
     Ok(())
 }
@@ -1440,12 +2207,22 @@ fn cmd_edit(
         return Err(anyhow!("Nothing to change. Pass --qty and/or --grams."));
     }
 
+    let tx = db.write_transaction()?;
     let entry = db.diary_entry(id)?;
+    if entry.per_serving && grams.is_some() {
+        bail!(NO_LABEL_WEIGHT);
+    }
+    // The desktop keeps 40 g as a count of 40, and the terminal as 0.4.
+    let counted = matches!(entry.serving_unit.as_deref(), None | Some("100 g" | "100g"));
+    if grams.is_none() && !counted && entry.by_weight() {
+        bail!("Entry #{id} was logged by weight. Use --grams with the new total.");
+    }
 
     // Explicit grams are the total weight, even when a count is given.
     // Otherwise scale the actual saved serving, including custom portions.
     let new_qty = qty.unwrap_or(1.0);
-    let new_grams = grams.unwrap_or_else(|| entry.gram_weight / entry.serving_qty * new_qty);
+    let new_grams = grams.unwrap_or(entry.gram_weight / entry.serving_qty * new_qty);
+    numbers::GRAMS.check(new_grams)?;
     let unit = entry
         .serving_unit
         .as_deref()
@@ -1457,19 +2234,28 @@ fn cmd_edit(
                     .is_none_or(|n| n.trim().parse::<f64>().is_err())
         });
     db.set_serving(id, new_qty, new_grams, unit)?;
+    tx.commit()?;
     if json {
         let out = serde_json::json!({
             "schema_version": SCHEMA_VERSION,
             "ok": true,
             "id": id,
             "serving_qty": r2(new_qty),
-            "gram_weight": r1(new_grams),
+            "gram_weight": entry.grams().map(|_| r1(new_grams)),
             "previous": {
                 "serving_qty": r2(entry.serving_qty),
-                "gram_weight": r1(entry.gram_weight),
+                "gram_weight": entry.grams().map(r1),
             }
         });
         print_json(out)?;
+    } else if entry.per_serving {
+        let serving =
+            |qty| ui::diary::format_serving_label(qty, entry.serving_unit.as_deref(), new_grams);
+        println!(
+            "Updated entry #{id}: {} (was {})",
+            serving(new_qty),
+            serving(entry.serving_qty)
+        );
     } else {
         println!(
             "Updated entry #{}: {} × {:.1}g (was {} × {:.1}g)",
@@ -1480,11 +2266,13 @@ fn cmd_edit(
 }
 
 fn cmd_move(db: &Database, id: i64, new_meal: &str, json: bool) -> Result<()> {
+    let tx = db.write_transaction()?;
     let entry = db.diary_entry(id)?;
     let meal = canonical_meal_name(db, entry.date, new_meal)?;
     let old_meal = entry.meal.clone();
 
     db.move_diary_entry(id, &meal)?;
+    tx.commit()?;
     if json {
         let out = serde_json::json!({
             "schema_version": SCHEMA_VERSION,
@@ -1534,6 +2322,7 @@ fn cmd_duplicate(db: &Database, id: i64, json: bool) -> Result<()> {
 fn cmd_reorder(db: &Database, id: i64, dir: ReorderDir, json: bool) -> Result<()> {
     // Find the entry + its same-meal siblings on the same date so we
     // can pick a neighbor to swap sort_order with.
+    let tx = db.write_transaction()?;
     let entry = db.diary_entry(id)?;
 
     let mut siblings: Vec<_> = db
@@ -1564,6 +2353,7 @@ fn cmd_reorder(db: &Database, id: i64, dir: ReorderDir, json: bool) -> Result<()
     };
     let neighbor = &siblings[swap_idx];
     db.swap_diary_sort_order(entry.id, neighbor.id)?;
+    tx.commit()?;
 
     if json {
         let out = serde_json::json!({
@@ -1591,6 +2381,16 @@ fn cmd_reorder(db: &Database, id: i64, dir: ReorderDir, json: bool) -> Result<()
 // Metric handlers
 // ─────────────────────────────────────────────────────────────────────
 
+/// The note kept with the day's measurement, which stays when a later
+/// reading comes without one.
+fn measurement_note(db: &Database, table: &'static str, date: NaiveDate) -> Result<Option<String>> {
+    Ok(db.conn().query_row(
+        &format!("SELECT note FROM {table} WHERE date = ?1"),
+        [date.to_string()],
+        |row| row.get(0),
+    )?)
+}
+
 fn cmd_weight(
     db: &Database,
     value: f64,
@@ -1598,11 +2398,11 @@ fn cmd_weight(
     note: Option<&str>,
     json: bool,
 ) -> Result<()> {
-    if value <= 0.0 {
-        return Err(anyhow!("Weight must be a positive number of kilograms."));
-    }
     let date = parse_date_or_today(date)?;
+    let tx = db.write_transaction()?;
     db.log_weight(date, value, note)?;
+    let note = measurement_note(db, "weight_log", date)?;
+    tx.commit()?;
     if json {
         print_json(serde_json::json!({
             "schema_version": SCHEMA_VERSION,
@@ -1621,11 +2421,15 @@ fn cmd_body_fat(
     note: Option<&str>,
     json: bool,
 ) -> Result<()> {
-    if !(value > 0.0 && value <= 100.0) {
-        return Err(anyhow!("Body fat must be a percentage between 0 and 100."));
-    }
+    ensure!(
+        value > 0.0 && numbers::BODY_FAT.contains(value),
+        "Body fat must be a percentage between 0 and 100."
+    );
     let date = parse_date_or_today(date)?;
+    let tx = db.write_transaction()?;
     db.log_body_fat(date, value, note)?;
+    let note = measurement_note(db, "body_fat_log", date)?;
+    tx.commit()?;
     if json {
         print_json(serde_json::json!({
             "schema_version": SCHEMA_VERSION,
@@ -1639,18 +2443,20 @@ fn cmd_body_fat(
 
 fn cmd_water(
     db: &Database,
-    amount_ml: i32,
+    amount_ml: i64,
     date: Option<&str>,
     undo: bool,
     json: bool,
 ) -> Result<()> {
     let date = parse_date_or_today(date)?;
+    let tx = db.write_transaction()?;
 
     if undo {
         let removed = db
             .undo_last_water(date)?
             .ok_or_else(|| anyhow!("No water entry to undo on {}.", date))?;
-        let total = db.daily_water(date);
+        let total = db.water_on(date)?;
+        tx.commit()?;
         if json {
             print_json(serde_json::json!({
                 "schema_version": SCHEMA_VERSION,
@@ -1670,8 +2476,13 @@ fn cmd_water(
             "Water amount must be positive (ml). Pass --undo to reverse the last entry."
         ));
     }
-    db.log_water(date, amount_ml)?;
-    let total = db.daily_water(date);
+    let logged = db.water_on(date)?;
+    let total = logged.saturating_add(amount_ml);
+    numbers::WATER_DAY_ML
+        .check(total as f64)
+        .map_err(|limit| anyhow!("{limit} Already logged: {logged}ml."))?;
+    db.log_water(date, i32::try_from(amount_ml)?)?;
+    tx.commit()?;
     if json {
         print_json(serde_json::json!({
             "schema_version": SCHEMA_VERSION,
@@ -1687,9 +2498,10 @@ fn cmd_water(
 }
 
 fn cmd_sleep(db: &Database, hours: f64, date: Option<&str>, json: bool) -> Result<()> {
-    if !(0.0..=24.0).contains(&hours) {
-        return Err(anyhow!("Sleep hours must be between 0 and 24."));
-    }
+    ensure!(
+        numbers::SLEEP_HOURS.contains(hours),
+        "Sleep hours must be between 0 and 24."
+    );
     let date = parse_date_or_today(date)?;
     db.log_sleep(date, hours)?;
     if json {
@@ -1723,16 +2535,14 @@ fn cmd_note(db: &Database, text: &str, date: Option<&str>, json: bool) -> Result
 fn cmd_activity(
     db: &Database,
     name: &str,
-    kcal: i32,
+    kcal: i64,
     date: Option<&str>,
     included: bool,
     json: bool,
 ) -> Result<()> {
-    if kcal < 0 {
-        return Err(anyhow!("Activity kcal cannot be negative."));
-    }
+    numbers::ACTIVITY_KCAL.check(kcal as f64)?;
     let date = parse_date_or_today(date)?;
-    let id = db.add_activity(date, name, kcal, included)?;
+    let id = db.add_activity(date, name, i32::try_from(kcal)?, included)?;
     if json {
         print_json(serde_json::json!({
             "schema_version": SCHEMA_VERSION,
@@ -1817,12 +2627,12 @@ fn cmd_summary(
             report.amount(id)
         }
     };
-    let water = db.daily_water(date);
-    let sleep = db.get_sleep(date);
-    let weight = db.get_weight(date);
+    let water = db.water_on(date)?;
+    let sleep = db.sleep_on(date)?;
+    let weight = db.weight_on(date)?;
     let entries = db.get_diary_entries(date)?;
-    let activities = db.daily_activities(date);
-    let note = db.get_note(date);
+    let activities = db.activities_on(date)?;
+    let note = db.note_on(date)?;
 
     if json {
         let out = serde_json::json!({
@@ -1852,7 +2662,7 @@ fn cmd_summary(
                 "meal": e.meal,
                 "food_id": e.food_id,
                 "food_name": e.food_name,
-                "gram_weight": r1(e.gram_weight),
+                "gram_weight": e.grams().map(r1),
                 "calories": e.calories.map(r1),
                 "protein": e.protein.map(r2),
                 "carbs": e.carbs.map(r2),
@@ -1900,11 +2710,12 @@ fn cmd_summary(
     if !entries.is_empty() {
         println!("\n  Entries:");
         for e in &entries {
+            let unit = e.serving_unit.as_deref().filter(|_| e.per_serving);
             println!(
-                "    [{}] {} ({}g) — {} kcal",
+                "    [{}] {} ({}) — {} kcal",
                 e.meal,
                 e.food_name,
-                nutrition::format_grams(e.gram_weight),
+                ui::diary::format_serving_label(e.serving_qty, unit, e.gram_weight),
                 food::display_value(e.calories, 0)
             );
         }
@@ -1935,13 +2746,11 @@ fn cmd_export(
     let today = chrono::Local::now().date_naive();
     let from_date = match from {
         None => today - chrono::Duration::days(30),
-        Some(s) => NaiveDate::parse_from_str(s, "%Y-%m-%d")
-            .with_context(|| format!("invalid --from date '{}'", s))?,
+        Some(s) => parse_date(s, "--from date")?,
     };
     let to_date = match to {
         None => today,
-        Some(s) => NaiveDate::parse_from_str(s, "%Y-%m-%d")
-            .with_context(|| format!("invalid --to date '{}'", s))?,
+        Some(s) => parse_date(s, "--to date")?,
     };
 
     if from_date > to_date {
@@ -1952,34 +2761,22 @@ fn cmd_export(
         ));
     }
 
-    let mut all_entries: Vec<(chrono::NaiveDate, crate::food::DiaryEntry)> = Vec::new();
-    let mut date = from_date;
-    while date <= to_date {
-        let entries = db.get_diary_entries(date)?;
-        for e in entries {
-            all_entries.push((date, e));
-        }
-        date = match date.succ_opt() {
-            Some(d) => d,
-            None => break,
-        };
-    }
-
+    let entries = db.diary_entries_between(from_date, to_date)?;
     if json {
-        let rows: Vec<serde_json::Value> = all_entries
+        let rows: Vec<serde_json::Value> = entries
             .iter()
-            .map(|(d, e)| {
+            .map(|e| {
                 serde_json::json!({
-                    "date": d.to_string(),
+                    "date": e.date.to_string(),
                     "id": e.id,
                     "meal": e.meal,
                     "food_id": e.food_id,
                     "food": e.food_name,
-                    "grams": r1(e.gram_weight),
-                    "calories": e.calories.map(r1),
-                    "protein": e.protein.map(r2),
-                    "carbs": e.carbs.map(r2),
-                    "fat": e.fat.map(r2),
+                    "grams": e.grams(),
+                    "calories": e.calories,
+                    "protein": e.protein,
+                    "carbs": e.carbs,
+                    "fat": e.fat,
                 })
             })
             .collect();
@@ -1991,23 +2788,30 @@ fn cmd_export(
         });
         print_json(out)?;
     } else {
-        let mut writer = csv::Writer::from_writer(io::stdout().lock());
-        writer.write_record("date,meal,food,grams,calories,protein,carbs,fat".split(','))?;
-        for (d, e) in &all_entries {
-            writer.write_record([
-                &d.to_string(),
-                &e.meal,
-                &e.food_name,
-                &e.gram_weight.to_string(),
-                &food::csv_value(e.calories, 1),
-                &food::csv_value(e.protein, 1),
-                &food::csv_value(e.carbs, 1),
-                &food::csv_value(e.fat, 1),
-            ])?;
-        }
-        writer.flush()?;
+        written(io::stdout().write_all(&csv_text(&entries)?))?;
     }
     Ok(())
+}
+
+fn csv_text(entries: &[food::DiaryEntry]) -> Result<Vec<u8>> {
+    let mut text = Vec::new();
+    let mut writer = csv::Writer::from_writer(&mut text);
+    writer.write_record("date,meal,food,grams,calories,protein,carbs,fat".split(','))?;
+    for e in entries {
+        writer.write_record([
+            &e.date.to_string(),
+            &food::csv_text(&e.meal).into_owned(),
+            &food::csv_text(&e.food_name).into_owned(),
+            &e.grams().map(|g| g.to_string()).unwrap_or_default(),
+            &food::csv_value(e.calories, 1),
+            &food::csv_value(e.protein, 1),
+            &food::csv_value(e.carbs, 1),
+            &food::csv_value(e.fat, 1),
+        ])?;
+    }
+    writer.flush()?;
+    drop(writer);
+    Ok(text)
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -2030,17 +2834,37 @@ fn report_dsld(report: import::dsld::ImportReport, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn cmd_import(config: &Config, path: &std::path::Path, source: &str, json: bool) -> Result<()> {
+/// The result of every other source. In text the importers have said it.
+fn report_catalog(source: &str, already_installed: bool, json: bool) -> Result<()> {
+    if json {
+        return print_json(serde_json::json!({
+            "ok": true, "source": source, "already_installed": already_installed,
+        }));
+    }
+    if already_installed {
+        let name = match source {
+            "fndds" => "USDA FNDDS",
+            "off" => "Open Food Facts",
+            _ => "SR Legacy",
+        };
+        println!("{name} is already installed.");
+    }
+    Ok(())
+}
+
+fn cmd_import(config: &Config, path: &Path, source: &str, json: bool) -> Result<()> {
     let db = Database::open(config.data_dir.as_ref())?;
-    if matches!(source, "branded" | "fndds" | "off" | "dsld") && path.exists() {
-        import::ensure_bundled(db.conn(), true)?;
+    if source == "sr-legacy" && db.has_source("sr_legacy") {
+        return report_catalog(source, true, json);
+    }
+    if matches!(source, "sr-legacy" | "branded" | "fndds" | "off" | "dsld") {
+        ensure!(path.exists(), "Not found: {}", path.display());
+        if source != "sr-legacy" {
+            import::ensure_bundled(db.conn(), true)?;
+        }
     }
     match source {
         "sr-legacy" => {
-            if db.has_source("sr_legacy") {
-                eprintln!("SR Legacy is already installed.");
-                return Ok(());
-            }
             if path.extension().map(|e| e == "zip").unwrap_or(false) {
                 let file = std::fs::File::open(path)?;
                 import::sr_legacy::import_from_zip(db.conn(), file)?;
@@ -2065,39 +2889,68 @@ fn cmd_import(config: &Config, path: &std::path::Path, source: &str, json: bool)
             }
         }
         "off" => import::off::import_from_file(db.conn(), path)?,
-        "dsld" => report_dsld(import::dsld::import_from_cache(db.conn(), path)?, json)?,
+        "dsld" => return report_dsld(import::dsld::import_from_file(db.conn(), path)?, json),
         other => bail!(
             "Unknown source: {}. Available: sr-legacy, branded, fndds, off, dsld",
             other
         ),
     }
-    Ok(())
+    report_catalog(source, false, json)
 }
 
 fn cmd_download(config: &Config, source: &str, json: bool) -> Result<()> {
     let db = Database::open(config.data_dir.as_ref())?;
-    if matches!(source, "branded" | "fndds" | "dsld" | "supplements") {
+    if matches!(
+        source,
+        "sr-legacy" | "branded" | "fndds" | "dsld" | "supplements"
+    ) {
         import::ensure_bundled(db.conn(), true)?;
     }
     match source {
+        "sr-legacy" if db.has_source("sr_legacy") => return report_catalog(source, true, json),
         "sr-legacy" => import::sr_legacy::download_and_import(db.conn())?,
         "branded" => import::branded::download_and_import(db.conn())?,
+        "fndds" if import::fndds::is_installed(db.conn())? => {
+            return report_catalog(source, true, json)
+        }
         "fndds" => import::fndds::download_and_import(db.conn())?,
         "off" => {
-            eprintln!("Open Food Facts is too large for direct download (~9 GB).");
-            eprintln!("Please download manually from:");
-            eprintln!(
-                "  https://static.openfoodfacts.org/data/en.openfoodfacts.org.products.csv.gz"
-            );
-            eprintln!("Then import with:");
-            eprintln!("  nutriterm import --source off <path-to-csv>");
+            let library = Library::beside(&db, true).context("No diary folder")?;
+            if library.installed()? {
+                return report_catalog(source, true, json);
+            }
+            download_library(&library, json)?;
         }
-        "dsld" => report_dsld(import::dsld::download_and_import(db.conn())?, json)?,
+        "dsld" => return report_dsld(import::dsld::download_and_import(db.conn())?, json),
         "supplements" => import::supplements::import_builtin(db.conn())?,
         other => bail!(
             "Unknown source: {}. Available: sr-legacy, branded, fndds, supplements, off, dsld",
             other
         ),
+    }
+    report_catalog(source, false, json)
+}
+
+fn download_library(library: &Library, json: bool) -> Result<()> {
+    const MB: u64 = 1_000_000;
+    let size = barcode_library::SIZE / MB;
+    let live = !json && io::stderr().is_terminal();
+    if !json {
+        eprintln!("Downloading packaged foods from Open Food Facts ({size} MB)...");
+    }
+    let mut shown = 0;
+    let done = library.download(|bytes| {
+        if live && bytes / MB != shown {
+            shown = bytes / MB;
+            let _ = write!(io::stderr(), "\r  {shown} of {size} MB");
+        }
+    });
+    if shown > 0 {
+        eprintln!();
+    }
+    done.context("Failed to download Open Food Facts. Try again.")?;
+    if !json {
+        eprintln!("Packaged foods are ready.");
     }
     Ok(())
 }
@@ -2105,7 +2958,10 @@ fn cmd_download(config: &Config, source: &str, json: bool) -> Result<()> {
 fn cmd_sources(config: &Config, json: bool) -> Result<()> {
     let db = Database::open(config.data_dir.as_ref())?;
     import::ensure_bundled(db.conn(), json)?;
-    let sources = db.list_sources()?;
+    let mut sources = db.list_sources()?;
+    let library = Library::listed(&db);
+    let packaged = library.is_some();
+    sources.extend(library);
 
     if json {
         let rows: Vec<serde_json::Value> = sources
@@ -2151,11 +3007,7 @@ fn cmd_sources(config: &Config, json: bool) -> Result<()> {
             "nutriterm download branded",
         ),
         ("fndds", "USDA FNDDS (~5.5K)", "nutriterm download fndds"),
-        (
-            "off",
-            "Open Food Facts (~4M)",
-            "download CSV then: nutriterm import -s off <file>",
-        ),
+        ("off", "Open Food Facts (~520K)", "nutriterm download off"),
         (
             "supplements",
             "Built-in Supplements (~200)",
@@ -2163,72 +3015,39 @@ fn cmd_sources(config: &Config, json: bool) -> Result<()> {
         ),
         (
             "dsld",
-            "NIH DSLD Supplements (~214K)",
+            "NIH DSLD Supplements (~64K)",
             "nutriterm download dsld",
         ),
     ];
     for (code, name, cmd) in &available {
         let db_code = code.replace("-", "_");
-        if !imported.contains(&db_code) {
+        let here = imported.contains(&db_code) || packaged && *code == "off";
+        if !here {
             println!("  {:<12} {:<30} {}", code, name, cmd);
         }
     }
     Ok(())
 }
 
-/// Bulk-import a Cronometer or MyFitnessPal export. The directory
-/// contains the source's CSV files (Cronometer's 7 or MFP's 3); the
-/// source is auto-detected from filenames unless `source` overrides.
+/// Import the same CSV folders supported by desktop.
 fn cmd_import_user_data(
     db: &mut Database,
-    path: &PathBuf,
+    path: &std::path::Path,
     source: Option<&str>,
     mode: &str,
+    weight_unit: Option<&str>,
     dry_run: bool,
     json: bool,
 ) -> Result<()> {
-    use import_csv::{
-        detect_source, parse_import, persist::run_import, persist::ImportMode, ImportSource,
-    };
+    use import_csv::{parse_import, persist::run_import, persist::ImportMode, ImportSource};
 
-    let mut files = std::collections::HashMap::new();
-    for entry in
-        std::fs::read_dir(path).with_context(|| format!("read import dir {}", path.display()))?
-    {
-        let entry = entry?;
-        let p = entry.path();
-        if !p
-            .extension()
-            .and_then(|s| s.to_str())
-            .is_some_and(|s| s.eq_ignore_ascii_case("csv"))
-        {
-            continue;
-        }
-        let name = p.file_name().unwrap().to_string_lossy().to_string();
-        files.insert(name, std::fs::read_to_string(&p)?);
-    }
-    if files.is_empty() {
-        return Err(anyhow!("No .csv files in {}", path.display()));
-    }
-
-    let resolved_source = match source {
-        Some("cronometer") => ImportSource::Cronometer,
-        Some("mfp") => ImportSource::Mfp,
-        Some("loseit") => ImportSource::Loseit,
-        Some(other) => {
-            return Err(anyhow!(
-                "Unknown source '{}' (expected 'cronometer', 'mfp', or 'loseit')",
-                other
-            ))
-        }
-        None => {
-            let names: Vec<String> = files.keys().cloned().collect();
-            detect_source(&names).ok_or_else(|| {
-                anyhow!(
-                    "Could not detect a supported CSV export. Check filenames or specify --source cronometer, mfp or loseit."
-                )
-            })?
-        }
+    let files = import_csv::read_folder(path)?;
+    let resolved_source: ImportSource = match source {
+        Some(name) => serde_json::from_value(serde_json::json!(name.to_ascii_lowercase()))
+            .with_context(|| format!("Unknown source '{name}'. See nutriterm import-data --help."))?,
+        None => import_csv::detect_export(&files).context(
+            "Could not detect a single CSV source. Use a separate folder per export or --source csv for a custom spreadsheet."
+        )?,
     };
 
     let resolved_mode = match mode {
@@ -2243,7 +3062,11 @@ fn cmd_import_user_data(
         }
     };
 
-    let parsed = parse_import(resolved_source, files);
+    let mut parsed = parse_import(resolved_source, files);
+    match weight_unit {
+        Some(unit) => parsed.read_weights(unit == "kg"),
+        None => import_csv::persist::expect_weight_unit(db, &mut parsed)?,
+    }
     if parsed.files_processed.is_empty()
         && parsed.errors.is_empty()
         && parsed.files_skipped.iter().all(|s| s.is_expected())
@@ -2256,12 +3079,15 @@ fn cmd_import_user_data(
         let out = serde_json::json!({
             "schema_version": SCHEMA_VERSION,
             "batch_id": (!dry_run).then_some(result.batch_id),
+            "source": resolved_source,
             "dry_run": dry_run,
             "counts": result.counts,
             "parsed": result.parsed,
             "replaced": result.replaced,
+            "kept": result.kept,
             "legacy_batches": result.legacy,
             "differing_skipped": result.differing_skipped,
+            "weight_unit": parsed.weights_read().map(|(unit, _)| unit),
             "unknown_headers": parsed.unknown_headers,
             "files_processed": parsed.files_processed,
             "files_skipped": parsed.files_skipped,
@@ -2280,53 +3106,61 @@ fn cmd_import_user_data(
             result.batch_id
         );
     }
-    let (p, w, r) = (&result.parsed, &result.counts, &result.replaced);
+    println!("Source: {resolved_source:?}");
     println!(
         "{:<20} {:>8} {:>8} {:>8} {:>8}",
         "Category", "Parsed", "Written", "Skipped", "Replaced"
     );
-    for (category, parsed, written, replaced) in [
-        (
-            "Custom foods",
-            p.custom_foods,
-            w.custom_foods,
-            r.custom_foods,
-        ),
-        (
-            "Diary entries",
-            p.diary_entries,
-            w.diary_entries,
-            r.diary_entries,
-        ),
-        ("Daily meals", p.daily_meals, w.daily_meals, r.daily_meals),
-        ("Weight entries", p.weight_log, w.weight_log, r.weight_log),
-        (
-            "Body fat entries",
-            p.body_fat_log,
-            w.body_fat_log,
-            r.body_fat_log,
-        ),
-        (
-            "Activities",
-            p.activity_entries,
-            w.activity_entries,
-            r.activity_entries,
-        ),
-        ("Daily notes", p.daily_notes, w.daily_notes, r.daily_notes),
-    ] {
+    type Count = fn(&import_csv::persist::PersistCounts) -> usize;
+    let categories: [(&str, Count); 7] = [
+        ("Custom foods", |c| c.custom_foods),
+        ("Diary entries", |c| c.diary_entries),
+        ("Daily meals", |c| c.daily_meals),
+        ("Weight entries", |c| c.weight_log),
+        ("Body fat entries", |c| c.body_fat_log),
+        ("Activities", |c| c.activity_entries),
+        ("Daily notes", |c| c.daily_notes),
+    ];
+    for (category, count) in categories {
+        let (parsed, written) = (count(&result.parsed), count(&result.counts));
+        let kept = match count(&result.kept) {
+            0 => String::new(),
+            1 => "  kept 1 corrected row".to_owned(),
+            rows => format!("  kept {rows} corrected rows"),
+        };
         println!(
-            "{category:<20} {parsed:>8} {written:>8} {:>8} {replaced:>8}",
-            parsed.saturating_sub(written)
+            "{category:<20} {parsed:>8} {written:>8} {:>8} {:>8}{kept}",
+            parsed.saturating_sub(written),
+            count(&result.replaced)
         );
+    }
+    if let Some((unit, text)) = parsed.weights_read() {
+        let other = if unit == "lb" { "kg" } else { "lb" };
+        println!("{text}. If that's wrong, use --weight-unit {other}.");
     }
     for h in &parsed.unknown_headers {
         println!("  ! {} — ignored columns: {}", h.file, h.headers.join(", "));
     }
-    for s in &parsed.files_skipped {
-        println!("  ! {} — {}", s.file, s.reason);
+    if !parsed.files_skipped.is_empty() {
+        let names: Vec<_> = parsed.files_skipped.iter().map(|s| &*s.file).collect();
+        let files = if names.len() == 1 { "file" } else { "files" };
+        println!("  ! {} {files} skipped: {}", names.len(), names.join(", "));
     }
     if result.differing_skipped > 0 {
-        println!("  ! {} previously imported entries differ. Skip mode keeps the saved values. Back up and preview --mode replace before changing them.", result.differing_skipped);
+        println!(
+            "  ! {} previously imported entries differ. Skip mode keeps the saved values.",
+            result.differing_skipped
+        );
+        if resolved_source != ImportSource::Csv {
+            println!(
+                "{}",
+                if result.synced {
+                    "Another computer imported them. Replace them there."
+                } else {
+                    "Back up and preview --mode replace before changing them."
+                }
+            );
+        }
     }
     for b in &result.legacy {
         println!("  ! Earlier batch {} — {} matched foods, {} with differing grams or nutrients, {} invalid dates.",b.id,b.matching_entries,b.differing_entries,b.malformed_dates);
@@ -2422,8 +3256,19 @@ fn cmd_food(db: &Database, id: i64, json: bool) -> Result<()> {
         .ok_or_else(|| anyhow!("Food id {} not found.", id))?;
     let nutrients = db.get_food_nutrients(id)?;
     let portions = db.get_food_portions(id)?;
+    let per_serving = food::per_serving(&portions);
 
     if json {
+        let amounts = nutrients.iter().map(|n| {
+            serde_json::json!({
+                "nutrient_id": n.nutrient_id,
+                "nutrient_name": n.nutrient_name,
+                "alias": crate::nutrition::nutrient_alias(n.nutrient_id),
+                "unit": n.unit,
+                "amount": r2(n.amount),
+            })
+        });
+        let amounts = Some(amounts.collect::<Vec<_>>());
         let out = serde_json::json!({
             "schema_version": SCHEMA_VERSION,
             "id": food.id,
@@ -2431,16 +3276,11 @@ fn cmd_food(db: &Database, id: i64, json: bool) -> Result<()> {
             "category": food.category,
             "is_custom": food.is_custom,
             "is_recipe": food.is_recipe,
-            "nutrients_per_100g": nutrients.iter().map(|n| serde_json::json!({
-                "nutrient_id": n.nutrient_id,
-                "nutrient_name": n.nutrient_name,
-                "alias": crate::nutrition::nutrient_alias(n.nutrient_id),
-                "unit": n.unit,
-                "amount": r2(n.amount),
-            })).collect::<Vec<_>>(),
+            "nutrients_per_100g": amounts.as_ref().filter(|_| !per_serving),
+            "nutrients_per_serving": amounts.as_ref().filter(|_| per_serving),
             "portions": portions.iter().map(|p| serde_json::json!({
                 "description": p.description,
-                "gram_weight": r1(p.gram_weight),
+                "gram_weight": (!per_serving).then(|| r1(p.gram_weight)),
             })).collect::<Vec<_>>(),
         });
         print_json(out)?;
@@ -2461,10 +3301,15 @@ fn cmd_food(db: &Database, id: i64, json: bool) -> Result<()> {
         println!("\n  Portions:");
         for p in &portions {
             let desc = p.description.as_deref().unwrap_or("-");
-            println!("    {:<20} {:.1}g", desc, p.gram_weight);
+            if per_serving {
+                println!("    {desc}");
+            } else {
+                println!("    {:<20} {:.1}g", desc, p.gram_weight);
+            }
         }
     }
-    println!("\n  Nutrients (per 100g):");
+    let basis = if per_serving { "serving" } else { "100g" };
+    println!("\n  Nutrients (per {basis}):");
     for n in &nutrients {
         println!("    {:<30} {:>10.2} {}", n.nutrient_name, n.amount, n.unit);
     }
@@ -2542,7 +3387,7 @@ fn cmd_activity_edit(
     db: &Database,
     id: i64,
     name: Option<&str>,
-    kcal: Option<i32>,
+    kcal: Option<i64>,
     included_override: Option<bool>,
     json: bool,
 ) -> Result<()> {
@@ -2552,23 +3397,20 @@ fn cmd_activity_edit(
         ));
     }
 
-    let (old_name, old_kcal, old_included): (String, i32, bool) = db
-        .conn()
-        .query_row(
-            "SELECT name, kcal, included FROM activity_entries WHERE id=?1 AND deleted_at IS NULL",
-            [id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .with_context(|| format!("Activity id {id} not found."))?;
-    let new_name = name.unwrap_or(&old_name).to_string();
-    let new_kcal = kcal.unwrap_or(old_kcal);
-    let new_included = included_override.unwrap_or(old_included);
-
-    if new_kcal < 0 {
-        return Err(anyhow!("--kcal cannot be negative."));
-    }
+    let tx = db.write_transaction()?;
+    let old = activity_with_id(db, id)?;
+    let new_name = name.unwrap_or(&old.name).to_string();
+    let new_kcal = match kcal {
+        Some(kcal) => {
+            numbers::ACTIVITY_KCAL.check(kcal as f64)?;
+            i32::try_from(kcal)?
+        }
+        None => old.kcal,
+    };
+    let new_included = included_override.unwrap_or(old.included);
 
     db.update_activity(id, &new_name, new_kcal, new_included)?;
+    tx.commit()?;
 
     if json {
         print_json(serde_json::json!({
@@ -2629,7 +3471,7 @@ fn cmd_template(db: &Database, action: TemplateAction, json: bool) -> Result<()>
                     .iter()
                     .map(|t| {
                         serde_json::json!({
-                            "id": t.id, "name": t.name,
+                            "id": t.id, "name": t.name, "kind": t.kind,
                             "is_default": t.is_default, "entries": t.entry_count,
                         })
                     })
@@ -2640,8 +3482,9 @@ fn cmd_template(db: &Database, action: TemplateAction, json: bool) -> Result<()>
             } else {
                 for t in &templates {
                     println!(
-                        "{:>3}  {:<24} {:>3} entr{}{}",
+                        "{:>3}  {:<4}  {:<24} {:>3} entr{}{}",
                         t.id,
+                        t.kind,
                         t.name,
                         t.entry_count,
                         if t.entry_count == 1 { "y" } else { "ies" },
@@ -2656,8 +3499,13 @@ fn cmd_template(db: &Database, action: TemplateAction, json: bool) -> Result<()>
             // Fail loudly on an unknown id rather than reporting a
             // cheerful "applied 0 entries" — a typo'd id is a mistake,
             // not an empty template.
-            if !db.list_day_templates()?.iter().any(|t| t.id == id) {
+            let Some(template) = db.list_day_templates()?.into_iter().find(|t| t.id == id) else {
                 bail!("no template with id {} (see `nutriterm template list`)", id);
+            };
+            if replace && template.kind != "day" {
+                bail!(
+                    "Meal templates only add entries. Omit --replace to keep the rest of the day."
+                );
             }
             let count = db.apply_day_template(id, day, replace)?;
             if json {
@@ -2725,6 +3573,9 @@ fn cmd_day(db: &Database, action: DayAction, json: bool) -> Result<()> {
                 .pred_opt()
                 .ok_or_else(|| anyhow!("No previous day"))?;
             let count = db.clone_day_report(source, target, replace).map_err(|e| {
+                if e.is::<rusqlite::Error>() {
+                    return e;
+                }
                 anyhow!("{e} Use --replace to overwrite the target or day copy to append.")
             })?;
             if json {
@@ -2740,8 +3591,7 @@ fn cmd_day(db: &Database, action: DayAction, json: bool) -> Result<()> {
             Ok(())
         }
         DayAction::CopyToToday { from } => {
-            let source = NaiveDate::parse_from_str(&from, "%Y-%m-%d")
-                .with_context(|| format!("invalid date '{}'", from))?;
+            let source = parse_date(&from, "date")?;
             let target = chrono::Local::now().date_naive();
             // CopyToToday is the overlay variant — append source onto
             // today without erasing what's already there. Use clone_day
@@ -2765,10 +3615,8 @@ fn cmd_day(db: &Database, action: DayAction, json: bool) -> Result<()> {
             Ok(())
         }
         DayAction::Copy { from, to } => {
-            let source = NaiveDate::parse_from_str(&from, "%Y-%m-%d")
-                .with_context(|| format!("invalid source date '{}'", from))?;
-            let target = NaiveDate::parse_from_str(&to, "%Y-%m-%d")
-                .with_context(|| format!("invalid target date '{}'", to))?;
+            let source = parse_date(&from, "source date")?;
+            let target = parse_date(&to, "target date")?;
             // Overlay semantics — see CopyToToday for rationale.
             let count = db.copy_day_report(source, target)?;
             if json {
@@ -2831,10 +3679,11 @@ fn cmd_meals(db: &Database, action: MealsAction, json: bool) -> Result<()> {
         }
         MealsAction::Add { name, date } => {
             let date = parse_date_or_today(date.as_deref())?;
-            let added = db.add_daily_meal(date, &name)?;
+            let name = name.trim();
+            let added = db.add_daily_meal(date, name)?;
             if json {
                 print_json(serde_json::json!({
-                    "ok": added, "date": date.to_string(), "name": name,
+                    "ok": true, "added": added, "date": date.to_string(), "name": name,
                 }))?;
             } else if added {
                 println!("Added meal \"{}\" on {}.", name, date);
@@ -2845,7 +3694,8 @@ fn cmd_meals(db: &Database, action: MealsAction, json: bool) -> Result<()> {
         }
         MealsAction::Rename { old, new, date } => {
             let date = parse_date_or_today(date.as_deref())?;
-            let renamed = db.rename_daily_meal(date, &old, &new)?;
+            let (old, new) = (old.trim(), new.trim());
+            let renamed = db.rename_daily_meal(date, old, new)?;
             if !renamed {
                 return Err(anyhow!("Meal \"{}\" not found on {}.", old, date));
             }
@@ -2877,16 +3727,19 @@ fn cmd_meals(db: &Database, action: MealsAction, json: bool) -> Result<()> {
             }
             Ok(())
         }
-        MealsAction::Reorder { order, date } => {
+        MealsAction::Reorder { order, meals, date } => {
             let date = parse_date_or_today(date.as_deref())?;
             let meals: Vec<String> = order
-                .split(',')
+                .iter()
+                .flat_map(|order| order.split(','))
+                .chain(meals.iter().map(String::as_str))
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .collect();
             if meals.is_empty() {
                 return Err(anyhow!("Order list must be non-empty."));
             }
+            let tx = db.write_transaction()?;
             let mut expected = db.get_daily_meals(date)?;
             let mut proposed = meals.clone();
             expected.sort();
@@ -2895,6 +3748,7 @@ fn cmd_meals(db: &Database, action: MealsAction, json: bool) -> Result<()> {
                 bail!("Include each of the day's meals exactly once. See `nutriterm meals list`.");
             }
             db.set_daily_meal_order(date, &meals)?;
+            tx.commit()?;
             if json {
                 print_json(serde_json::json!({
                     "ok": true, "date": date.to_string(), "order": meals,
@@ -2930,9 +3784,6 @@ fn cmd_recipe(db: &Database, action: RecipeAction, json: bool) -> Result<()> {
                     "At least one --ingredient FOOD_ID:GRAMS is required."
                 ));
             }
-            if servings <= 0.0 {
-                return Err(anyhow!("--servings must be positive."));
-            }
             let mut parsed: Vec<(i64, f64)> = Vec::with_capacity(ingredients.len());
             for raw in &ingredients {
                 let (id_str, grams_str) = raw
@@ -2942,13 +3793,8 @@ fn cmd_recipe(db: &Database, action: RecipeAction, json: bool) -> Result<()> {
                     .trim()
                     .parse()
                     .with_context(|| format!("invalid food id in '{}'", raw))?;
-                let grams: f64 = grams_str
-                    .trim()
-                    .parse()
-                    .with_context(|| format!("invalid gram weight in '{}'", raw))?;
-                if !(grams.is_finite() && grams > 0.0) {
-                    return Err(anyhow!("--ingredient '{}': grams must be positive", raw));
-                }
+                let grams = within(numbers::GRAMS)(grams_str)
+                    .map_err(|e| anyhow!("--ingredient '{raw}': {e}"))?;
                 if food_id > 0 {
                     import::ensure_bundled(db.conn(), json)?;
                 }
@@ -2961,7 +3807,16 @@ fn cmd_recipe(db: &Database, action: RecipeAction, json: bool) -> Result<()> {
                         food_id
                     ));
                 }
+                if food::per_serving(&db.get_food_portions(food_id)?) {
+                    bail!("--ingredient '{raw}': this food has no weight.");
+                }
                 parsed.push((food_id, grams));
+            }
+            let total: f64 = parsed.iter().map(|(_, grams)| grams).sum();
+            for (what, grams) in [("Recipe", total), ("One serving", total / servings)] {
+                numbers::GRAMS
+                    .check(grams)
+                    .map_err(|limit| anyhow!("{what}: {limit}"))?;
             }
 
             let id = db.create_recipe(&name, &parsed, servings)?;
@@ -2994,6 +3849,21 @@ fn cmd_recipe(db: &Database, action: RecipeAction, json: bool) -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// Barcodes that aren't in the diary are looked up online only if that switch
+/// is on in Options, as in the app.
+fn cmd_mcp(config: &Config, read_only: bool) -> Result<()> {
+    let dir = Database::resolve_data_dir(config.data_dir.as_ref());
+    let db = Database::open(config.data_dir.as_ref())?;
+    let library = Library::beside(&db, false).map(Arc::new);
+    let look_up = mcp::packages(library, move |code| {
+        let args = serde_json::json!([code, "always"]);
+        food_facts::Client::Terminal.call(&dir, "barcodeOnlineLookup", &args)
+    });
+    let today = || chrono::Local::now().date_naive();
+    let tools = mcp::Tools::new(db, !read_only, today, look_up)?;
+    written(mcp::stdio::serve(tools, io::stdin().lock(), io::stdout()))
 }
 
 /// Dump the canonical schema for AI agents and scripts. Lists every
@@ -3031,8 +3901,56 @@ fn cmd_schema() -> Result<()> {
         "meals": food::DEFAULT_MEALS,
         "activity_levels": activity_levels,
         "nutrition_modes": app::NUTRITION_MODES,
-        "trend_metrics": ["calories", "protein", "carbs", "fat", "water", "weight"],
+        "trend_metrics": ["calories", "protein", "carbs", "fat", "water", "weight", "sleep"],
     }))?;
+    Ok(())
+}
+
+/// Never opens the diary itself, which may be the damaged one.
+fn cmd_backups(dir: &Path, json: bool) -> Result<()> {
+    let days = backups::days(dir);
+    let found = days.iter().map(|day| {
+        let folder = backups::folder(dir, *day);
+        let entries = backups::inspect(&folder).map(|copy| copy.entries).ok();
+        (day, folder, entries)
+    });
+    if json {
+        let backups: Vec<_> = found
+            .map(|(date, path, entries)| serde_json::json!({"date": date, "entries": entries, "path": path}))
+            .collect();
+        return print_json(serde_json::json!({ "backups": backups }));
+    }
+    if days.is_empty() {
+        println!("No automatic backups in {}.", dir.display());
+        return Ok(());
+    }
+    for (date, _, entries) in found {
+        match entries {
+            Some(entries) => println!("  {date}  {entries} food entries"),
+            None => println!("  {date}  can't be read"),
+        }
+    }
+    println!("Restore one with: nutriterm restore {} NEW-FOLDER", days[0]);
+    Ok(())
+}
+
+fn cmd_restore(dir: &Path, backup: &str, directory: &Path, json: bool) -> Result<()> {
+    let day = backup.parse().ok().map(|day| backups::folder(dir, day));
+    let folder = day.unwrap_or_else(|| backup.into());
+    ensure!(
+        folder.is_dir(),
+        "No backup {backup}. List them with: nutriterm restore"
+    );
+    let path = backups::restore_to(&backups::inspect(&folder)?, directory)?;
+    let config = path.join("restore.toml");
+    if json {
+        return print_json(serde_json::json!({"ok": true, "path": path, "config": config}));
+    }
+    println!(
+        "Restored to {}. Your current diary hasn't changed.",
+        path.display()
+    );
+    println!("Open it with: nutriterm --config \"{}\"", config.display());
     Ok(())
 }
 
@@ -3088,6 +4006,7 @@ fn cmd_custom_food(db: &Database, action: CustomFoodAction, json: bool) -> Resul
             sodium,
             serving_name,
             serving_grams,
+            barcode,
         } => {
             let serving_name = serving_name
                 .filter(|name| !name.trim().is_empty())
@@ -3104,7 +4023,7 @@ fn cmd_custom_food(db: &Database, action: CustomFoodAction, json: bool) -> Resul
                 sugar,
                 sodium,
             ];
-            let id = db.insert_custom_food(&name, nutrients, serving)?;
+            let id = db.insert_labelled_food(&name, nutrients, serving, barcode.as_deref())?;
 
             if json {
                 print_json(serde_json::json!({
@@ -3231,6 +4150,21 @@ fn cmd_profile(db: &Database, action: ProfileAction, json: bool) -> Result<()> {
             tef,
             no_tef,
         } => {
+            let given = age.is_some()
+                || sex.is_some()
+                || height_cm.is_some()
+                || activity.is_some()
+                || weight_goal_kg_per_week.is_some()
+                || calorie_target.is_some()
+                || nutrition_mode.is_some()
+                || protein_pct.is_some()
+                || carbs_pct.is_some()
+                || fat_pct.is_some()
+                || additional_activity_kcal.is_some()
+                || tef
+                || no_tef;
+            ensure!(given, "Nothing to change. Pass at least one option.");
+            let tx = db.write_transaction()?;
             let mut p = db.get_profile()?;
 
             if let Some(v) = age {
@@ -3244,9 +4178,10 @@ fn cmd_profile(db: &Database, action: ProfileAction, json: bool) -> Result<()> {
                 p.sex = Some(lower);
             }
             if let Some(v) = height_cm {
-                if !(50.0..=300.0).contains(&v) {
-                    return Err(anyhow!("--height-cm must be between 50 and 300"));
-                }
+                ensure!(
+                    numbers::HEIGHT_CM.contains(v),
+                    "--height-cm must be between 40 and 300"
+                );
                 p.height_cm = Some(v);
             }
             if let Some(v) = activity {
@@ -3259,7 +4194,7 @@ fn cmd_profile(db: &Database, action: ProfileAction, json: bool) -> Result<()> {
                         "--activity must be one of: sedentary, light, moderate, active, very_active, custom"
                     ));
                 }
-                if calorie_target.is_some() && lower != "custom" {
+                if calorie_target.is_some_and(|v| v > 0) && lower != "custom" {
                     return Err(anyhow!(
                         "Use --calorie-target with --activity custom or omit --activity."
                     ));
@@ -3267,19 +4202,17 @@ fn cmd_profile(db: &Database, action: ProfileAction, json: bool) -> Result<()> {
                 p.activity_level = Some(lower);
             }
             if let Some(v) = weight_goal_kg_per_week {
-                if !(-2.0..=2.0).contains(&v) {
-                    return Err(anyhow!(
-                        "--weight-goal must be between -2.0 and 2.0 kg/week"
-                    ));
-                }
+                ensure!(
+                    numbers::WEEKLY_GOAL_KG.contains(v),
+                    "--weight-goal must be between -2.0 and 2.0 kg/week"
+                );
                 p.weight_goal_kg_per_week = Some(v);
             }
             if let Some(v) = calorie_target {
-                if v <= 0 {
-                    return Err(anyhow!("--calorie-target must be positive"));
+                if v > 0 {
+                    p.activity_level = Some("custom".to_string());
                 }
-                p.activity_level = Some("custom".to_string());
-                p.calorie_target = Some(v);
+                p.calorie_target = (v > 0).then_some(v);
             }
             if let Some(v) = nutrition_mode {
                 let lower = v.to_lowercase();
@@ -3294,14 +4227,17 @@ fn cmd_profile(db: &Database, action: ProfileAction, json: bool) -> Result<()> {
             // stay at 100 after applying them so we don't leave the user
             // in an inconsistent state.
             if protein_pct.is_some() || carbs_pct.is_some() || fat_pct.is_some() {
-                if let Some(v) = protein_pct {
-                    p.protein_pct = v;
-                }
-                if let Some(v) = carbs_pct {
-                    p.carbs_pct = v;
-                }
-                if let Some(v) = fat_pct {
-                    p.fat_pct = v;
+                for (given, share) in [
+                    (protein_pct, &mut p.protein_pct),
+                    (carbs_pct, &mut p.carbs_pct),
+                    (fat_pct, &mut p.fat_pct),
+                ] {
+                    let percent = given.unwrap_or_else(|| i64::from(*share));
+                    ensure!(
+                        numbers::MACRO_PERCENT.contains(percent as f64),
+                        "Each macro percentage must be between 0 and 100"
+                    );
+                    *share = i32::try_from(percent)?;
                 }
                 if p.protein_pct + p.carbs_pct + p.fat_pct != 100 {
                     return Err(anyhow!(
@@ -3324,6 +4260,7 @@ fn cmd_profile(db: &Database, action: ProfileAction, json: bool) -> Result<()> {
             }
 
             db.save_profile(&p)?;
+            tx.commit()?;
 
             if json {
                 print_json(profile_to_json(&p))?;
@@ -3338,7 +4275,10 @@ fn cmd_profile(db: &Database, action: ProfileAction, json: bool) -> Result<()> {
 fn cmd_settings(db: &Database, action: SettingsAction, json: bool) -> Result<()> {
     match action {
         SettingsAction::List => {
-            let rows = db.all_settings()?;
+            let mut rows = db.all_settings()?;
+            // Unsaved notes of the terminal app and marks of the web host.
+            let own = ["note_draft/", "web_request/"];
+            rows.retain(|(key, _)| !own.iter().any(|prefix| key.starts_with(prefix)));
             if json {
                 let obj: serde_json::Map<String, serde_json::Value> = rows
                     .into_iter()
@@ -3357,7 +4297,7 @@ fn cmd_settings(db: &Database, action: SettingsAction, json: bool) -> Result<()>
             Ok(())
         }
         SettingsAction::Get { key } => {
-            let v = db.get_setting(&key);
+            let v = db.setting(&key)?;
             if json {
                 let out = serde_json::json!({ "key": key, "value": v });
                 print_json(out)?;
@@ -3383,17 +4323,14 @@ fn cmd_settings(db: &Database, action: SettingsAction, json: bool) -> Result<()>
             Ok(())
         }
         SettingsAction::Delete { key } => {
-            db.conn().execute(
-                "UPDATE app_settings
-                    SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-                  WHERE key = ?1 AND deleted_at IS NULL",
-                rusqlite::params![key],
-            )?;
+            let deleted = db.delete_setting(&key)?;
             if json {
-                let out = serde_json::json!({ "ok": true, "key": key, "deleted": true });
+                let out = serde_json::json!({ "ok": true, "key": key, "deleted": deleted });
                 print_json(out)?;
-            } else {
+            } else if deleted {
                 println!("Deleted {}.", key);
+            } else {
+                println!("{key} isn't set.");
             }
             Ok(())
         }
@@ -3449,24 +4386,37 @@ fn cmd_targets(db: &Database, action: TargetsAction, json: bool) -> Result<()> {
                     "Set the calorie budget with 'nutriterm profile set --calorie-target KCAL'."
                 ));
             }
-            if nutrient_id == nutrition::WATER_METRIC_ID
-                && (ul.is_some()
-                    || !rda.is_some_and(|ml| {
-                        ml.fract() == 0.0 && (1.0..=i32::MAX as f64).contains(&ml)
-                    }))
-            {
+            let water = nutrient_id == nutrition::WATER_METRIC_ID;
+            if water && (ul.is_some() || !rda.is_some_and(|ml| ml.fract() == 0.0 && ml > 0.0)) {
                 return Err(anyhow!(
                     "Water requires --rda in whole milliliters above zero and has no --ul."
                 ));
             }
-            let tx = db.conn().unchecked_transaction()?;
-            let (old_rda, old_ul) = db.get_custom_target(nutrient_id).unwrap_or_default();
+            let limit = if water {
+                numbers::WATER_TARGET_ML
+            } else {
+                numbers::NUTRIENT_TARGET
+            };
+            for value in [rda, ul].into_iter().flatten() {
+                limit.check(value)?;
+            }
+            // An installed catalog can know more nutrients than `schema` lists.
+            let known = water
+                || nutrition::ALL_TRACKED_NUTRIENTS.contains(&nutrient_id)
+                || db.conn().query_row(
+                    "SELECT EXISTS(SELECT 1 FROM nutrients WHERE id = ?1)",
+                    [nutrient_id],
+                    |row| row.get(0),
+                )?;
+            ensure!(
+                known,
+                "Unknown nutrient id {nutrient_id}. See `nutriterm schema`."
+            );
+            let tx = db.write_transaction()?;
+            let (old_rda, old_ul) = db.custom_target(nutrient_id)?.unwrap_or_default();
             let rda = rda.or(old_rda);
             let ul = ul.or(old_ul);
-            let ok = db.set_custom_target(nutrient_id, rda, ul);
-            if !ok {
-                return Err(anyhow!("Failed to set target for nutrient {}", nutrient_id));
-            }
+            db.save_target(nutrient_id, rda, ul)?;
             tx.commit()?;
             if json {
                 let out = serde_json::json!({
@@ -3477,18 +4427,25 @@ fn cmd_targets(db: &Database, action: TargetsAction, json: bool) -> Result<()> {
                 });
                 print_json(out)?;
             } else {
+                let values: Vec<String> = [("rda", rda), ("ul", ul)]
+                    .into_iter()
+                    .filter_map(|(name, value)| Some(format!("{name} {}", value?)))
+                    .collect();
                 println!(
-                    "Set target for nutrient {} (rda={:?}, ul={:?})",
-                    nutrient_id, rda, ul
+                    "Set target for nutrient {nutrient_id} ({})",
+                    values.join(", ")
                 );
             }
             Ok(())
         }
         TargetsAction::Reset { nutrient_id, all } => {
             if all {
-                if !db.delete_all_custom_targets() {
-                    return Err(anyhow!("Failed to reset custom nutrient targets"));
-                }
+                let tx = db.write_transaction()?;
+                ensure!(
+                    db.delete_all_custom_targets(),
+                    "Failed to reset custom nutrient targets"
+                );
+                tx.commit()?;
                 if json {
                     print_json(serde_json::json!({"ok": true, "reset_all": true}))?;
                 } else {
@@ -3498,19 +4455,33 @@ fn cmd_targets(db: &Database, action: TargetsAction, json: bool) -> Result<()> {
             }
             let id = nutrient_id
                 .ok_or_else(|| anyhow!("Pass a nutrient id, or --all to reset everything."))?;
-            if !db.delete_custom_target(id) {
-                return Err(anyhow!("Failed to reset target for nutrient {id}"));
-            }
+            let reset = db.clear_target(id)?;
             if json {
                 print_json(serde_json::json!({
                     "ok": true,
                     "nutrient_id": id,
-                    "reset": true,
+                    "reset": reset,
                 }))?;
-            } else {
+            } else if reset {
                 println!("Reset target for nutrient {}.", id);
+            } else {
+                println!("Nutrient {id} has no custom target.");
             }
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_printed_config_path_is_quoted_for_a_shell() {
+        let same = |path: &str| same_config(Some(Path::new(path)));
+        assert_eq!(same_config(None), "");
+        assert_eq!(same("/tmp/a-b_2.toml"), " --config /tmp/a-b_2.toml");
+        assert_eq!(same("/tmp/a b.toml"), " --config '/tmp/a b.toml'");
+        assert_eq!(same("/tmp/a's $1"), r" --config '/tmp/a'\''s $1'");
     }
 }

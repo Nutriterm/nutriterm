@@ -1,3 +1,4 @@
+// Modified for Nutriterm 1.0 from v0.6.1 on 2026-12-20.
 use chrono::{Datelike, NaiveDate};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -64,6 +65,10 @@ pub fn format_zoom_badge(days: u32) -> String {
         format!("{}d", days)
     }
 }
+
+/// Where the two values of a row of targets start, and how wide each is.
+pub(crate) const TARGETS_FROM: usize = 20;
+pub(crate) const TARGET_WIDTH: usize = 10;
 
 mod weight_goal;
 pub(crate) use weight_goal::GoalTarget;
@@ -148,29 +153,27 @@ pub fn render(f: &mut Frame, app: &App, area: Rect) {
             let popup_inner = block.inner(popup);
             f.render_widget(block, popup);
 
-            f.render_widget(
-                Paragraph::new(vec![
-                    Line::from(Span::styled(&msg, Style::default().fg(app.theme.fg))),
-                    Line::from(""),
-                    Line::from(vec![
-                        Span::styled(
-                            "  y",
-                            Style::default()
-                                .fg(app.theme.good)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(":yes  ", Style::default().fg(app.theme.fg_dim)),
-                        Span::styled(
-                            "n",
-                            Style::default()
-                                .fg(app.theme.warning)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(":cancel", Style::default().fg(app.theme.fg_dim)),
-                    ]),
+            let lines = vec![
+                Line::from(Span::styled(&msg, Style::default().fg(app.theme.fg))),
+                Line::from(""),
+                Line::from(vec![
+                    Span::styled(
+                        "  y",
+                        Style::default()
+                            .fg(app.theme.good)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(":yes  ", Style::default().fg(app.theme.fg_dim)),
+                    Span::styled(
+                        "n",
+                        Style::default()
+                            .fg(app.theme.warning)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(":cancel", Style::default().fg(app.theme.fg_dim)),
                 ]),
-                popup_inner,
-            );
+            ];
+            super::render_with_keys(f, app, popup_inner, lines);
         }
     }
 }
@@ -230,10 +233,12 @@ fn render_left_panel(f: &mut Frame, app: &App, area: Rect) {
     let inner = block.inner(area);
     f.render_widget(block, area);
 
-    let profile = app.db.get_profile().unwrap_or_default();
+    let profile = app.drawn(app.db.get_profile());
     let is_editing = app.input_mode == InputMode::EditProfile && app.profile_editing;
-    let latest_weight = app.db.latest_weight_on_or_before(app.selected_date);
-    let latest_body_fat = app.db.latest_body_fat();
+    let latest_weight = app.drawn(app.db.last_weight(app.selected_date));
+    let any_day = NaiveDate::from_ymd_opt(9999, 12, 31).unwrap();
+    let latest_body_fat = app.drawn(app.db.last_body_fat(any_day));
+    let not_logged = format!("  {}", app.read_error().unwrap_or("record in diary"));
     let iw = inner.width as usize;
     let sep = "─".repeat(iw);
 
@@ -341,10 +346,10 @@ fn render_left_panel(f: &mut Frame, app: &App, area: Rect) {
     let (weight_val, weight_hint) = match &latest_weight {
         Some((date, w, _)) => {
             let display_w = if app.weight_unit_kg { *w } else { w * 2.20462 };
-            let date_str = date.format("%b %-d").to_string();
+            let date_str = app.short_date(*date);
             (format!("{:.1}", display_w), format!("  from {}", date_str))
         }
-        None => ("—".into(), "  record in diary".into()),
+        None => ("—".into(), not_logged.clone()),
     };
     lines.push(Line::from(vec![
         Span::styled("  ", Style::default().fg(app.theme.fg_dim)),
@@ -358,11 +363,11 @@ fn render_left_panel(f: &mut Frame, app: &App, area: Rect) {
 
     // Read-only body-fat row mirroring the weight row layout.
     let (bf_val, bf_hint) = match &latest_body_fat {
-        Some((date, pct)) => {
-            let date_str = date.format("%b %-d").to_string();
+        Some((date, pct, _)) => {
+            let date_str = app.short_date(*date);
             (format!("{:.1}", pct), format!("  from {}", date_str))
         }
-        None => ("—".into(), "  record in diary".into()),
+        None => ("—".into(), not_logged),
     };
     lines.push(Line::from(vec![
         Span::styled("  ", Style::default().fg(app.theme.fg_dim)),
@@ -718,6 +723,18 @@ fn render_left_panel(f: &mut Frame, app: &App, area: Rect) {
         }
     };
     let goal_scroll = if app.goal_table { scroll } else { last };
+    if is_editing && matches!(app.profile_cursor, 2 | 10) {
+        let (row, top) = if app.profile_cursor == 10 {
+            (goal.rate_line, goal_scroll)
+        } else {
+            (app.profile_cursor + 1, scroll)
+        };
+        let inches = (app.profile_cursor == 2 && !app.height_unit_cm).then_some(4);
+        if let Some(line) = row.checked_sub(top) {
+            let place = super::line_at(inner, line);
+            super::popup::number_and_unit(app, place, &lines[row], inches);
+        }
+    }
     if goal_scroll > scroll {
         lines.drain(scroll + body_height..goal_start);
     }
@@ -763,7 +780,7 @@ fn render_left_panel(f: &mut Frame, app: &App, area: Rect) {
                 )));
             }
         }
-        f.render_widget(Paragraph::new(dd_lines), dd_inner);
+        super::render_rows(f, app, dd_inner, 0, dd_lines);
     }
 }
 
@@ -783,10 +800,9 @@ fn render_right_panel(f: &mut Frame, app: &App, area: Rect) {
     let inner = block.inner(area);
     f.render_widget(block, area);
 
-    let profile = app.db.get_profile().unwrap_or_default();
+    let profile = app.drawn(app.db.get_profile());
     let weight_for_calc = app
-        .db
-        .latest_weight_on_or_before(app.selected_date)
+        .drawn(app.db.last_weight(app.selected_date))
         .map(|(_, w, _)| w);
     let budget = app.budget_on(app.selected_date, &profile);
     let iw = inner.width as usize;
@@ -1001,9 +1017,7 @@ fn render_trend_charts(f: &mut Frame, app: &App, area: Rect) {
     let weight_unit: &'static str = if app.weight_unit_kg { "kg" } else { "lbs" };
     let weight_pts: Vec<(NaiveDate, f64)> = {
         let convert = |w: f64| if app.weight_unit_kg { w } else { w * 2.20462 };
-        app.db
-            .weight_entries(PROFILE_CHART_HISTORY_DAYS)
-            .unwrap_or_default()
+        app.drawn(app.db.weight_entries(PROFILE_CHART_HISTORY_DAYS))
             .into_iter()
             .map(|(d, w)| (d, convert(w)))
             .collect()
@@ -1021,10 +1035,7 @@ fn render_trend_charts(f: &mut Frame, app: &App, area: Rect) {
         app.theme.accent,
     );
 
-    let sleep_pts: Vec<(NaiveDate, f64)> = app
-        .db
-        .sleep_entries(PROFILE_CHART_HISTORY_DAYS)
-        .unwrap_or_default();
+    let sleep_pts = app.drawn(app.db.sleep_entries(PROFILE_CHART_HISTORY_DAYS));
     render_trend_chart(
         f,
         app,
@@ -1038,10 +1049,7 @@ fn render_trend_charts(f: &mut Frame, app: &App, area: Rect) {
         app.theme.good,
     );
 
-    let bf_pts: Vec<(NaiveDate, f64)> = app
-        .db
-        .body_fat_entries(PROFILE_CHART_HISTORY_DAYS)
-        .unwrap_or_default();
+    let bf_pts = app.drawn(app.db.body_fat_entries(PROFILE_CHART_HISTORY_DAYS));
     render_trend_chart(
         f,
         app,
@@ -1238,7 +1246,12 @@ fn render_trend_chart(
     // X-axis labels — 3 evenly-spaced ticks formatted by window size.
     // Same scheme as trends: short ranges show day, mid ranges show
     // month, multi-year ranges show year-abbreviated months.
-    let x_label_strs = compute_x_labels(window_start, window_end, window_days);
+    let x_label_strs = compute_x_labels(
+        window_start,
+        window_end,
+        window_days,
+        app.config.display.date_pattern(true),
+    );
     let line_style = Style::default().fg(color);
     let fmt_y = |v: f64| -> String {
         // Normalize -0.0 → 0.0 so labels never read "-0.0".
@@ -1443,6 +1456,7 @@ fn compute_x_labels(
     window_start: NaiveDate,
     window_end: NaiveDate,
     window_days: i64,
+    short_date: &str,
 ) -> Vec<String> {
     let n = if window_days <= 60 { 3 } else { 4 };
     let span = (window_end.num_days_from_ce() - window_start.num_days_from_ce()) as f64;
@@ -1456,7 +1470,7 @@ fn compute_x_labels(
             let offset = (frac * span).round() as i64;
             let d = window_start + chrono::Duration::days(offset);
             if window_days <= 60 {
-                d.format("%b %-d").to_string()
+                d.format(short_date).to_string()
             } else if window_days <= 365 {
                 d.format("%b").to_string()
             } else if window_days <= 1825 {
@@ -1476,7 +1490,7 @@ fn render_empty_chart(f: &mut Frame, app: &App, area: Rect, msg: &str) {
         return;
     }
     use unicode_width::UnicodeWidthStr;
-    let line_text = format!("—  {}  —", msg);
+    let line_text = format!("—  {}  —", app.read_error().unwrap_or(msg));
     let line_w = (line_text.width() as u16).min(area.width);
     let pad_y = area.height / 2;
     let pad_x = area.width.saturating_sub(line_w) / 2;
@@ -1544,7 +1558,7 @@ fn render_chart_hover_tooltip(
     // One-line label `Apr 22 · 75.8 kg` floated next to the snap.
     let label = format!(
         " {} · {:.dec$} {} ",
-        date.format("%b %-d"),
+        app.short_date(date),
         value,
         layout.unit,
         dec = layout.decimals as usize,
@@ -1653,7 +1667,7 @@ pub fn weight_goal_presets(app: &App) -> &'static [f64] {
 /// to hit the 1-cell ▶ arrow precisely — clicking the visible value
 /// just advances to the next mode.
 pub fn profile_arrow_hit(app: &App, cursor: usize, inner_col: usize) -> Option<i32> {
-    let profile = app.db.get_profile().unwrap_or_default();
+    let profile = app.drawn(app.db.get_profile());
     let (label_len, value_len) = match cursor {
         0 => {
             let val = match profile.sex.as_deref().unwrap_or("not set") {
@@ -2026,7 +2040,7 @@ fn render_unit_dropdown(f: &mut Frame, app: &App, panel_area: Rect) {
                 )));
             }
         }
-        f.render_widget(Paragraph::new(dd_lines), dd_inner);
+        super::render_rows(f, app, dd_inner, 0, dd_lines);
     }
 }
 
@@ -2085,12 +2099,12 @@ mod chart_helpers_tests {
     fn compute_x_labels_adapts_to_window_length() {
         let s = NaiveDate::from_ymd_opt(2026, 3, 1).unwrap();
         // 30d window → "%b %-d" format, 3 ticks.
-        let labels30 = compute_x_labels(s, s + chrono::Duration::days(30), 30);
+        let labels30 = compute_x_labels(s, s + chrono::Duration::days(30), 30, "%b %-d");
         assert_eq!(labels30.len(), 3);
         assert!(labels30[0].contains("Mar"));
 
         // 365d window → "%b" only, 4 ticks.
-        let labels365 = compute_x_labels(s, s + chrono::Duration::days(365), 365);
+        let labels365 = compute_x_labels(s, s + chrono::Duration::days(365), 365, "%b %-d");
         assert_eq!(labels365.len(), 4);
         // No day numbers.
         for l in &labels365 {
@@ -2098,7 +2112,7 @@ mod chart_helpers_tests {
         }
 
         // 5y window → year-abbrev "Mar'31", 4 ticks.
-        let labels5y = compute_x_labels(s, s + chrono::Duration::days(1825), 1825);
+        let labels5y = compute_x_labels(s, s + chrono::Duration::days(1825), 1825, "%b %-d");
         assert_eq!(labels5y.len(), 4);
         assert!(
             labels5y[0].contains("'"),
@@ -2107,7 +2121,7 @@ mod chart_helpers_tests {
         );
 
         // 10y window → "%Y", 4 ticks.
-        let labels10y = compute_x_labels(s, s + chrono::Duration::days(3650), 3650);
+        let labels10y = compute_x_labels(s, s + chrono::Duration::days(3650), 3650, "%b %-d");
         assert_eq!(labels10y.len(), 4);
         assert!(
             labels10y[0].len() == 4,

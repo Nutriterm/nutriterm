@@ -103,7 +103,7 @@ pub fn search_catalog(
         bound.push(c.to_string().into());
     }
     sql.push_str(" ORDER BY name LIMIT ?");
-    bound.push((limit.clamp(1, 200)).into());
+    bound.push((limit.clamp(1, 1000)).into());
 
     let mut stmt = conn.prepare(&sql).context("prepare search")?;
     let params_slice: Vec<&dyn rusqlite::ToSql> =
@@ -172,7 +172,7 @@ pub fn upsert_catalog(
     rows: &[CatalogActivity],
     fetched_at: &str,
 ) -> Result<usize> {
-    let tx = conn.unchecked_transaction()?;
+    let tx = crate::import::begin_import(conn)?;
     let n = upsert_catalog_rows(&tx, rows, fetched_at)?;
     tx.commit()?;
     Ok(n)
@@ -409,6 +409,15 @@ mod tests {
         // Above ceiling: still works (just returns all rows).
         let r = search_catalog(&conn, None, None, 9999).unwrap();
         assert_eq!(10, r.len());
+    }
+
+    #[test]
+    fn search_catalog_can_return_all_of_the_bundled_activities() {
+        let conn = make_db();
+        let bundled = bundled_catalog();
+        upsert_catalog(&conn, &bundled, "now").unwrap();
+        let r = search_catalog(&conn, None, None, 1000).unwrap();
+        assert_eq!(bundled.len(), r.len());
     }
 
     #[test]

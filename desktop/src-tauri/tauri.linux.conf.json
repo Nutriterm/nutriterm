@@ -1,0 +1,9 @@
+{
+  "productName": "nutriterm-desktop",
+  "bundle": {
+    "linux": {
+      "deb": { "desktopTemplate": "nutriterm.desktop" },
+      "rpm": { "desktopTemplate": "nutriterm.desktop" }
+    }
+  }
+}

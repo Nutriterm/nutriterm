@@ -1,0 +1,16 @@
+{
+  "name": "nutriterm-desktop",
+  "version": "1.0.0",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "description": "Nutriterm desktop nutrition tracker with optional self-hosted sync",
+  "scripts": {
+    "tauri": "tauri",
+    "dev": "tauri dev",
+    "test": "cargo test --locked --manifest-path src-tauri/Cargo.toml",
+    "build": "tauri build --ci"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.11.4"
+  }
+}

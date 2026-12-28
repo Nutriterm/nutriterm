@@ -1,0 +1,96 @@
+.heading { display: block; color: var(--tone-mint); }
+
+.row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 85px 45px 15px;
+  align-items: center;
+  gap: 16px;
+  padding-inline: calc(var(--inset) + 12px);
+}
+.row > :nth-child(3) { text-align: right; }
+.activity {
+  width: calc(100% - 2 * var(--inset));
+  min-height: calc(50px + 2 * var(--row-padding, 3px));
+  margin-inline: var(--inset);
+  padding: 6px 12px;
+  text-align: left;
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 55%, transparent);
+}
+.activity:last-child { border-bottom: 0; }
+.activity:hover { background: var(--surface-light); }
+.activity > :first-child { display: flex; align-items: center; gap: 12px; font-size: 14px; }
+.activity small { font-size: 12px; text-transform: capitalize; color: var(--tone-mint); }
+.activity small[data-intensity="moderate"] { color: var(--tone-sky); }
+.activity small[data-intensity="vigorous"] { color: var(--tone-amber); }
+.activity b { font: 500 14px var(--mono-font); }
+.activity > svg { color: var(--text-dim); }
+
+.picture {
+  --sport: var(--accent);
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 35px;
+  height: 35px;
+  border-radius: min(var(--control-radius) * 1.25, 11px);
+  color: var(--sport);
+  background: color-mix(in srgb, var(--sport) 9%, transparent);
+}
+.picture[data-sport="bike"] { --sport: var(--tone-mint); }
+.picture[data-sport="walk"] { --sport: var(--tone-amber); }
+.picture[data-sport="swim"] { --sport: var(--tone-sky); }
+.picture[data-sport="lift"] { --sport: var(--tone-violet); }
+
+.loading { padding: 28px 14px; text-align: center; color: var(--text-dim); border-top: 1px solid var(--border); }
+
+.form { display: grid; gap: 16px; min-height: 0; overflow-y: auto; padding: 6px var(--inset) 24px; font-size: 13.5px; }
+.about { display: flex; align-items: center; gap: 12px; color: var(--text-dim); }
+.name { display: grid; gap: 7px; }
+.form input:not([type=checkbox]) {
+  width: 100%;
+  min-width: 0;
+  min-height: 36px;
+  padding: 6px 10px;
+  color: var(--foreground);
+  background: var(--background);
+  border: 1px solid var(--border);
+  border-radius: var(--control-radius);
+}
+.form input::placeholder { color: var(--text-faint); }
+.number { display: grid; grid-template-columns: minmax(0, 1fr) 122px; align-items: center; }
+.form .number input { grid-area: 1 / 2; padding-right: calc(var(--unit) + 15px); text-align: right; font-family: var(--mono-font); }
+.number > span { grid-area: 1 / 2; justify-self: end; margin-right: 10px; pointer-events: none; font-size: 12px; color: var(--text-dim); }
+
+.burn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 13px 16px;
+  border: 1px solid color-mix(in srgb, var(--good) 18%, var(--border));
+  border-radius: var(--control-radius);
+  background: color-mix(in srgb, var(--good) 5%, transparent);
+}
+.burn small { display: block; margin-top: 3px; font-size: 12px; color: var(--text-dim); }
+.burn strong { font: 600 20px var(--mono-font); color: var(--good); white-space: nowrap; }
+.form p { font-size: 12.5px; color: var(--text-dim); }
+.form .error { color: var(--danger); }
+.check { display: flex; align-items: center; gap: 8px; }
+.check input { width: 16px; height: 16px; accent-color: var(--accent); }
+
+@container (max-width: 610px) {
+  .row { grid-template-columns: minmax(0, 1fr) 65px 34px; gap: 9px; }
+  .activity > svg { display: none; }
+}
+@container (max-width: 440px) {
+  .row { padding-inline: calc(var(--inset) + 4px); }
+  .activity { width: 100%; margin-inline: 0; padding-inline: calc(var(--inset) + 4px); }
+  .activity > :first-child { gap: 9px; font-size: 13px; }
+  .picture { width: 31px; height: 31px; }
+}
+@media (max-width: 639px) {
+  .form input:not([type=checkbox]) { font-size: 16px; }
+}
+@media (pointer: coarse) {
+  .form input:not([type=checkbox]), .check { min-height: 44px; }
+}

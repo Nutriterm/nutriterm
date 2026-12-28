@@ -1,3 +1,4 @@
+// Modified for Nutriterm 1.0 from v0.6.1 on 2026-12-20.
 // nutrition.rs — Nutrient definitions, RDA targets, BMR/TDEE calculations, and display groupings.
 
 // ---------------------------------------------------------------------------
@@ -151,6 +152,7 @@ pub const ALL_TRACKED_NUTRIENTS: &[i64] = &[
     PANTOTHENIC_ACID,
     VITAMIN_B6,
     FOLATE,
+    TOTAL_FOLATE,
     FOLIC_ACID,
     VITAMIN_B12,
     BIOTIN,
@@ -398,6 +400,7 @@ pub fn nutrient_description(nutrient_id: i64) -> &'static str {
         PANTOTHENIC_ACID => "Vitamin B5. Component of coenzyme A, which is crucial for fatty acid synthesis and energy metabolism. Found in virtually all foods — the name means 'from everywhere' in Greek. Deficiency is extremely rare. Richest sources include liver, sunflower seeds, and avocado.",
         VITAMIN_B6 => "Supports over 100 enzyme reactions, primarily in protein metabolism. Important for brain development, immune function, and hemoglobin production. Found in poultry, fish, potatoes, and bananas. Needs increase with higher protein intake. Excess from supplements can cause nerve damage.",
         FOLATE => "Vitamin B9. The intake target uses dietary folate equivalents (DFE), which account for differences in absorption. See Folic acid for the upper limit.",
+        TOTAL_FOLATE => "The total folate reported on the food record, before any adjustment to dietary folate equivalents (DFE).",
         FOLIC_ACID => "Folic acid is used in fortified foods and supplements. Naturally occurring food folate does not count toward this upper limit. Other supplemental forms may be missing from this total.",
         VITAMIN_B12 => "Needed for nerve function, red blood cell formation, and DNA synthesis. Found only in animal products (meat, fish, dairy, eggs) and fortified foods. Deficiency causes megaloblastic anemia and nerve damage. Common in vegans and older adults with reduced absorption.",
         CALCIUM => "Most abundant mineral in the body — 99% is in bones and teeth. Also enables muscle contraction, nerve signaling, and blood clotting. Adults need 1,000-1,200mg/day. Dairy is the richest source; also found in fortified plant milks, tofu, and leafy greens. Vitamin D is required for absorption.",
@@ -515,6 +518,14 @@ pub fn get_rda(nutrient_id: i64, sex: &str, age: u32) -> Option<RdaTarget> {
     match nutrient_id {
         WATER_METRIC_ID => target(DEFAULT_WATER_TARGET_ML, None),
         PROTEIN => target(if teen { mf(52.0, 46.0) } else { mf(56.0, 46.0) }, None),
+        // FDA Daily Values. Other goals come from the profile.
+        CARBOHYDRATE => target(275.0, None),
+        TOTAL_FAT => target(78.0, None),
+        // AHA: at most 1% of energy.
+        TRANS_FAT => target(2.0, Some(2.0)),
+        CHOLESTEROL => target(300.0, None),
+        // WHO: at most 10% of energy.
+        SUGAR => target(50.0, Some(50.0)),
         FIBER => target(
             match band {
                 AgeBand::Teen => mf(38.0, 26.0),
@@ -639,6 +650,30 @@ pub fn get_rda(nutrient_id: i64, sex: &str, age: u32) -> Option<RdaTarget> {
         ),
         // ALA AI.
         PUFA_18_3 => target(mf(1.6, 1.1), None),
+        // Essential amino acids: DRI per kg for a 70 kg adult. Methionine
+        // and phenylalanine take half of the value they share with cysteine
+        // and tyrosine.
+        HISTIDINE => target(0.98, None),
+        ISOLEUCINE => target(1.33, None),
+        LEUCINE => target(2.94, None),
+        LYSINE => target(2.66, None),
+        METHIONINE => target(0.67, None),
+        PHENYLALANINE => target(1.16, None),
+        THREONINE => target(1.4, None),
+        TRYPTOPHAN => target(0.35, None),
+        VALINE => target(1.68, None),
+        // AI for water from food and drinks together.
+        WATER => target(3700.0, None),
+        // Dietary Guidelines: two standard drinks for men, one for women.
+        ALCOHOL => Some(RdaTarget {
+            rda: None,
+            ul: Some(mf(28.0, 14.0)),
+        }),
+        // FDA.
+        CAFFEINE => Some(RdaTarget {
+            rda: None,
+            ul: Some(400.0),
+        }),
         _ => None,
     }
 }
@@ -666,7 +701,29 @@ pub fn effective_rda_with(
     age: u32,
     custom: Option<(Option<f64>, Option<f64>)>,
 ) -> Option<RdaTarget> {
-    let default = get_rda(nutrient_id, sex, age);
+    target_for_day(nutrient_id, sex, age, None, custom)
+}
+
+/// Saturated fat uses the selected day's calorie budget, including activity.
+/// A saved target and a saved upper limit replace their defaults independently.
+pub fn target_for_day(
+    nutrient_id: i64,
+    sex: &str,
+    age: u32,
+    budget: Option<f64>,
+    custom: Option<(Option<f64>, Option<f64>)>,
+) -> Option<RdaTarget> {
+    let default = if nutrient_id == SATURATED_FAT {
+        budget.filter(|kcal| *kcal > 0.0).map(|kcal| {
+            let grams = kcal * 0.10 / 9.0;
+            RdaTarget {
+                rda: Some(grams),
+                ul: Some(grams),
+            }
+        })
+    } else {
+        get_rda(nutrient_id, sex, age)
+    };
     if let Some((rda, ul)) = custom {
         if rda.is_some() || ul.is_some() {
             return Some(RdaTarget {
@@ -925,6 +982,7 @@ pub const VITAMIN_NUTRIENTS: &[NutrientEntry] = &[
     (VITAMIN_B6, "Vitamin B6"),
     (BIOTIN, "Biotin (B7)"),
     (FOLATE, "Folate (DFE)"),
+    (TOTAL_FOLATE, "Folate, total"),
     (FOLIC_ACID, "Folic acid"),
     (VITAMIN_B12, "Vitamin B12"),
 ];
@@ -1009,11 +1067,17 @@ pub const EXTRA_VITAMINS: &[NutrientEntry] = &[
 
 /// Other tracked compounds.
 pub const OTHER_NUTRIENTS: &[NutrientEntry] = &[
-    (WATER, "Water"),
+    (WATER, "Water in food"),
     (ALCOHOL, "Alcohol"),
     (CAFFEINE, "Caffeine"),
     (THEOBROMINE, "Theobromine"),
 ];
+
+/// A target without the long tail a calculated one has, like 10% of energy.
+pub fn target_text(target: f64) -> String {
+    let steps = if target < 1.0 { 1000.0 } else { 100.0 };
+    ((target * steps).round() / steps).to_string()
+}
 
 pub fn format_grams(grams: f64) -> String {
     if !(grams > 0.0 && grams < 1.0) {
@@ -1606,7 +1670,15 @@ mod tests {
     #[test]
     fn test_water_target_ml_falls_back_to_default_on_garbage_setting() {
         let db = crate::db::Database::open_in_memory().unwrap();
-        db.set_setting("water_target_ml", "not-a-number").unwrap();
+        assert!(db.set_setting("water_target_ml", "not-a-number").is_err());
+        // Older clients could persist invalid text. Verify the read fallback
+        // independently of the current writer's validation.
+        db.conn()
+            .execute(
+                "INSERT INTO app_settings(key, value) VALUES ('water_target_ml', 'not-a-number')",
+                [],
+            )
+            .unwrap();
         let target = water_target_ml(&db);
         assert_eq!(target, DEFAULT_WATER_TARGET_ML as i32);
     }

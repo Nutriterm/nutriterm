@@ -1,0 +1,206 @@
+.row {
+  --pad: calc(6px + var(--row-padding, 4px));
+  position: relative;
+  display: grid;
+  /* Reserve the pencil column even for water from the diary log. */
+  grid-template-columns: minmax(0, 1fr) 28px;
+  column-gap: 6px;
+  align-items: start;
+  border-radius: var(--control-radius);
+  break-inside: avoid;
+}
+
+.row[data-compact=true] {
+  --pad: var(--nutrient-pad, calc(4px + var(--row-padding, 3px)));
+  grid-template-columns: minmax(0, 1fr) 24px;
+}
+
+.row:has(> button:hover, > button[aria-expanded=true]) {
+  background: color-mix(in srgb, var(--surface-light) 70%, transparent);
+}
+
+.row > button {
+  border-radius: var(--control-radius);
+  cursor: pointer;
+}
+
+/* Contain only the trigger. The detail popup anchors to the outer row
+   and must be able to extend past adjacent rows and cards. */
+.row[data-compact] .trigger[aria-expanded] {
+  container: nutrient / inline-size;
+  min-width: 0;
+  padding-block: var(--pad);
+  text-align: left;
+}
+
+/* Empty slots stay in the grid so targetless and incomplete entries
+   keep the same progression of name, amount, unit, target and percent. */
+.line {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 7ch 4ch 7ch 6.5ch;
+  column-gap: 4px;
+  align-items: center;
+  font: 500 12px/1.5 var(--mono-font);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  color: var(--foreground);
+  overflow-wrap: anywhere;
+}
+
+.name {
+  display: flex;
+  gap: 5px;
+  align-items: center;
+  font: 500 13px/1.35 var(--body-font);
+  text-align: left;
+}
+
+.name svg { flex: none; color: var(--text-faint); }
+.trigger[aria-expanded=true] .name svg { transform: rotate(90deg); color: var(--accent); }
+.trigger:hover .name { color: var(--label); }
+.row[data-status=over] .name { color: var(--danger); }
+.limit { margin-left: 5px; color: var(--text-faint); font: 11px var(--mono-font); white-space: nowrap; }
+.unit { white-space: nowrap; text-align: left; font-size: .93em; color: var(--text-dim); }
+.target { display: flex; justify-content: space-between; color: var(--text-dim); font-weight: 400; }
+.target > [aria-hidden] { color: var(--text-faint); }
+.missing {
+  grid-column: 2 / 5;
+  display: flex;
+  justify-content: flex-end;
+  gap: 4px 8px;
+  flex-wrap: wrap;
+  color: var(--text-dim);
+  font-size: 11px;
+}
+.missing > :first-child:not(:last-child) { margin-right: auto; }
+.line > :last-child { font-weight: 600; }
+
+.meter, .guide {
+  display: block;
+  position: relative;
+  height: var(--nutrient-track-height, 5px);
+  margin-top: var(--nutrient-track-gap, 5px);
+}
+
+.meter { background: color-mix(in srgb, var(--foreground) 13%, transparent); }
+.tick { position: absolute; inset-block: -2px; width: 1px; background: var(--danger); }
+.guide::before {
+  content: "";
+  position: absolute;
+  inset: 2px 0 auto;
+  border-top: 1px dashed color-mix(in srgb, var(--text-faint) 42%, transparent);
+}
+
+.warning {
+  display: block;
+  margin-top: 5px;
+  color: var(--danger);
+  font-size: 12px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.edit {
+  display: grid;
+  place-items: center;
+  min-height: 28px;
+  margin-top: calc(var(--pad) - 4px);
+  color: var(--text-faint);
+}
+
+.edit:hover, .edit:focus-visible { color: var(--accent); background: var(--surface-light); }
+
+/* The diary's rows. A row without a target ends in a hairline, so the thicker
+   empty meter still means a measured 0%. */
+.row[data-compact=true] .name { line-height: 1.4; }
+.row[data-compact=true] .limit { margin-left: 7px; font-family: var(--body-font); letter-spacing: -.015em; }
+.row[data-compact=true] .line > :last-child { letter-spacing: -.025em; }
+.row[data-compact=true] .missing { justify-content: flex-start; gap: 3px 6px; font: 11.5px/1.45 var(--body-font); }
+.row[data-compact=true] .meter { background: color-mix(in srgb, var(--foreground) 10%, transparent); }
+.row[data-compact=true] .warning { line-height: 1.3; }
+.row[data-compact=true][data-status=none] .trigger[aria-expanded] { padding-block: calc(var(--pad) + 1px); }
+.row[data-compact=true] .guide { height: 0; margin: 0; }
+.row[data-compact=true] .guide::before {
+  inset: calc(var(--pad) + 1px) 0 auto;
+  border-top: 1px solid color-mix(in srgb, var(--text-faint) 10%, transparent);
+}
+
+/* The pencil waits for the pointer or the keyboard. Touch always shows it. */
+@media (hover: hover) and (pointer: fine) {
+  .row[data-compact=true]:not(:hover, :focus-within, :has([aria-expanded=true])) .edit { opacity: 0; }
+}
+
+@container nutrient (min-width: 440px) {
+  .name { font-size: 14px; }
+  .line { font-size: 13px; column-gap: 6px; }
+}
+
+@container nutrient (max-width: 430px) {
+  .limit { display: none; }
+}
+
+@container nutrient (max-width: 335px) {
+  .line { font-size: 11px; column-gap: 2px; grid-template-columns: minmax(0, 1fr) 7ch 4ch 5.5ch 5ch; }
+  .name { font-size: 12px; }
+}
+
+@container nutrient (min-width: 299px) and (max-width: 335px) {
+  .row[data-compact=true] .line { grid-template-columns: minmax(0, 1fr) 7ch 4ch 5.5ch 4.5ch; }
+  .row[data-compact=true] .line:has(.missing) { grid-template-columns: minmax(0, 1fr) 7ch 5ch 7.5ch 4ch; }
+  .row[data-compact=true] .missing { font-size: 11px; gap: 2px; }
+}
+
+@container nutrient (min-width: 345px) {
+  .row[data-compact=true] .name { font-size: 14px; }
+}
+
+@container nutrient (min-width: 370px) {
+  .row[data-compact=true] .line { column-gap: 5px; grid-template-columns: minmax(0, 1fr) 7ch 4ch 6ch 6ch; }
+}
+
+@container nutrient (min-width: 408px) {
+  .row[data-compact=true] .line { font-size: 13px; }
+}
+
+@container nutrient (max-width: 298px) {
+  .line { grid-template-columns: minmax(0, 1fr) 4ch 7ch 6ch; }
+  .name { grid-column: 1 / -1; margin-bottom: 2px; font-size: 13px; }
+  .missing { grid-column: 1 / 4; }
+}
+
+/* On a phone a row reads amount / target unit, with room for a finger. */
+@media (max-width: 760px) {
+  .row, .row[data-compact=true] { grid-template-columns: minmax(0, 1fr) 37px; column-gap: 4px; }
+  .row[data-compact] .trigger[aria-expanded] { container-type: normal; min-height: 52px; padding-block: 11px 9px; }
+  .row[data-compact] .line {
+    display: flex;
+    align-items: baseline;
+    gap: 0 5px;
+    font-size: 13px;
+    color: var(--text-dim);
+    white-space: nowrap;
+  }
+  .row[data-compact] .name {
+    flex: 1;
+    min-width: 0;
+    font: 400 15px/1.35 var(--body-font);
+    white-space: normal;
+    color: color-mix(in srgb, var(--foreground) 90%, var(--text-dim));
+  }
+  .row[data-status="over"] .name { color: var(--danger); }
+  .row[data-compact=true] .name { font-size: 14px; }
+  .name svg, .row .limit { display: none; }
+  .line > [data-nutrient-amount], .missing > [data-nutrient-amount] { color: var(--foreground); }
+  .line > .target { gap: 5px; }
+  .line > .unit { order: 1; font-size: inherit; color: var(--foreground); }
+  .row[data-compact] .line > :last-child { order: 2; width: 5ch; font-weight: 500; letter-spacing: -.02em; }
+  .row[data-status=none] .line > :last-child > * { visibility: hidden; }
+  .row[data-compact] .missing { flex-flow: row-reverse; gap: 0 9px; font: 12.5px/1.5 var(--mono-font); }
+  .missing > :first-child:not(:last-child) { margin-right: 0; }
+  .row[data-compact] :is(.meter, .guide) { height: 3px; margin-top: 7px; }
+  .row[data-compact] .guide::before { inset: 1px 0 auto; border-top: 1px dashed color-mix(in srgb, var(--text-faint) 42%, transparent); }
+  .row[data-compact] .warning { margin-top: 6px; line-height: 1.4; }
+  .edit { position: relative; height: 100%; max-height: 60px; min-height: 44px; margin: 0; color: var(--text-dim); }
+  .edit::before { content: ""; position: absolute; inset: 0 -4px; }
+  .edit svg { width: 17px; height: 17px; }
+}

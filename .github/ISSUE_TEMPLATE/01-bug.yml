@@ -11,7 +11,7 @@ body:
     id: environment
     attributes:
       label: Version and environment
-      description: Include the Nutriterm version or commit, operating system, terminal and installation method. If installation failed, give the archive name or build command.
+      description: Choose Copy details under Options in the terminal or Settings → Updates elsewhere, and paste the result. If installation failed, give the archive name or build command.
       placeholder: v0.1.0, Ubuntu 24.04, GNOME Terminal, Linux x86-64 archive
     validations:
       required: true

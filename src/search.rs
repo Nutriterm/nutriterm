@@ -121,9 +121,11 @@ pub fn names_food(query: &str, description: &str) -> bool {
 pub fn other_preparation<'a>(query: &str, hits: &'a [SearchResult]) -> Option<&'a SearchResult> {
     fn raw(name: &str) -> Option<bool> {
         name.split(',').find_map(|part| {
-            let tag = part.split_whitespace().next()?;
-            match tag.to_ascii_lowercase().as_str() {
+            let mut words = part.split_whitespace();
+            match words.next()?.to_ascii_lowercase().as_str() {
                 "raw" | "uncooked" => Some(true),
+                // Such as dry couscous, but not dry roasted nuts or a dry mix
+                "dry" if words.next().is_none_or(|word| word.starts_with('(')) => Some(true),
                 "cooked" => Some(false),
                 _ => None,
             }
@@ -151,6 +153,8 @@ pub struct SearchResult {
     pub description: String,
     pub score: u32,
     pub brand: Option<String>,
+    /// A food from outside the diary, which has no id there.
+    pub packaged: Option<Box<crate::packaged::Packaged>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -159,6 +163,8 @@ pub struct RowMacros {
     pub protein: Option<f64>,
     pub carbs: Option<f64>,
     pub fat: Option<f64>,
+    /// For one serving, not for 100 g.
+    pub per_serving: bool,
 }
 
 impl RowMacros {
@@ -182,8 +188,9 @@ impl FoodSearch {
     }
 
     pub fn from_db(db: &Database) -> Self {
+        // It only orders equally good matches, so a search works without it.
         Self {
-            history: db.food_history(),
+            history: db.food_history().unwrap_or_default(),
         }
     }
 
@@ -207,6 +214,7 @@ impl FoodSearch {
                 description,
                 score: self.log_counts_score(food_id),
                 brand,
+                packaged: None,
             })
             .collect();
         results.sort_by_key(|r| r.food_id >= 0);

@@ -1,0 +1,155 @@
+.heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 22px;
+}
+
+.grid {
+  display: grid;
+  grid-template-areas: "diary" "nutrients" "energy" "activities";
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--gutter) 18px;
+  align-items: start;
+}
+
+.diary { grid-area: diary; min-width: 0; container-type: inline-size; }
+.nutrients { grid-area: nutrients; }
+.energy { grid-area: energy; }
+.activities { grid-area: activities; }
+.tile {
+  min-width: 0;
+  padding: var(--tile-padding);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--card-radius);
+  box-shadow: var(--tile-shadow);
+  scroll-margin-top: 12px;
+}
+:global([data-theme="sakura-glass"]) .overview {
+  background: linear-gradient(135deg, color-mix(in srgb, var(--accent) 7%, transparent), transparent 70%), var(--panel);
+  border-color: color-mix(in srgb, var(--accent) 14%, var(--border));
+}
+.mealsHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin: 15px 3px 10px;
+}
+.mealsHeader > button {
+  font: 600 13px/1.4 var(--body-font);
+  color: var(--accent);
+  border: none;
+  padding: 5px 8px;
+  border-radius: var(--control-radius);
+}
+.mealsHeader > button:hover { background: var(--surface-light); }
+.mealsHeader > div { max-width: 100%; flex-wrap: wrap; }
+.mealsHeader input { max-width: 100%; }
+
+.jumps { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 10px; }
+.jumps a {
+  color: var(--text-dim);
+  font-size: 12px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 4px 9px;
+}
+.jumps a:hover { color: var(--accent); border-color: var(--accent); }
+
+@media (min-width: 1000px) {
+  .grid {
+    grid-template-columns: minmax(0, 1fr) minmax(320px, 1fr);
+    grid-template-areas: "diary nutrients" "energy nutrients" "activities nutrients";
+    grid-template-rows: auto auto 1fr;
+  }
+  .nutrients {
+    position: sticky;
+    top: 12px;
+    max-height: calc(100dvh - 24px);
+    overflow-y: auto;
+  }
+  .jumps { display: none; }
+}
+
+@media (min-width: 1000px) {
+  :global(.desktop-shell) .heading { margin-bottom: clamp(20px, 2.25dvh, 26px); }
+  :global(.desktop-shell) .grid { column-gap: 16px; }
+  :global(.desktop-shell) .nutrients {
+    position: static;
+    max-height: none;
+    overflow: visible;
+  }
+  :global(.desktop-shell) .mealsHeader { margin-block: 10px 7px; }
+  :global(.desktop-shell) .nutrients > div > div:first-child { margin-bottom: 8px; }
+}
+
+/* Reserve enough room for two readable nutrient lists before sharing the
+   rest evenly. Keep the journal wide enough for a full serving row. */
+@media (min-width: 1300px) and (max-width: 1419px) {
+  :global(.desktop-shell[data-theme="sakura-glass"]) .grid {
+    grid-template-columns: minmax(0, 1fr) minmax(724px, 1fr);
+  }
+}
+@media (min-width: 1420px) {
+  :global(.desktop-shell) .grid {
+    grid-template-columns: minmax(0, 1fr) minmax(724px, 1fr);
+  }
+}
+@media (min-width: 1780px) {
+  :global(.desktop-shell) .grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr)) minmax(0, calc(50% - 8px));
+    grid-template-areas: "diary diary nutrients" "energy activities nutrients";
+    grid-template-rows: auto 1fr;
+    column-gap: 12px;
+  }
+  :global(.desktop-shell) .energy, :global(.desktop-shell) .activities { align-self: start; }
+}
+@container (max-width: 420px) {
+  .diary > .tile { padding-inline: 12px; }
+}
+
+/* On a phone each part has its name above its card. The energy card comes
+   first, then the meals and the journal. */
+@media (max-width: 760px) {
+  .actions { display: contents; }
+  .heading h1 { margin: 0 0 0 38px; } /* Beside the bowl. */
+  .grid { display: block; }
+  .diary {
+    display: flex;
+    flex-direction: column;
+    reading-flow: flex-visual;
+    container-type: normal;
+  }
+  .jumps { display: none; }
+  .tile {
+    padding: 0;
+    border: 0;
+    background: none;
+    box-shadow: none;
+    scroll-margin-top: calc(var(--top) + 4px);
+  }
+  .diary > .overview { display: contents; }
+  .nutrients > div > div:last-child {
+    border: 1px solid var(--border);
+    border-radius: var(--phone-radius);
+    background: var(--panel);
+    box-shadow: var(--tile-shadow);
+  }
+  .nutrients > div > div:first-child > span { display: none; }
+  .mealsHeader { flex-wrap: nowrap; justify-content: start; gap: 4px; min-height: 46px; margin: 8px 4px 2px; }
+  .mealsHeader > h2 { margin-right: auto; }
+  .mealsHeader > button { padding: 0 6px; }
+  .mealsHeader > button[data-new-meal] { display: none; }
+  .mealsHeader:has(> div > input) { flex-wrap: wrap; }
+  .mealsHeader > div:has(> input) { order: 1; width: 100%; padding-bottom: 8px; }
+  .mealsHeader > div > input { flex: 1; min-width: 0; min-height: 44px; }
+  :global([data-nutriterm][data-theme]) .grid h2:not(:global([data-meal]) *, :global([role="dialog"]) *) { text-transform: capitalize; }
+}
+@media (max-width: 359px) {
+  .heading h1 { margin: 0; }
+}

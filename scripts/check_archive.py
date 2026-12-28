@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Modified for Nutriterm 1.0 from v0.6.1 on 2026-12-20.
 """Exercise a trusted local build on its native platform, using an empty diary."""
 
 import argparse
@@ -12,7 +13,7 @@ import subprocess
 import tarfile
 import tempfile
 
-from package import DOCS
+from package import DOCS, ROOT
 
 
 def check(archive):
@@ -28,7 +29,10 @@ def check(archive):
         assert {f.name for f in members} == {f"{name}/{path}" for path in files}
         assert all(f.isfile() and f.size and not f.uname and not f.gname for f in members)
         # Check Markdown links and HTML sources, including the dark-mode wordmark.
+        assert b"GNU AFFERO GENERAL PUBLIC LICENSE" in tar.extractfile(f"{name}/LICENSE").read()
+        assert b"Apache License" in tar.extractfile(f"{name}/LICENSE-APACHE").read()
         readme = tar.extractfile(f"{name}/README.md").read().decode("utf-8")
+        assert readme == (ROOT / "TERMINAL.md").read_text(encoding="utf-8")
         images = set(re.findall(r'["(](docs/[\w.-]+\.(?:png|gif|svg|webp))', readme))
         assert images <= files, f"Missing README images: {sorted(images - files)}"
         licenses = tar.extractfile(f"{name}/THIRD_PARTY_LICENSES.txt").read()
@@ -50,6 +54,8 @@ def check(archive):
         def cli(*args):
             return json.loads(run("--json", *args))
 
+        version = run("--version").strip().split()[-1]
+        assert name.startswith(f"nutriterm-{version}-"), (name, version)
         assert cli("search", "banana")["results"][0]["food_id"] == 173944
         assert sum(s["count"] for s in cli("sources")["sources"]) == 13324
         entry = cli("log", "--id", "173944", "--meal", "Breakfast")

@@ -10,6 +10,8 @@ fn key(app: &mut App, key: KeyCode) {
 
 fn goal_screen() -> App {
     let mut app = App::new(Config::default(), Database::open_in_memory().unwrap());
+    assert_eq!(app.input_mode, InputMode::FirstRunStorage);
+    key(&mut app, KeyCode::Enter);
     assert_eq!(app.input_mode, InputMode::FirstRunDisclaimer);
     key(&mut app, KeyCode::Enter);
     assert_eq!(app.input_mode, InputMode::Normal);
@@ -259,6 +261,11 @@ fn short_profiles_scroll_above_the_scale_and_keep_clicks_aligned() {
                 let cursor = app.profile_cursor;
                 click(&mut app, 3, field as u16);
                 assert_eq!(app.profile_cursor, cursor);
+                // It was chosen, so a value that is typed is open now.
+                if app.input_mode == InputMode::EditProfile {
+                    key(&mut app, KeyCode::Esc);
+                }
+                assert_eq!(app.input_mode, InputMode::Normal);
                 if cursor == 10 {
                     break;
                 }

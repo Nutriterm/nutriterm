@@ -1,0 +1,130 @@
+/* A locked page waits out of sight with what was typed in it. Its theme and
+   its dialogs don't reach the prompt's own page either. */
+[data-nt-locked] body > :not(#nt-unlock) { display: none !important; }
+[data-nt-locked] body { background: var(--background) !important; overflow: visible !important; }
+/* Beside the notch of a phone on its side. The phone layout sees to it itself. */
+@media (min-width: 761px) {
+  body { padding-inline: env(safe-area-inset-left) env(safe-area-inset-right); }
+}
+#nt-unlock {
+  display: grid;
+  grid-template-columns: minmax(0, 438px);
+  place-content: start center;
+  gap: 20px;
+  min-height: 100vh;
+  min-height: 100dvh;
+  padding: max(24px, 50vh - 200px) 16px 24px;
+  padding-top: max(24px, 50dvh - 200px);
+  background:
+    radial-gradient(ellipse 62% 68% at 72% 0%, #57293f66, transparent),
+    radial-gradient(ellipse 40% 64% at 5% 100%, #21453d40, transparent),
+    #101015;
+  color: #fff8fc;
+  font: 14px/1.55 Inter, system-ui, sans-serif;
+  overflow-wrap: anywhere;
+}
+#nt-unlock section {
+  position: relative;
+  padding: clamp(22px, 6vw, 36px) clamp(20px, 6vw, 34px) 20px;
+  border-radius: 20px;
+  border: 1px solid #fff2fc29;
+  box-shadow: 0 16px 54px #07050c52, inset 0 1px #ffffff08;
+  background: linear-gradient(145deg, #26222c, #1a1921 76%);
+}
+#nt-unlock .unlock-blossoms {
+  position: absolute;
+  width: min(30%, 120px);
+  top: 8px;
+  right: 0;
+  pointer-events: none;
+}
+#nt-unlock h1 {
+  margin: 32px 0 8px;
+  font-size: clamp(25px, 7vw, 30px);
+  font-weight: 600;
+  line-height: 1.2;
+  letter-spacing: -.04em;
+}
+#nt-unlock section p { color: #cec7d4; text-wrap: pretty; }
+#nt-unlock h1 + p, #nt-source { text-wrap: balance; }
+#nt-unlock code { color: #a3ebd3; font-size: .96em; }
+#nt-unlock button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
+  margin-top: 24px;
+  width: 100%;
+  min-height: 48px;
+  padding: 10px;
+  border-radius: 12px;
+  background: #ff91b8;
+  color: #210914;
+  font-size: 15px;
+  font-weight: 600;
+  cursor: pointer;
+}
+#nt-unlock button:hover { background: #ffa9c6; }
+#nt-unlock button:disabled { cursor: wait; opacity: .7; }
+#nt-unlock :focus-visible { outline: 2px solid #90e8c7; outline-offset: 3px; }
+#nt-unlock #nt-message:not(:empty) { margin-top: 14px; color: #ffb2be; text-align: center; }
+#nt-open:disabled + #nt-message:not(:empty) { color: #a3ebd3; }
+#nt-unlock summary {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  min-height: 34px;
+  cursor: pointer;
+  list-style: none;
+}
+#nt-unlock summary::-webkit-details-marker { display: none; }
+#nt-unlock summary::after {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-right: 1.5px solid;
+  border-bottom: 1.5px solid;
+  transform: translateY(-2px) rotate(45deg);
+}
+#nt-unlock details[open] summary::after { transform: translateY(2px) rotate(225deg); }
+#nt-unlock section details { margin-top: 10px; color: #d4cbd9; font-size: 13px; }
+#nt-unlock section summary { min-height: 40px; font-weight: 600; }
+#nt-unlock section details p { margin: 8px 0 14px; }
+#nt-unlock dl { display: grid; grid-template-columns: auto 1fr; gap: 10px 16px; }
+#nt-unlock dt { font-weight: 600; color: #fff8fc; }
+#nt-unlock footer { text-align: center; color: #afa8b9; font-size: 12px; line-height: 1.8; }
+#nt-unlock footer a { text-decoration: underline; text-underline-offset: 3px; text-decoration-color: #afa8b980; }
+#nt-unlock :is(a, summary):hover { color: #ffafcb; }
+@media (max-width: 760px) {
+  #nt-unlock {
+    padding-right: max(20px, env(safe-area-inset-right));
+    padding-bottom: calc(24px + env(safe-area-inset-bottom));
+    padding-left: max(20px, env(safe-area-inset-left));
+    background:
+      radial-gradient(ellipse 90% 52% at 100% 0%, #57293fe0, transparent),
+      radial-gradient(ellipse 80% 44% at 0% 100%, #21453da6, transparent),
+      #101015;
+  }
+  #nt-unlock section {
+    padding: 25px 20px 8px;
+    border-color: #ff91b83d;
+    border-radius: 22px;
+    background: linear-gradient(145deg, #2d202b, #19181e 80%);
+  }
+  #nt-unlock .unlock-blossoms { width: min(31%, 108px); top: 14px; }
+  #nt-unlock h1 { margin-top: 40px; font-size: 27px; text-transform: capitalize; }
+  #nt-unlock section > p { font-size: 15px; }
+  #nt-unlock button {
+    border-radius: 15px;
+    background: linear-gradient(165deg, #ffa9c8, #ff85b1);
+    box-shadow: inset 0 1px #ffffff57;
+  }
+  #nt-unlock button:hover { background: #ffa9c6; }
+  #nt-unlock summary { min-height: 44px; }
+  #nt-unlock section summary { min-height: 48px; font-size: 14px; }
+}
+@media (max-width: 380px) {
+  #nt-unlock dl { grid-template-columns: 1fr; gap: 0; }
+  #nt-unlock dd + dt { margin-top: 8px; }
+}

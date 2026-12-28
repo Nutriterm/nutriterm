@@ -1,0 +1,25 @@
+.options { max-height: 76dvh; overflow: auto; color: var(--foreground); }
+.options h2 { font-weight: 650; font-size: 20px; }
+.options fieldset { min-width: 0; margin-top: 18px; }
+.options legend { font-size: 14px; font-weight: 550; margin-bottom: 6px; }
+.options kbd { margin-left: 4px; color: var(--text-dim); font: 12px var(--mono-font); }
+.options fieldset div { display: flex; gap: 6px; flex-wrap: wrap; }
+.options button { font-size: 13px; min-height: 36px; padding: 6px; border-radius: var(--control-radius); }
+.options fieldset button {
+  flex: 1;
+  display: grid;
+  justify-items: center;
+  gap: 4px;
+  background: var(--background);
+  border: 1px solid var(--border);
+  color: var(--text-dim);
+}
+.options button:hover { color: var(--accent); }
+.options button[aria-pressed=true] {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 10%, var(--surface));
+}
+.options p { margin: 8px 0; font-size: 13px; color: var(--text-dim); min-height: 40px; }
+.options footer { display: flex; align-items: center; justify-content: space-between; }
+.options footer button:last-child { padding-inline: 18px; background: var(--accent); color: var(--background); font-weight: 600; }

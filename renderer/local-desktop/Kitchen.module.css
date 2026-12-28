@@ -1,0 +1,153 @@
+.dialog {
+  width: min(100%, 560px);
+  max-height: calc(100dvh - 32px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  color: var(--foreground);
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.dialog header, .line, .actions, .switch {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+.dialog header {
+  justify-content: space-between;
+  border-bottom: 1px solid var(--border);
+  padding: 17px 22px;
+  background: linear-gradient(110deg, color-mix(in srgb, var(--accent) 8%, transparent), transparent);
+}
+.dialog h2 { font-size: var(--dialog-size, 21px); font-weight: 600; letter-spacing: -.02em; }
+.dialog h3 { font-size: 18px; font-weight: 600; }
+.dialog form label.calculate { display: flex; align-items: center; gap: 8px; }
+.dialog form .calculate input { width: 16px; height: 16px; accent-color: var(--accent); }
+.dialog small, .dialog p { font-size: 13px; color: var(--text-dim); }
+.dialog small { display: block; font-size: 12px; font-weight: 400; }
+.dialog header small { font-family: var(--mono-font); }
+.dialog .body {
+  display: block;
+  min-width: 0;
+  overflow-y: auto;
+  padding: 18px 22px 22px;
+}
+.body > * + *, .dialog form > * + * { margin-top: 14px; }
+.dialog label {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+  font-size: 13px;
+  color: var(--text-dim);
+}
+.dialog input, .dialog select, .dialog button {
+  border-radius: var(--control-radius, 8px);
+  color: var(--foreground);
+  font-size: 14px;
+  border: 1px solid var(--border);
+  padding: 7px 12px;
+}
+.dialog input, .dialog select {
+  background: var(--background);
+  border-color: var(--border-field);
+  width: 100%;
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+}
+.dialog button {
+  font-weight: 550;
+  cursor: pointer;
+}
+.dialog button:disabled { cursor: default; opacity: .55; }
+.dialog button:hover:enabled { background: var(--surface-light); }
+.dialog .primary { background: var(--accent); color: var(--background); }
+.dialog .primary:hover:enabled { background: color-mix(in srgb, var(--accent) 88%, var(--foreground)); }
+.dialog .danger, .dialog [role="alert"] { color: var(--danger); }
+.dialog .back { border-color: transparent; padding: 4px 0; color: var(--text-dim); }
+.dialog header button { font-size: 20px; line-height: 1; padding: 6px 10px; }
+.switch {
+  background: var(--background);
+  padding: 3px;
+  border-radius: var(--control-radius);
+  margin-bottom: 20px;
+}
+.switch button { flex: 1; color: var(--text-dim); border-color: transparent; }
+.switch button[aria-pressed="true"] {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+}
+.actions { flex-wrap: wrap; }
+.grid, .values { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 12px; }
+.values { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.dialog .line {
+  width: 100%;
+  text-align: left;
+  margin-top: 0;
+  padding: 10px 6px;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  border-radius: 0;
+}
+.dialog .line span { flex: 1; min-width: 0; }
+.dialog .line input { width: 85px; }
+.dialog .line button { padding: 3px 9px; }
+.dialog .line > small { color: var(--accent); font-variant-numeric: tabular-nums; }
+.dialog .total {
+  background: color-mix(in srgb, var(--good) 8%, transparent);
+  color: var(--good);
+  padding: 10px 12px;
+  border-radius: var(--control-radius);
+  font-family: var(--mono-font);
+  font-size: 13px;
+}
+.results {
+  max-height: 23vh;
+  overflow-y: auto;
+  padding: 4px 8px;
+  margin: 6px 0;
+  border: 1px solid var(--border);
+  border-radius: var(--control-radius);
+  background: var(--background);
+}
+.body > .rows { margin-top: 0; }
+.scroll { display: contents; } /* A phone scrolls it instead of its fieldset. */
+@media (max-width: 480px) {
+  .grid, .values { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .dialog .line { flex-wrap: wrap; gap: 5px; }
+}
+@media (max-width: 760px) {
+  :global([data-nutriterm][data-theme]) .dialog h2 { text-transform: capitalize; }
+  .scroll { display: block; }
+  .dialog .body { padding: 0; overflow: visible; }
+  .dialog button { min-height: 44px; }
+  .dialog label { gap: 7px; font-weight: 600; color: var(--foreground); }
+  .switch {
+    gap: 3px;
+    margin-bottom: 14px;
+    border: 1px solid var(--border);
+    border-radius: min(14px, calc(var(--control-radius) * 1.4));
+  }
+  .switch button { min-height: 38px; font-weight: 600; color: var(--foreground); }
+  .dialog .search { position: relative; }
+  .search svg { position: absolute; left: 14px; top: 14px; color: var(--text-dim); pointer-events: none; }
+  .dialog .search input { padding-left: 42px; background: color-mix(in srgb, var(--foreground) 3%, transparent); }
+  .rows:not(:empty) {
+    border: 1px solid var(--border);
+    border-radius: var(--tile-radius);
+    background: color-mix(in srgb, var(--foreground) 3%, transparent);
+    overflow: clip;
+  }
+  .body > * + .rows { margin-top: 14px; }
+  .dialog .rows .line { flex-wrap: nowrap; gap: 14px; min-height: 66px; padding: 10px 16px; font-size: 15px; font-weight: 400; }
+  .dialog .rows .line:last-child { border: 0; }
+  .rows .line > svg { flex: none; color: var(--good); }
+  .rows .line[data-recipe="true"] > svg { color: var(--chart-3); }
+  .rows small { font-size: 13px; }
+  .rows .line > small { display: flex; align-items: center; gap: 8px; color: var(--text-dim); }
+  .dialog .line input { width: 96px; }
+  .dialog .line button { min-width: 44px; }
+  .dialog .primary { min-height: 48px; font-size: 15px; }
+  .body > form > .primary { width: 100%; }
+  .actions > * { flex: 1; }
+  .actions > .primary { flex-basis: 100%; }
+}

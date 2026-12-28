@@ -1,0 +1,123 @@
+@import "tailwindcss";
+
+:root {
+  --background: #0a0a0a;
+  --foreground: #ededed;
+  --accent: #a6e3a1;
+  --accent-dim: #74c7a0;
+  --surface: #1a1a2e;
+  --surface-light: #242444;
+  --border: #333355;
+  /* Lighter border for form fields and switches. Their outline is what
+     shows there is a field at all, so WCAG 1.4.11 wants 3:1 against
+     what's around it: 3.57:1 on the page, 3.08:1 on --surface (the
+     modals). Same hue and chroma as --border, only lighter, so
+     decorative borders (cards, dividers) stay as they were. */
+  --border-field: #65658b;
+  /* 4.62:1 on --surface-light, the lightest surface it sits on
+     (WCAG 1.4.3 asks 4.5:1 for body text). */
+  --text-dim: #8e8e9f;
+  /* One step quieter than --text-dim, for secondary labels (units,
+     brands, column headers, drag handles). It replaces --text-dim at
+     60-70% opacity, which came out at 2.6-3.5:1. 4.65:1 on --surface,
+     5.39:1 on the page; only 4.06:1 on --surface-light, so not there. */
+  --text-faint: #848496;
+}
+
+/* Fields and switches draw their outline (or, for a switch's off
+   state, their track) from --border; point it at the field shade. */
+input,
+select,
+textarea,
+[role="switch"] {
+  --border: var(--border-field);
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-accent: var(--accent);
+  --color-accent-dim: var(--accent-dim);
+  --color-surface: var(--surface);
+  --color-surface-light: var(--surface-light);
+  --color-border: var(--border);
+  --color-text-dim: var(--text-dim);
+  --color-text-faint: var(--text-faint);
+  --font-sans: var(--font-geist-sans);
+  --font-mono: var(--font-geist-mono);
+}
+
+body {
+  background: var(--background);
+  color: var(--foreground);
+}
+
+/* Terminal-style scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+}
+::-webkit-scrollbar-track {
+  background: var(--surface);
+}
+::-webkit-scrollbar-thumb {
+  background: var(--border);
+  border-radius: 3px;
+}
+
+/* Glow effect for hero terminal */
+.terminal-glow {
+  box-shadow: 0 0 60px rgba(166, 227, 161, 0.08), 0 0 120px rgba(166, 227, 161, 0.04);
+}
+
+/* Typing cursor blink */
+@keyframes blink {
+  0%, 50% { opacity: 1; }
+  51%, 100% { opacity: 0; }
+}
+.cursor-blink {
+  animation: blink 1s step-end infinite;
+}
+
+/* Sync diagram — flow dots + hub pulse.
+   The flow-* keyframes drive the small dots that travel along the
+   connector lines between client cards, the sync hub, and the data
+   card. Two directions so the same connector reads as bidirectional
+   sync. The pulse expands a soft ring out from the hub. */
+@keyframes sync-flow-right {
+  0%   { left: 0%;   opacity: 0; }
+  15%  { opacity: 1; }
+  85%  { opacity: 1; }
+  100% { left: calc(100% - 0.5rem); opacity: 0; }
+}
+@keyframes sync-flow-left {
+  0%   { left: calc(100% - 0.5rem); opacity: 0; }
+  15%  { opacity: 1; }
+  85%  { opacity: 1; }
+  100% { left: 0%; opacity: 0; }
+}
+@keyframes sync-hub-pulse {
+  0%   { transform: scale(1);   opacity: 0.55; }
+  100% { transform: scale(1.6); opacity: 0; }
+}
+@keyframes sync-spin {
+  from { transform: rotate(0deg);   }
+  to   { transform: rotate(360deg); }
+}
+@keyframes sync-live-pip {
+  0%, 100% { opacity: 0.45; }
+  50%      { opacity: 1; }
+}
+.sync-flow-right { animation: sync-flow-right 2.4s linear infinite; }
+.sync-flow-left  { animation: sync-flow-left  2.4s linear infinite; }
+.sync-hub-pulse  { animation: sync-hub-pulse 2.4s ease-out infinite; }
+.sync-spin       { animation: sync-spin 9s linear infinite; }
+.sync-live-pip   { animation: sync-live-pip 1.6s ease-in-out infinite; }
+
+/* Sync hub — rack-server LED. Each LED stays mostly dim and briefly
+   flares to full opacity; staggered delays across rows + columns
+   make the chassis read as ambiently busy. */
+@keyframes sync-server-led {
+  0%, 70%, 100% { opacity: 0.2; }
+  25%, 35%      { opacity: 1; }
+}
+.sync-server-led { animation: sync-server-led 1.8s ease-in-out infinite; }

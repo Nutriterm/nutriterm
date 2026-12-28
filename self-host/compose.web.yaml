@@ -1,0 +1,45 @@
+# Optional overlay. Browser and sync data are kept in separate volumes.
+services:
+  sync:
+    ports:
+      - "${NUTRITERM_LISTEN:-127.0.0.1}:${NUTRITERM_WEB_PORT:-8175}:${NUTRITERM_WEB_PORT:-8175}"
+  web:
+    build:
+      context: ..
+      dockerfile: web/Dockerfile
+    environment:
+      NUTRITERM_LISTEN: "${NUTRITERM_LISTEN:-127.0.0.1}"
+      NUTRITERM_SOURCE_URL: "${NUTRITERM_SOURCE_URL:-}"
+      NUTRITERM_WEB_ORIGIN: "${NUTRITERM_WEB_ORIGIN:-}"
+      NUTRITERM_WEB_BARCODE_DOWNLOADS: "${NUTRITERM_WEB_BARCODE_DOWNLOADS:-0}"
+    network_mode: service:sync
+    depends_on:
+      sync:
+        condition: service_started
+        restart: true
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - webdiary:/data
+    tmpfs:
+      - /tmp:mode=1777,size=64m
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        umask 077
+        if [ ! -f /data/browser.key ]; then
+          /app/nutriterm-web keygen /data/browser.key
+        fi
+        set --
+        [ "$$NUTRITERM_LISTEN" = 127.0.0.1 ] || set -- --home-network
+        exec /app/nutriterm-web --container-network --port "${NUTRITERM_WEB_PORT:-8175}" \
+          --key-file /data/browser.key --assets /app/assets --data-dir /data/diary \
+          --sync-server http://127.0.0.1:8174 \
+          $${NUTRITERM_WEB_ORIGIN:+--origin "$$NUTRITERM_WEB_ORIGIN"} "$$@"
+    labels:
+      com.centurylinklabs.watchtower.enable: "false"
+volumes:
+  webdiary:

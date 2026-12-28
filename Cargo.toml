@@ -1,11 +1,12 @@
+# Modified for Nutriterm 1.0 from v0.6.1 on 2026-12-20.
 [package]
 name = "nutriterm"
-version = "0.6.1"
+version = "1.0.0"
 edition = "2021"
 rust-version = "1.89"
 authors = ["Richly Labs Inc. <contact@nutriterm.com>"]
 description = "A terminal-based TUI calorie and nutrition tracker"
-license = "Apache-2.0"
+license = "AGPL-3.0-only"
 readme = "README.md"
 publish = false
 keywords = ["nutrition", "calorie", "tracker", "tui", "terminal"]
@@ -13,8 +14,7 @@ categories = ["command-line-utilities"]
 include = [
     "/src/**/*.rs",
     "/data/activity_catalog.json",
-    "/data/sr_legacy.zip",
-    "/data/fndds.zip",
+    "/data/catalog.zip",
     "/data/supplements.json",
     "/Cargo.lock",
     "/README.md",
@@ -44,18 +44,28 @@ ratatui = { version = "0.30", features = ["crossterm"] }
 # The poll backend returns control to the UI after a terminal hangup.
 crossterm = { version = "0.29", features = ["use-dev-tty"] }
 rusqlite = { version = "0.41", features = ["bundled"] }
+semver = "1"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1.0.157"
+serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
+http = "1"
+sha2 = "0.10"
+# Already used by ureq. Checks the signature on a downloaded update.
+ring = "0.17"
+tempfile = "3"
 toml = "1.1"
 dirs = "7.0"
 # Keep the existing civil-date and timestamp formats on the compatible 0.4 fork.
 chrono = { package = "sad-chrono", version = "=0.4.48", features = ["serde"] }
 anyhow = "1"
+flate2 = "1"
 clap = { version = "4", features = ["derive"] }
 clap_complete = "4"
 csv = "1.3"
 unicode-width = "0.2"
-ureq = { version = "3", features = ["gzip"] }
+# Below 3.6, which encrypts with AWS-LC instead of ring. AWS-LC tests the
+# processor's timing first and ends the whole program if that fails, as it
+# sometimes does on a busy Windows computer.
+ureq = { version = ">=3.5.2, <3.6", features = ["gzip"] }
 zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
 uuid = { version = "1.23.2", features = ["v4"] }
 
@@ -63,13 +73,23 @@ uuid = { version = "1.23.2", features = ["v4"] }
 # Quit cleanly on SIGTERM / SIGHUP, so the terminal is restored. Already
 # in the tree through crossterm.
 signal-hook = "0.3"
+# Already used by crossterm. Reads the current user and the free disk space
+# and, on macOS, checks for a detached terminal without reading input.
+rustix = { version = "1", features = ["event", "fs", "process"] }
+# Unpacks a verified update. Used on Linux and macOS only.
+tar = { version = "0.4", default-features = false }
 
-[target.'cfg(target_os = "macos")'.dependencies]
-# Already used by crossterm. Check for a detached terminal without reading input.
-rustix = { version = "1", features = ["event"] }
+[target.'cfg(windows)'.dependencies]
+# Already used by rustix. Reads the free disk space and the system's version.
+windows-sys = { version = "0.61", features = ["Wdk_System_SystemServices", "Win32_Storage_FileSystem", "Win32_System_SystemInformation"] }
 
 [dev-dependencies]
-tempfile = "3"
+# The random sync test makes the ids in SQLite's triggers from its seed.
+rusqlite = { version = "0.41", features = ["functions"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+# Runs the real program on a terminal of its own.
+rustix = { version = "1", features = ["pty", "termios"] }
 
 [profile.release]
 lto = true

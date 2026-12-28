@@ -65,6 +65,7 @@
       {"id": "1175", "name": "Vitamin B6", "unit": "mg"},
       {"id": "1176", "name": "Biotin (B7)", "unit": "mcg"},
       {"id": "1190", "name": "Folate (DFE)", "unit": "mcg"},
+      {"id": "1177", "name": "Folate, total", "unit": "mcg"},
       {"id": "1186", "name": "Folic acid", "unit": "mcg"},
       {"id": "1178", "name": "Vitamin B12", "unit": "mcg"}
     ],

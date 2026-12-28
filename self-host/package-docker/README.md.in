@@ -1,0 +1,53 @@
+# Nutriterm For Docker
+
+**@VERSION@ · x86-64 and ARM64**
+
+Keep a food diary in your browser and sync it with the Nutriterm apps. One installation holds one person’s diary.
+
+## Start
+
+You need [Docker with Compose 2.17 or newer](https://docs.docker.com/compose/install/). Check that `docker ps` works without `sudo`. In this folder, run
+
+```sh
+docker compose up -d &&
+sh transfer.sh browser-key &&
+sh transfer.sh pair webhost
+```
+
+1. Open [http://127.0.0.1:8175](http://127.0.0.1:8175) on the same computer.
+2. Choose the `browser.key` file from the folder printed by the second command.
+3. Pick **Self-hosted** and choose `webhost.token` from the folder printed by the third, or pick **Standalone** to keep only a browser diary.
+
+**Keep both files private.** They give access to your diary.
+
+**Sync only?** Change `.env` to `COMPOSE_FILE=compose.yaml` and run just the first command.
+
+Nutriterm starts again with Docker. Only this computer can reach it. **For phones and computers at home**, add the line `NUTRITERM_LISTEN=0.0.0.0` to `.env` and run `docker compose up -d` again. Then use this computer’s address, such as `http://192.168.1.20:8174`. Plain HTTP isn’t encrypted, so others on your network could read your diary. The [full guide](https://github.com/Nutriterm/nutriterm/blob/v@VERSION@/docs/self-hosting.md) covers phones, other computers and other ports.
+
+## Upgrade
+
+Extract the new release beside this one and run this from the **new** folder.
+
+```sh
+sh transfer.sh upgrade
+```
+
+It downloads the new version, saves a full backup in `private` and switches over with the same ports and settings. If the download or the backup fails, your current version keeps running.
+
+Coming from a copy you built yourself? It works the same way. If `docker compose ls -a` shows a project name other than `nutriterm`, first run `export COMPOSE_PROJECT_NAME=that-name`.
+
+## Back Up
+
+```sh
+docker compose stop
+sh transfer.sh backup
+docker compose start
+```
+
+It saves the web diary, the synced copy and your keys, and prints the folder. Copy that folder to another disk. `sh transfer.sh restore FOLDER` brings it back into a new project.
+
+The web diary also keeps up to five daily backups. Add a date, such as `sh transfer.sh backup 2026-03-06`, to use the one from that day.
+
+## License
+
+Nutriterm uses [GNU AGPL version 3 only](LICENSE). The source for this version is at [github.com/Nutriterm/nutriterm](https://github.com/Nutriterm/nutriterm/tree/v@VERSION@). License texts for everything in the images are inside them, under `/licenses` and `/app`. If you serve the web diary to other people, set `NUTRITERM_SOURCE_URL` to that version’s source download.

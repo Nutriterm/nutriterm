@@ -1,0 +1,158 @@
+/* Keep the fixed search dialog outside query containers, including
+   browsers where those establish a new containing block. */
+.list, .tools { container-type: inline-size; }
+.activities .counted { color: var(--good); font-size: 13px; }
+
+.tools {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+}
+.tools button {
+  min-height: 38px;
+  border-radius: var(--control-radius);
+  font-size: 13px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  border: 1px solid var(--border);
+  color: var(--text-dim);
+  background: var(--background);
+  text-align: left;
+}
+.tools button:last-child {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 8%, var(--surface));
+  font-weight: 550;
+}
+.tools button:hover { color: var(--accent); border-color: var(--accent); }
+.tools svg { flex: none; }
+
+.list { margin-top: 8px; }
+.item {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 95px minmax(76px, auto) 32px;
+  align-items: center;
+  gap: 10px;
+  border-top: 1px solid var(--border);
+  padding: 5px 0;
+}
+.item:last-child { padding-bottom: 0; }
+/* The icon stands beside both lines, so a row is as tall as without it. */
+.list .item { position: relative; padding-inline-start: 45px; }
+.sport {
+  position: absolute;
+  inset-block: 5px;
+  inset-inline-start: 0;
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  margin-block: auto;
+  border-radius: min(var(--control-radius) * 1.25, 11px);
+  color: var(--text-dim);
+  background: color-mix(in srgb, var(--foreground) 4%, transparent);
+}
+.item[data-included="true"] .sport { color: var(--good); background: color-mix(in srgb, var(--good) 9%, transparent); }
+.item:last-child .sport { bottom: 0; }
+.name { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 8px; font-weight: 500; overflow-wrap: anywhere; }
+.name small, .status { font-size: 12px; font-weight: 400; color: var(--text-dim); }
+.status { display: flex; align-items: center; gap: 6px; }
+.status svg { width: 14px; height: 14px; }
+.item[data-included="true"] .status { color: var(--good); }
+.item[data-included="false"] { color: var(--text-dim); }
+.value {
+  text-align: right;
+  font: 500 13px/1.4 var(--mono-font);
+  white-space: nowrap;
+}
+.remove {
+  width: 32px;
+  height: 32px;
+  border-radius: var(--control-radius);
+  color: var(--text-dim);
+  font-size: 18px;
+}
+.remove:hover { background: var(--surface-light); color: var(--danger); }
+.remove:disabled { opacity: .4; }
+
+:global([data-theme="sakura-glass"]) .activities > div:first-child svg { color: var(--chart-2); }
+:global([data-theme="sakura-glass"]) .tools button:first-child {
+  background: color-mix(in srgb, var(--background) 38%, transparent);
+}
+:global([data-theme="sakura-glass"]) .activities .counted {
+  padding: 4px 8px;
+  border-radius: var(--control-radius);
+  background: color-mix(in srgb, var(--good) 10%, transparent);
+}
+:global([data-theme="sakura-glass"]) .item { padding-top: 9px; }
+:global([data-theme="sakura-glass"]) .sport { top: 9px; }
+:global([data-theme="sakura-glass"]) .list { margin-top: 12px; }
+
+@container (max-width: 460px) {
+  .item {
+    grid-template-columns: minmax(0, 1fr) auto 32px;
+    grid-template-areas: "name kcal remove" "status kcal remove";
+    gap: 4px 8px;
+    padding-block: 9px;
+  }
+  .name { grid-area: name; }
+  .status { grid-area: status; }
+  .value { grid-area: kcal; }
+  .remove { grid-area: remove; }
+  .sport { top: 9px; bottom: 9px; width: 35px; height: 35px; }
+}
+@container (max-width: 375px) {
+  .tools button { font-size: 12px; padding-inline: 8px; gap: 5px; }
+}
+@container (max-width: 325px) {
+  .list .item { padding-inline-start: 36px; }
+  .sport { width: 28px; height: 30px; }
+}
+
+@media (max-width: 760px) {
+  .activities { position: relative; }
+  .activities > div:first-child > :is(svg, .counted) { display: none; }
+  .tools {
+    position: absolute;
+    inset: 1px 4px auto auto;
+    display: flex;
+    flex-direction: row-reverse;
+    gap: 4px;
+    container-type: normal;
+  }
+  :global([data-theme]) .tools button {
+    min-height: 44px;
+    gap: 5px;
+    padding: 0 0 0 9px;
+    border: 0;
+    background: none;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--accent);
+  }
+  :global([data-theme]) .activities .list {
+    margin: 0;
+    padding: 0 15px;
+    border: 1px solid var(--border);
+    border-radius: var(--phone-radius);
+    background: var(--panel);
+    box-shadow: var(--tile-shadow);
+  }
+  .list .item {
+    grid-template: "name kcal remove" "status kcal remove" / minmax(0, 1fr) auto 34px;
+    gap: 2px 4px;
+    padding-block: 11px;
+    padding-inline-start: 37px;
+  }
+  .item:first-child { border-top: 0; }
+  .name { grid-area: name; font-weight: 400; font-size: 15px; }
+  .name button::after { content: ""; position: absolute; inset: 0 44px 0 0; } /* The whole line edits it. */
+  .name button svg { display: none; }
+  .status { grid-area: status; font-size: 13px; }
+  .status svg { display: none; }
+  .value { grid-area: kcal; font: 400 14px/1.4 var(--body-font); color: var(--text-dim); }
+  .remove { grid-area: remove; justify-self: end; width: 44px; height: 44px; margin-right: -13px; font-size: 20px; }
+  :global([data-theme]) .item .sport { inset-block: 0; width: 26px; height: 26px; background: none; }
+}

@@ -1,3 +1,4 @@
+// Modified for Nutriterm 1.0 from v0.6.1 on 2026-12-20.
 //! End-to-end CSV and catalog checks. These use only synthetic exports.
 use nutriterm::db::Database;
 use nutriterm::import_csv::{
@@ -315,6 +316,8 @@ fn replace_is_per_category_and_date_and_rejects_bad_components() {
     for invalid in [
         "Date,Meal\n2026-02-03,Lunch\n",
         "Date,Meal,Calories\n2026-02-30,Lunch,300\n",
+        "Date,Meal,Calories\n2026-02-03,Quick Add,-120\n",
+        "Date,Meal,Calories\n2026-02-03,Lu\u{1b}nch,120\n",
         "Date,Meal,Calories\n02/03/2026,Lunch,300\n",
     ] {
         let err = persist_import(
@@ -407,6 +410,96 @@ fn validation_reports_file_and_line_and_keeps_old_data() {
     }
 }
 
+/// A removed food keeps its row for the days that used it.
+#[test]
+fn a_removed_food_comes_back_without_changing_past_days() {
+    let export = |kcal: u32| {
+        let rows = format!("Food ID,Food Name,Amount,Energy (kcal)\n71,Blue bowl,100 g,{kcal}\n");
+        parse(
+            ImportSource::Cronometer,
+            &[("Cronometer_Food_Export.csv", &rows)],
+        )
+    };
+    for (mode, used) in [
+        (ImportMode::Skip, true),
+        (ImportMode::Replace, true),
+        (ImportMode::Append, true),
+        (ImportMode::Skip, false),
+    ] {
+        let mut db = Database::open_in_memory().unwrap();
+        persist_import(
+            &mut db,
+            ImportSource::Cronometer,
+            ImportMode::Skip,
+            &export(90),
+        )
+        .unwrap();
+        let food = db.search_foods("Blue bowl", 5)[0].0;
+        let day = "2026-02-03".parse().unwrap();
+        if used {
+            db.add_diary_entry(day, "Lunch", food, 1.0, None, 100.0)
+                .unwrap();
+        }
+        assert!(db.delete_custom_food(food).unwrap());
+        assert!(db.search_foods("Blue bowl", 5).is_empty());
+        persist_import(&mut db, ImportSource::Cronometer, mode, &export(400)).unwrap();
+        let found = db.search_foods("Blue bowl", 5);
+        assert_eq!(found.len(), 1);
+        let kcal = if used { 90.0 } else { 400.0 };
+        assert_eq!(
+            db.search_macros(found[0].0).unwrap().kcal,
+            Some(kcal),
+            "{mode:?}"
+        );
+        if used {
+            assert_eq!(diary(&db)[0].calories, Some(90.0), "{mode:?}");
+        }
+    }
+}
+
+/// Version 0.6.1 kept a serving without a weight as a real 100 g.
+#[test]
+fn an_upgrade_counts_older_servings_that_have_no_weight() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    let mut db = Database::open(Some(&path)).unwrap();
+    let rows = "Date,Name,Meal,Quantity,Units,Calories\n2026-02-03,Walnuts,Lunch,1,oz,185\n\
+        2026-02-03,Bread,Lunch,50,g,130\n2026-02-03,Rice,Lunch,1,cup,200\n";
+    let files = parse(ImportSource::Loseit, &[("food-logs.csv", rows)]);
+    persist_import(&mut db, ImportSource::Loseit, ImportMode::Skip, &files).unwrap();
+    db.conn()
+        .execute_batch(
+            "UPDATE food_portions SET unit = description;
+             UPDATE diary_entries SET gram_weight = 56.7
+              WHERE food_id = (SELECT id FROM foods WHERE description = 'Walnuts');",
+        )
+        .unwrap();
+    let food = |db: &Database, name: &str| db.search_foods(name, 1)[0].0;
+    let rice = food(&db, "Rice");
+    db.create_recipe("Bowl", &[(rice, 100.0)], 1.0).unwrap();
+    db.conn()
+        .execute("UPDATE schema_version SET version = 1", [])
+        .unwrap();
+    drop(db);
+
+    Database::upgrade_diary(&path).unwrap();
+    let db = Database::open(Some(&path)).unwrap();
+    let counted = |name: &str| {
+        let portions = db.get_food_portions(food(&db, name)).unwrap();
+        assert_eq!(portions.len(), 1);
+        nutriterm::food::per_serving(&portions)
+    };
+    assert_eq!(
+        ["Walnuts", "Bread", "Rice"].map(counted),
+        [true, false, false]
+    );
+    let entries = diary(&db);
+    let walnuts = entries.iter().find(|e| e.food_name == "Walnuts").unwrap();
+    assert_eq!(walnuts.serving_unit.as_deref(), Some("1 oz"));
+    assert!((walnuts.serving_qty - 0.567).abs() < 1e-9);
+    assert!((walnuts.calories.unwrap() - 104.895).abs() < 1e-6);
+}
+
 #[test]
 fn notes_on_one_day_are_preserved() {
     let parsed = parse(
@@ -458,10 +551,10 @@ fn supplement_units_preserve_valid_rows_and_reject_invalid_amounts() {
         {"ingredientGroup":"Vitamin C","quantity":[{"quantity":1,"unit":"IU"}]}
     ]}]"#;
     std::fs::write(&path, data.replace(":400,", ":-400,")).unwrap();
-    assert!(nutriterm::import::dsld::import_from_cache(db.conn(), &path).is_err());
+    assert!(nutriterm::import::dsld::import_from_file(db.conn(), &path).is_err());
     assert!(!db.has_source("dsld"));
     std::fs::write(&path, data).unwrap();
-    let report = nutriterm::import::dsld::import_from_cache(db.conn(), &path).unwrap();
+    let report = nutriterm::import::dsld::import_from_file(db.conn(), &path).unwrap();
     assert_eq!(report.imported, 1);
     assert_eq!(report.skipped_labels, 1);
     assert_eq!(report.skipped_nutrients, 2);

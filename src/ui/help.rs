@@ -1,3 +1,4 @@
+// Modified for Nutriterm 1.0 from v0.6.1 on 2026-12-20.
 //! In-app help overlay (`?`).
 //!
 //! Barebones reference card — two columns of (key, description) pairs
@@ -27,12 +28,12 @@ const CHROME_ROWS: u16 = 4;
 
 pub fn view_help_line_count(view: View) -> usize {
     let view_specific = match view {
-        View::Diary => 21, // 1 blank + 1 group + 4 + 1 + 1 + 6 + 1 + 1 + 5
+        View::Diary => 25, // 1 blank + 1 group + 4 + 1 + 1 + 10 + 1 + 1 + 5
         View::Dashboard => 8,
         View::Trends => 22,
         View::Profile => 19, // 1 + 1 + 4 + 1 + 1 + 6 + 1 + 1 + 3
     };
-    let global_tail = 7; // 1 blank + 1 group + 5 entries
+    let global_tail = 8; // 1 blank + 1 group + 6 entries
     view_specific + global_tail
 }
 
@@ -112,6 +113,7 @@ pub fn render(f: &mut Frame, app: &App, area: Rect) {
         ),
         Span::styled(": close", Style::default().fg(app.theme.fg_dim)),
     ]);
+    super::popup::hints(app, chunks[2], &footer);
     f.render_widget(Paragraph::new(footer), chunks[2]);
 }
 
@@ -156,8 +158,9 @@ pub fn view_help_lines(app: &App, view: View) -> Vec<Line<'static>> {
     // view) so adding a new global key only updates one place.
     lines.push(blank());
     lines.push(group("Global", dim));
-    lines.push(kv("/", "Search foods", key, body));
+    lines.push(kv("/", "Search by food name or barcode", key, body));
     lines.push(kv("o", "Options", key, body));
+    lines.push(kv("o u", "Check for updates", key, body));
     lines.push(kv("1 / 2 / 3 / 4", "Switch view", key, body));
     lines.push(kv("?", "Toggle help", key, body));
     lines.push(kv("q", "Quit", key, body));
@@ -175,10 +178,19 @@ fn diary_lines(key: Style, body: Style, dim: Style) -> Vec<Line<'static>> {
         blank(),
         group("Diary actions", dim),
         kv("a", "Add food", key, body),
+        kv(
+            "r, then 1-9 or Enter",
+            "Repeat a food, last serving",
+            key,
+            body,
+        ),
+        kv("A", "Add calories only", key, body),
         kv("e", "Edit serving", key, body),
         kv("d", "Delete entry / meal", key, body),
         kv("m", "Move entry to another meal", key, body),
         kv("c", "Day actions menu", key, body),
+        kv("F8", "Sync now or set up self-hosting", key, body),
+        kv("o s", "Sync settings and preview", key, body),
         kv("Enter", "Open / edit row under cursor", key, body),
         blank(),
         group("Clipboard & undo", dim),
@@ -199,7 +211,7 @@ fn nutrients_lines(key: Style, body: Style, dim: Style) -> Vec<Line<'static>> {
         kv("t", "Jump to today", key, body),
         group("Coverage", dim),
         kv("—", "No reported value", key, body),
-        kv("1/2", "Reported for 1 of 2 entries", key, body),
+        kv("+?", "Some foods have no value", key, body),
     ]
 }
 

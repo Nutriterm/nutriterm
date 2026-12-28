@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Nutriterm
+Comment=Track nutrition offline or with self-hosted sync
+Exec=nutriterm-desktop
+Icon=nutriterm-desktop
+Terminal=false
+Categories=Utility;

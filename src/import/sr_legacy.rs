@@ -5,31 +5,10 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection};
 
-use super::{find_csv_prefix, read_zip_file, rebuild_fts};
-
-const SR_LEGACY_ZIP: &[u8] = include_bytes!("../../data/sr_legacy.zip");
+use super::{begin_import, find_csv_prefix, read_zip_file, rebuild_fts};
 
 const USDA_ZIP_URL: &str =
     "https://fdc.nal.usda.gov/fdc-datasets/FoodData_Central_sr_legacy_food_csv_2018-04.zip";
-
-/// Import the embedded SR Legacy database (no network required).
-#[allow(dead_code, reason = "standalone library importer")]
-pub fn import_embedded(conn: &Connection) -> Result<()> {
-    import_from_zip(conn, std::io::Cursor::new(SR_LEGACY_ZIP))
-}
-
-pub(super) fn insert_embedded(tx: &rusqlite::Transaction<'_>) -> Result<()> {
-    insert_zip(tx, std::io::Cursor::new(SR_LEGACY_ZIP))
-}
-
-/// Diary imports may precede installation of the food catalog.
-pub(crate) fn ensure_nutrient_definitions(conn: &Connection) -> Result<()> {
-    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(SR_LEGACY_ZIP))?;
-    let prefix = find_csv_prefix(&archive)?;
-    let csv = read_zip_file(&mut archive, &format!("{prefix}nutrient.csv"))?;
-    import_nutrients(conn, &csv)?;
-    Ok(())
-}
 
 /// Download the USDA SR Legacy CSV zip and import into the database.
 pub fn download_and_import(conn: &Connection) -> Result<()> {
@@ -52,7 +31,7 @@ pub fn download_and_import(conn: &Connection) -> Result<()> {
 
 /// Import USDA data from a zip file (in-memory or on disk).
 pub fn import_from_zip<R: Read + Seek>(conn: &Connection, reader: R) -> Result<()> {
-    let tx = conn.unchecked_transaction()?;
+    let tx = begin_import(conn)?;
     insert_zip(&tx, reader)?;
     rebuild_fts(&tx)?;
     tx.commit()?;
@@ -99,7 +78,7 @@ pub fn import_from_dir(conn: &Connection, dir: &Path) -> Result<()> {
     let measure_unit_csv = std::fs::read_to_string(dir.join("measure_unit.csv"))
         .context("Failed to read measure_unit.csv")?;
 
-    let tx = conn.unchecked_transaction()?;
+    let tx = begin_import(conn)?;
     import_data(
         &tx,
         &nutrient_csv,
@@ -123,17 +102,7 @@ fn import_data(
     portion_csv: &str,
     measure_unit_csv: &str,
 ) -> Result<()> {
-    // Get or create the sr_legacy source
-    let now = chrono::Local::now().to_rfc3339();
-    conn.execute(
-        "INSERT OR IGNORE INTO food_sources (code, name, version, imported_at) VALUES (?1, ?2, ?3, ?4)",
-        params!["sr_legacy", "USDA SR Legacy", "2018-04", now],
-    )?;
-    let source_id: i64 = conn.query_row(
-        "SELECT id FROM food_sources WHERE code = 'sr_legacy'",
-        [],
-        |row| row.get(0),
-    )?;
+    let source_id = register_source(conn)?;
 
     import_nutrients(conn, nutrient_csv)?;
     import_categories(conn, category_csv)?;
@@ -142,6 +111,20 @@ fn import_data(
     let units = parse_measure_units(measure_unit_csv)?;
     import_portions(conn, portion_csv, &units)?;
     Ok(())
+}
+
+/// Get or create the sr_legacy source.
+pub(super) fn register_source(conn: &Connection) -> Result<i64> {
+    let now = chrono::Local::now().to_rfc3339();
+    conn.execute(
+        "INSERT OR IGNORE INTO food_sources (code, name, version, imported_at) VALUES (?1, ?2, ?3, ?4)",
+        params!["sr_legacy", "USDA SR Legacy", "2018-04", now],
+    )?;
+    Ok(conn.query_row(
+        "SELECT id FROM food_sources WHERE code = 'sr_legacy'",
+        [],
+        |row| row.get(0),
+    )?)
 }
 
 fn import_nutrients(conn: &Connection, csv_data: &str) -> Result<usize> {

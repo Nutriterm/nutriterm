@@ -1,23 +1,39 @@
+// Modified for Nutriterm 1.0 from v0.6.1 on 2026-12-20.
 pub(crate) mod create_food;
 pub mod dashboard;
+mod details;
 pub mod diary;
-mod first_run;
+pub(crate) mod first_run;
 pub mod help;
 mod legal;
+mod notice;
+pub(crate) mod options;
+pub(crate) mod popup;
 pub mod profile;
+pub(crate) mod quick_log;
+mod serving;
+mod sync_panel;
+mod targets;
 pub(crate) mod trends;
+mod updates;
 
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use crossterm::event::KeyCode;
+use popup::Hit;
+use ratatui::layout::{Constraint, Direction, Layout, Margin, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Tabs};
 use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
 
-use crate::app::{App, FlashTarget, HoverDescription, HoverNutrient, InputMode, View};
+use crate::app::online::{Answer, Row};
+use crate::app::{
+    App, FlashTarget, HoverDescription, HoverNutrient, InputMode, PendingDelete, View,
+};
+use crate::numbers;
 
 /// Format a large number with comma separators: 13324 → "13,324".
-fn format_count(n: i64) -> String {
+pub(crate) fn format_count(n: i64) -> String {
     let s = n.to_string();
     let mut out = String::with_capacity(s.len() + s.len() / 3);
     for (i, c) in s.chars().enumerate() {
@@ -31,21 +47,72 @@ fn format_count(n: i64) -> String {
 
 /// Minimum terminal dimensions below which the UI degrades too much
 /// to be usable. We show a message instead of a broken layout.
-const MIN_COLS: u16 = 60;
-const MIN_ROWS: u16 = 16;
+pub(crate) const MIN_COLS: u16 = 60;
+pub(crate) const MIN_ROWS: u16 = 16;
 /// Below this width, the diary nutrient sidebar is hidden to give the
 /// diary entries more room.
 const SIDEBAR_COLLAPSE_W: u16 = 100;
 
+/// The diary, and the nutrient sidebar beside it on a wide terminal.
+fn diary_columns(area: Rect) -> std::rc::Rc<[Rect]> {
+    let widths: &[u16] = if area.width < SIDEBAR_COLLAPSE_W {
+        &[100]
+    } else {
+        &[65, 35]
+    };
+    Layout::horizontal(Constraint::from_percentages(widths.iter().copied())).split(area)
+}
+
+/// Where the nutrient sidebar starts, which is past the edge of a narrow
+/// terminal.
+pub(crate) fn sidebar_start(term_w: u16) -> u16 {
+    diary_columns(Rect::new(0, 0, term_w, 1))[0].width
+}
+
 // Clear also resets a popup's colors, so restore the same canvas underneath it.
 fn clear(f: &mut Frame, app: &App, area: Rect) {
+    app.popup.borrow_mut().cover(area);
+    // A diary icon can straddle the left edge. Its second cell would hide the border.
+    if let Some(x) = area.x.checked_sub(1) {
+        for y in area.top()..area.bottom() {
+            let cell = f.buffer_mut().cell_mut((x, y));
+            if let Some(cell) = cell.filter(|cell| cell.symbol().width() > 1) {
+                cell.reset();
+                cell.set_style(app.theme.base());
+            }
+        }
+    }
     f.render_widget(Clear, area);
     f.buffer_mut().set_style(area, app.theme.base());
+}
+
+/// One line of `area`, empty below its end.
+fn line_at(area: Rect, line: usize) -> Rect {
+    let y = area.y.saturating_add(line as u16);
+    Rect::new(area.x, y, area.width, 1).intersection(area)
+}
+
+/// Draws the lines of a popup, the last of which names its keys.
+fn render_with_keys(f: &mut Frame, app: &App, area: Rect, lines: Vec<Line>) {
+    if let Some((keys, above)) = lines.split_last() {
+        popup::hints(app, line_at(area, above.len()), keys);
+    }
+    f.render_widget(Paragraph::new(lines), area);
+}
+
+/// Draws the rows of a list. A click on one is for the row it stands for.
+fn render_rows(f: &mut Frame, app: &App, area: Rect, first: usize, lines: Vec<Line>) {
+    let mut drawn = app.popup.borrow_mut();
+    for line in 0..lines.len() {
+        drawn.add(line_at(area, line), Hit::Row(first + line));
+    }
+    f.render_widget(Paragraph::new(lines), area);
 }
 
 pub fn render(f: &mut Frame, app: &App) {
     let size = f.area();
     f.buffer_mut().set_style(size, app.theme.base());
+    app.begin_frame();
 
     // Guard: if terminal is too small, show a resize message instead
     // of rendering a broken layout.
@@ -95,20 +162,8 @@ pub fn render(f: &mut Frame, app: &App) {
 
             diary::render_summary(f, app, summary_split[0]);
 
-            // On narrow terminals (< SIDEBAR_COLLAPSE_W), hide the
-            // nutrient sidebar and give the diary the full width.
             let show_sidebar = size.width >= SIDEBAR_COLLAPSE_W;
-            let cols = if show_sidebar {
-                Layout::default()
-                    .direction(Direction::Horizontal)
-                    .constraints([Constraint::Percentage(65), Constraint::Percentage(35)])
-                    .split(summary_split[1])
-            } else {
-                Layout::default()
-                    .direction(Direction::Horizontal)
-                    .constraints([Constraint::Percentage(100)])
-                    .split(summary_split[1])
-            };
+            let cols = diary_columns(summary_split[1]);
 
             // Diary column: split vertically to fit water bar at bottom.
             // When the water tracker is hidden, the diary area takes the
@@ -136,13 +191,24 @@ pub fn render(f: &mut Frame, app: &App) {
         View::Profile => profile::render(f, app, chunks[content_idx]),
     }
 
+    if popup::framed(app.input_mode) {
+        // Keep the diary visible for context, with only the dialog's shortcuts active.
+        let behind = Rect::new(0, 0, size.width, chunks[status_idx].y);
+        f.buffer_mut()
+            .set_style(behind, Style::new().add_modifier(Modifier::DIM));
+    }
+    if app.input_mode.first_run() {
+        first_run::render(f, app, size);
+        return;
+    }
+
     render_status_bar(f, app, chunks[status_idx]);
 
     if app.input_mode == InputMode::Legal {
         legal::render(f, app, size);
     }
-    if app.input_mode == InputMode::FirstRunDisclaimer {
-        first_run::render_disclaimer(f, app, size);
+    if app.input_mode == InputMode::Details {
+        details::render(f, app, size);
     }
 
     if app.show_help {
@@ -153,8 +219,16 @@ pub fn render(f: &mut Frame, app: &App) {
         render_search_overlay(f, app, size);
     }
 
+    if app.input_mode == InputMode::Repeat {
+        quick_log::render_repeat(f, app, size);
+    }
+
+    if app.input_mode == InputMode::QuickCalories {
+        quick_log::render_quick_calories(f, app, size);
+    }
+
     if app.input_mode == InputMode::ConfirmServing {
-        render_confirm_serving(f, app, size);
+        serving::render(f, app, size);
     }
 
     if app.input_mode == InputMode::WeightInput {
@@ -179,18 +253,6 @@ pub fn render(f: &mut Frame, app: &App) {
 
     if app.input_mode == InputMode::ActivityCatalogSearch {
         render_activity_catalog_overlay(f, app, size);
-    }
-
-    if app.input_mode == InputMode::EditServing {
-        render_edit_serving(f, app, size);
-    }
-
-    if app.input_mode == InputMode::SelectMeal {
-        render_meal_selector(f, app, size);
-    }
-
-    if app.input_mode == InputMode::WaterInput {
-        render_water_input(f, app, size);
     }
 
     if app.input_mode == InputMode::RenameMeal {
@@ -229,6 +291,8 @@ pub fn render(f: &mut Frame, app: &App) {
 
     if app.input_mode == InputMode::ApplyDayTemplate
         || app.input_mode == InputMode::ConfirmReplaceWithTemplate
+        || app.input_mode == InputMode::ConfirmDeleteEntry
+            && matches!(app.pending_delete, Some(PendingDelete::Template { .. }))
     {
         render_day_template_picker(f, app, size);
     }
@@ -255,13 +319,19 @@ pub fn render(f: &mut Frame, app: &App) {
     }
 
     if app.input_mode == InputMode::Options {
-        render_options(f, app, size);
+        options::render(f, app, size);
+    }
+    if app.input_mode == InputMode::Updates {
+        updates::render(f, app, size);
+    }
+    if app.input_mode == InputMode::Sync {
+        sync_panel::render(f, app, size);
     }
 
     if app.input_mode == InputMode::NutrientTargets
         || app.input_mode == InputMode::NutrientTargetEdit
     {
-        render_nutrient_targets(f, app, size);
+        targets::render(f, app, size);
     }
 
     // Nutrient hover tooltip (food breakdown)
@@ -321,33 +391,10 @@ fn render_tabs(f: &mut Frame, app: &App, area: Rect) {
         " nutriterm ".to_string()
     };
 
-    // Date navigation on the right side of the tab bar, shown for
-    // date-dependent views (Diary + Dashboard). Format adapts to
-    // available width:
-    //   Wide (≥60):  "◀ Wednesday, April 16, 2026 ▶"
-    //   Medium (≥40): "◀ Apr 16, 2026 ▶"
-    //   Narrow:       "◀ 04/16 ▶"
+    // The date title doubles as a calendar button.
     let show_date = matches!(app.view, View::Diary | View::Dashboard);
     let date_title = if show_date {
-        let is_today = app.selected_date == chrono::Local::now().date_naive();
-        let today_tag = if is_today { " (today)" } else { "" };
-        let w = area.width as usize;
-        let date_text = if w >= 80 {
-            format!(
-                " ◀ {}{} ▶ ",
-                app.selected_date.format("%A, %B %-d, %Y"),
-                today_tag
-            )
-        } else if w >= 50 {
-            format!(
-                " ◀ {}{} ▶ ",
-                app.selected_date.format("%b %-d, %Y"),
-                today_tag
-            )
-        } else {
-            format!(" ◀ {} ▶ ", app.selected_date.format("%m/%d"))
-        };
-        Some(date_text)
+        Some(app.date_title(area.width))
     } else if app.view == View::Trends {
         let selected =
             chrono::Local::now().date_naive() - chrono::Duration::days(app.chart_day as i64);
@@ -355,7 +402,7 @@ fn render_tabs(f: &mut Frame, app: &App, area: Rect) {
         Some(format!(
             " {mode} · {}d · {} ",
             app.chart_days(),
-            selected.format("%a, %b %-d")
+            app.short_date(selected)
         ))
     } else {
         None
@@ -399,7 +446,7 @@ fn render_tabs(f: &mut Frame, app: &App, area: Rect) {
 
 pub const WATER_CUP_ML: i32 = 250;
 pub const WATER_SAFE_MAX_ML: i32 = 5000;
-pub const WATER_MAX_ML: i32 = 10000;
+pub const WATER_MAX_ML: i32 = numbers::WATER_DAY_ML.max as i32;
 
 /// Fixed layout: " 💧 " = 4 chars, then BAR_WIDTH chars of slider, then label + buttons
 fn render_water_bar(f: &mut Frame, app: &App, area: Rect) {
@@ -410,9 +457,10 @@ fn render_water_bar(f: &mut Frame, app: &App, area: Rect) {
     let bar_y = area.y + area.height / 2; // middle row
     let bar_area = Rect::new(area.x, bar_y, area.width, 1);
 
-    let water_ml = app.db.daily_water(app.selected_date);
+    let shown = app.water_shown();
+    let water_ml = shown.unwrap_or_default();
     let target_ml = app.water_target_ml();
-    let water_l = water_ml as f64 / 1000.0;
+    let water_l = crate::food::display_value(shown.map(|ml| ml as f64 / 1000.0), 1);
     let target_l = target_ml as f64 / 1000.0;
     let over_safe = water_ml > WATER_SAFE_MAX_ML;
     let met = water_ml >= target_ml;
@@ -427,7 +475,7 @@ fn render_water_bar(f: &mut Frame, app: &App, area: Rect) {
     // Fixed layout with known positions:
     // " 💧 " (3 visible chars + emoji) | slider | " X.XL/X.XL " | " [-] [+] "
     let prefix = " 💧 "; // 4 cols (emoji is 2-wide)
-    let suffix_label = format!(" {:.1}L/{:.1}L ", water_l, target_l);
+    let suffix_label = format!(" {water_l}L/{target_l:.1}L ");
     let suffix_btns = " [-] [+] ";
     let suffix_len = suffix_label.len() + suffix_btns.len();
 
@@ -486,8 +534,8 @@ pub fn water_bar_y(term_h: u16) -> u16 {
 /// the user's current daily water target (used to size the suffix
 /// label so the slider width matches what render_water_bar draws).
 pub fn water_bar_layout(term_w: u16, water_ml: i32, target_ml: i32) -> (u16, u16, u16, u16) {
-    // The water bar is within the diary column (65% of terminal)
-    let diary_w = (term_w as f64 * 0.65) as u16;
+    // The water bar is within the diary column
+    let diary_w = sidebar_start(term_w);
 
     // Match the render spans: " 💧 " | slider | suffix_label | " " | "[-]" | " " | "[+]" | " "
     let prefix_w = 4u16; // " 💧 " = space + 2-wide emoji + space
@@ -513,7 +561,45 @@ pub fn water_bar_layout(term_w: u16, water_ml: i32, target_ml: i32) -> (u16, u16
 
     (slider_start, slider_end, minus_x, plus_x)
 }
+/// What the app last had to say.
+fn message(app: &App) -> Option<&str> {
+    app.status_msg.as_deref().or(app.read_error())
+}
+
+/// Whether a message says that something didn't work.
+fn trouble(msg: &str) -> bool {
+    [
+        "Couldn't save",
+        "Couldn't read",
+        "Changed elsewhere",
+        "Error:",
+        "Limit · ",
+    ]
+    .iter()
+    .any(|start| msg.starts_with(start))
+}
+
 fn render_status_bar(f: &mut Frame, app: &App, area: Rect) {
+    app.popup.borrow_mut().status = area;
+    if let Some(line) = notice::line(app, area) {
+        message_hints(app, area, &line);
+        return f.render_widget(line, area);
+    }
+    // Reserve room independently of temporary messages and per-view hints.
+    let area = if let Some(state) = notice::state(app) {
+        let width = (state.width() as u16).min(area.width);
+        let place = Rect::new(area.x, area.y, width, area.height);
+        notice::act(
+            app,
+            place,
+            app.sync_panel.indicator().unwrap_or_default(),
+            "",
+        );
+        f.render_widget(state, place);
+        Rect::new(area.x + width, area.y, area.width - width, area.height)
+    } else {
+        area
+    };
     let clipboard_hint = if app.has_clipboard() {
         "  Esc:clear clipboard"
     } else {
@@ -521,17 +607,14 @@ fn render_status_bar(f: &mut Frame, app: &App, area: Rect) {
     };
     if app.show_help {
         let hints: String = "↑/↓:scroll  PgUp/PgDn:page  ?/Esc:close".into();
-        let spans = vec![
-            Span::styled(format!(" {} ", app.theme.preset_name), app.theme.selected()),
-            Span::raw(" "),
-            Span::styled(hints, Style::default().fg(app.theme.fg_dim)),
-        ];
-        f.render_widget(Paragraph::new(Line::from(spans)), area);
+        f.render_widget(Line::from(keys_after_theme(app, area, hints)), area);
         return;
     }
     let hints = match app.input_mode {
         InputMode::Normal => match app.view {
-            View::Diary => format!("↑/↓:nav  ←/→:day  a:add  d:del  e:edit  m:move  c:actions  t:today  o:options  ?:help{}", clipboard_hint),
+            // Keep help in view at 80 columns. It lists the keys left out here.
+            View::Diary if area.width < 120 => format!("a:add  r:repeat  A:kcal  e:edit  c:actions  o:options  ?:help{clipboard_hint}"),
+            View::Diary => format!("↑/↓:nav  ←/→:day  a:add  r:repeat  A:kcal  d:del  e:edit  m:move  c:actions  t:today  o:options  ?:help{clipboard_hint}"),
             View::Dashboard => format!("↑/↓:scroll  1-4:view  o:options  ?:help  q:quit{}", clipboard_hint),
             View::Trends if app.chart_dropdown.is_some() => "type:filter  ↑/↓:move  Enter:pick  Esc:close".into(),
             View::Trends if !app.chart_focus => {
@@ -558,13 +641,8 @@ fn render_status_bar(f: &mut Frame, app: &App, area: Rect) {
                         crate::app::ProfileField::Activity =>
                             format!("←/→:cycle level  ↑/↓:nav  o:options  ?:help  q:quit{}", clipboard_hint),
                         crate::app::ProfileField::CalorieTarget => {
-                            let is_custom = app
-                                .db
-                                .get_profile()
-                                .ok()
-                                .and_then(|p| p.activity_level)
-                                .as_deref()
-                                == Some("custom");
+                            let level = app.drawn(app.db.get_profile()).activity_level;
+                            let is_custom = level.as_deref() == Some("custom");
                             if is_custom {
                                 format!("Enter:edit  ↑/↓:nav  o:options  ?:help  q:quit{}", clipboard_hint)
                             } else {
@@ -588,9 +666,11 @@ fn render_status_bar(f: &mut Frame, app: &App, area: Rect) {
             },
         },
         InputMode::Search => "↑/↓:navigate  Enter:select  Esc:cancel".into(),
-        InputMode::ConfirmServing => "↑/↓:unit  Type:amount  Tab:meal  Enter:add  Esc:back".into(),
-        InputMode::EditServing => "Enter:confirm  Esc:cancel".into(),
-        InputMode::SelectMeal => "1-9 or first letter:select  Esc:cancel".into(),
+        InputMode::Repeat => {
+            let last = app.recent.foods.len();
+            format!("1-{last}:add  ↑/↓:move  Enter:add  Tab:meal  Esc:cancel")
+        }
+        InputMode::QuickCalories => "Type:kcal  Tab:meal  Enter:add  Esc:cancel".into(),
         InputMode::WeightInput => {
             if app.weight_unit_open {
                 "↑/↓:select  Enter:confirm  Esc:back".into()
@@ -606,7 +686,6 @@ fn render_status_bar(f: &mut Frame, app: &App, area: Rect) {
         InputMode::EditProfile => "Enter:save  →/Tab:units  Esc:cancel".into(),
         InputMode::RenameMeal => "Enter:save  Esc:cancel".into(),
         InputMode::AddMealInput => "Enter:add  Esc:cancel".into(),
-        InputMode::WaterInput => "Enter:log  Esc:cancel".into(),
         InputMode::SleepInput => "Enter:save  Esc:cancel".into(),
         InputMode::NoteInput => "Enter:save  Esc:cancel".into(),
         InputMode::Moving => "↑/↓:navigate  m/Enter:drop here  Esc:cancel".into(),
@@ -620,6 +699,9 @@ fn render_status_bar(f: &mut Frame, app: &App, area: Rect) {
         | InputMode::RecipeSearch => return,
         InputMode::ConfirmClearDay => "y/Enter:confirm  any other key:cancel".into(),
         InputMode::SaveDayTemplate => "type a name  Enter:save  Esc:cancel".into(),
+        InputMode::ApplyDayTemplate if !app.selected_day_template_can_replace() => {
+            "↑/↓:nav  Enter:add  *:default  d:delete  Esc:back".into()
+        }
         InputMode::ApplyDayTemplate => {
             "↑/↓:nav  Enter:add  r:replace  *:default  d:delete  Esc:back".into()
         }
@@ -636,12 +718,6 @@ fn render_status_bar(f: &mut Frame, app: &App, area: Rect) {
         InputMode::ConfirmDeleteEntry => "y/Enter:confirm  any other key:cancel".into(),
         InputMode::CalendarMonthPicker => "↑/↓:select  Enter:confirm  Esc:cancel".into(),
         InputMode::CalendarYearPicker => "↑/↓:select  Enter:confirm  Esc:cancel".into(),
-        InputMode::Options => "↑/↓:navigate  Space/Enter:toggle  Esc:close".into(),
-        InputMode::NutrientTargets if !app.target_filter.is_empty() => {
-            "↑/↓:nav  Enter:edit  Del:revert  Backspace:filter  Esc:back".into()
-        }
-        InputMode::NutrientTargets => "↑/↓ PgUp/PgDn:nav  Enter:edit  d:revert  D:revert all  Esc:back".into(),
-        InputMode::NutrientTargetEdit => "0-9:value  Tab:switch field  Enter:save  Esc:cancel".into(),
         InputMode::ActivityInput => match app.activity_input_focus {
             0 => "Type name  Enter:next  ↑/↓:nav  Esc:cancel".into(),
             1 => "0-9:kcal  Enter:save  ↑/↓:nav  Esc:cancel".into(),
@@ -655,19 +731,26 @@ fn render_status_bar(f: &mut Frame, app: &App, area: Rect) {
             _ => "0-9:duration  Enter:save  ←/↑:back  Esc:cancel".into(),
         },
         InputMode::Legal => "↑/↓:scroll  PgUp/PgDn:page  Esc:back to Options".into(),
-        InputMode::FirstRunDisclaimer => {
-            "↑/↓:scroll  Enter:I acknowledge  Ctrl+C:quit".into()
-        }
+        InputMode::ConfirmServing
+        | InputMode::Options
+        | InputMode::Updates
+        | InputMode::Sync
+        | InputMode::NutrientTargets
+        | InputMode::NutrientTargetEdit
+        | InputMode::Details
+        | InputMode::FirstRunStorage
+        | InputMode::FirstRunDisclaimer
+        | InputMode::FirstRunDetails => String::new(),
     };
 
-    let mut spans = vec![
-        Span::styled(format!(" {} ", app.theme.preset_name), app.theme.selected()),
-        Span::raw(" "),
-        Span::styled(hints, Style::default().fg(app.theme.fg_dim)),
-    ];
+    let mut spans = vec![];
+    let framed = popup::framed(app.input_mode);
+    if !framed {
+        spans = keys_after_theme(app, area, hints);
+    }
 
-    if let Some(ref msg) = app.status_msg {
-        let color = if msg.starts_with("Couldn't save") || msg.starts_with("Error:") {
+    if let Some(msg) = notice::message(app) {
+        let color = if trouble(msg) {
             app.theme.danger
         } else {
             app.theme.good
@@ -676,76 +759,90 @@ fn render_status_bar(f: &mut Frame, app: &App, area: Rect) {
         if spans.iter().map(Span::width).sum::<usize>() + message.width() + 2 > area.width as usize
         {
             spans.clear();
+            let mut drawn = app.popup.borrow_mut();
+            drawn.hits.retain(|(hit, _)| !hit.intersects(area));
         } else {
             spans.push(Span::raw("  "));
         }
         spans.push(message);
     }
 
-    f.render_widget(Paragraph::new(Line::from(spans)), area);
+    let line = Line::from(spans);
+    message_hints(app, area, &line);
+    f.render_widget(line, area);
 }
 
-/// Compute where to start the visible window of food results given the
-/// cursor position, total result count, and how many rows are available
-/// for foods on screen.
-///
-/// The visible virtual list is `[foods…, "Create custom food"]` of
-/// length `result_count + 1`. Foods occupy `food_rows` rows on screen
-/// and the Create row sits below them; Create is always visible because
-/// it renders separately, so the scroll window only needs to track the
-/// food slice.
-///
-/// Behavior:
-/// - Cursor on a food at index `i < food_rows`: no scroll, render the
-///   first `food_rows` foods.
-/// - Cursor on a food at index `i >= food_rows`: scroll so that food
-///   `i` is the last row of the visible window.
-/// - Cursor on the Create row (`== result_count`): show the last
-///   `food_rows` foods so the user has context above Create.
-///
-/// Pulled out as a free function so the scroll arithmetic can be
-/// unit-tested without standing up a real `Frame` / `App`.
-pub(crate) fn compute_search_scroll_offset(
-    cursor: usize,
-    result_count: usize,
-    food_rows: usize,
-) -> usize {
-    if food_rows == 0 {
-        return 0;
-    }
-    if cursor < result_count {
-        if cursor >= food_rows {
-            cursor + 1 - food_rows
-        } else {
-            0
+/// The bottom line without a message: the theme, then the keys.
+fn keys_after_theme(app: &App, area: Rect, hints: String) -> Vec<Span<'static>> {
+    let theme = Span::styled(format!(" {} ", app.theme.preset_name), app.theme.selected());
+    let before = theme.width() as u16 + 1;
+    let hints = Span::styled(hints, Style::default().fg(app.theme.fg_dim));
+    let rest = Rect::new(
+        area.x + before,
+        area.y,
+        area.width.saturating_sub(before),
+        1,
+    );
+    popup::hints(app, rest, &Line::from(hints.clone()));
+    vec![theme, Span::raw(" "), hints]
+}
+
+/// What a message says can be done next, as `Ctrl+Z to undo`, is a button for as
+/// long as that key does it.
+fn message_hints(app: &App, area: Rect, line: &Line) {
+    let mode = app.input_mode;
+    let normal = mode == InputMode::Normal;
+    let diary = normal && app.view == View::Diary;
+    let moving = mode == InputMode::Moving;
+    let text: String = line.spans.iter().map(|span| &*span.content).collect();
+    for (hint, listens) in [
+        ("Ctrl+Z to undo", normal),
+        ("Ctrl+V to paste", diary),
+        ("Ctrl+C to copy", diary),
+        ("a to add a food", diary),
+        ("r for the current list", diary),
+        ("m/Enter to drop", moving),
+        ("Esc to cancel", moving),
+        ("Enter to replace", !normal),
+    ] {
+        if let Some(at) = text.rfind(hint).filter(|_| listens) {
+            let x = area.x + text[..at].width() as u16;
+            let place = Rect::new(x, area.y, hint.len() as u16, 1).intersection(area);
+            popup::hints(app, place, &Line::from(hint));
         }
-    } else {
-        result_count.saturating_sub(food_rows)
     }
+}
+
+/// The first food to draw. It stays while the chosen one is in view, so a
+/// second click lands on the food that the first one chose.
+pub(crate) fn search_top(app: &App, cursor: usize, count: usize, rows: usize) -> usize {
+    popup::top(app, cursor.min(count.saturating_sub(1)), count, rows)
 }
 
 pub(crate) struct SearchLayout {
     overlay: Rect,
     results: Rect,
     frequent: bool,
+    /// The rows below the foods.
+    below: usize,
+    /// Without foods, the row that each line belongs to.
+    empty: Vec<Option<usize>>,
     visible: std::ops::Range<usize>,
 }
 
 impl SearchLayout {
-    /// The Create row follows the visible foods, or the two-line empty state.
     pub(crate) fn index_at(&self, column: u16, row: u16, count: usize) -> Option<usize> {
         if !self.results.contains((column, row).into()) {
             return None;
         }
         let offset = usize::from(row - self.results.y);
         if count == 0 {
-            return (offset == 2).then_some(0);
+            return *self.empty.get(offset)?;
         }
         let i = offset.checked_sub(usize::from(self.frequent))?;
-        match i.cmp(&self.visible.len()) {
-            std::cmp::Ordering::Less => Some(self.visible.start + i),
-            std::cmp::Ordering::Equal => Some(count),
-            std::cmp::Ordering::Greater => None,
+        match i.checked_sub(self.visible.len()) {
+            None => Some(self.visible.start + i),
+            Some(below) => (below < self.below).then_some(count + below),
         }
     }
 }
@@ -765,15 +862,83 @@ pub(crate) fn search_layout(app: &App, area: Rect) -> SearchLayout {
         height.saturating_sub(5),
     );
     let frequent = app.input_buffer.len() < 2;
-    let food_rows = usize::from(results.height).saturating_sub(1 + usize::from(frequent));
+    let below = app.search_rows().len();
+    let food_rows = usize::from(results.height).saturating_sub(below + usize::from(frequent));
     let count = app.search_results.len();
-    let start = compute_search_scroll_offset(app.search_cursor, count, food_rows);
+    let start = search_top(app, app.search_cursor, count, food_rows);
     SearchLayout {
         overlay,
         results,
         frequent,
+        below,
+        empty: match count {
+            0 => empty_search(app).into_iter().map(|(row, _)| row).collect(),
+            _ => Vec::new(),
+        },
         visible: start..(start + food_rows).min(count),
     }
+}
+
+/// The lines of a search without foods, and the row that a click on one chooses.
+fn empty_search(app: &App) -> Vec<(Option<usize>, String)> {
+    let note = |text: &str| (None, text.to_owned());
+    let rows = app.search_rows();
+    let mut choices = rows
+        .iter()
+        .enumerate()
+        .map(|(index, (_, label))| (Some(index), (*label).to_owned()));
+    if !app.barcode_miss() {
+        let sources = "More food databases via `nutriterm sources`.";
+        let words = app.words_row().is_some();
+        let [first, second] = if app.pending_search_at.is_some() {
+            ["", ""]
+        } else if app.input_buffer.len() < 2 {
+            ["Enter a food name or barcode.", ""]
+        } else {
+            let none = "No match. Check the name or barcode.";
+            match app.words_note() {
+                Some([note, ""]) if words => [none, note],
+                Some(note) => note,
+                None if words => [none, ""],
+                None => [none, sources],
+            }
+        };
+        let mut lines = vec![note(first)];
+        lines.extend(choices.by_ref().take(usize::from(words)));
+        lines.push(note(second));
+        lines.extend(choices);
+        lines.extend(words.then(|| note(sources)));
+        return lines;
+    }
+    let asking = rows[0].0 == Row::Always;
+    let mut lines = match app.online_answer() {
+        Some(Answer::Limited) => vec![
+            note("Open Food Facts is busy."),
+            note("Try again in a minute."),
+        ],
+        Some(Answer::Failed) => vec![note("No connection.")],
+        Some(Answer::Missing) => vec![
+            note("This one's new. Add its label once."),
+            note("After that, every search opens it."),
+        ],
+        Some(Answer::Unlabelled(_, food)) => vec![
+            note(&match (food.name.as_str(), food.brand.as_str()) {
+                ("", "") => "Nutrition is missing.".into(),
+                (name, "") | ("", name) => name.to_owned(),
+                (name, brand) => format!("{name} · {brand}"),
+            }),
+            note("Add the nutrition from its label."),
+        ],
+        _ if asking => vec![note("Look up packages online?")],
+        // The first row says it.
+        _ => Vec::new(),
+    };
+    lines.extend(choices);
+    if asking {
+        lines.push(note(""));
+        lines.push(note("Sends only the barcode to Open Food Facts."));
+    }
+    lines
 }
 
 fn render_search_overlay(f: &mut Frame, app: &App, area: Rect) {
@@ -815,10 +980,14 @@ fn render_search_overlay(f: &mut Frame, app: &App, area: Rect) {
         let info_area = Rect::new(inner.x, inner.y + 1, inner.width, 1);
         let info_text = if app.pending_search_at.is_some() {
             "  Searching...".to_string()
-        } else if app.search_results.is_empty() && app.input_buffer.len() < 2 {
-            "  Type to search...".to_string()
         } else {
-            format!("  Meal: {}", app.search_meal)
+            let meal = format!("  Meal: {}", app.search_meal);
+            let (_, note) = words_note(app, inner.width);
+            match app.search_origin() {
+                _ if !note.is_empty() && !app.search_results.is_empty() => format!("  {note}"),
+                Some(origin) => format!("{meal} · {origin}"),
+                None => meal,
+            }
         };
         f.render_widget(
             Paragraph::new(info_text).style(Style::default().fg(app.theme.fg_dim)),
@@ -831,31 +1000,25 @@ fn render_search_overlay(f: &mut Frame, app: &App, area: Rect) {
         let results_area = layout.results;
 
         if app.search_results.is_empty() {
-            let mut lines = Vec::new();
-            let msg = if app.input_buffer.len() < 2 {
-                "Type to search food database..."
-            } else {
-                "No results found. Run `nutriterm sources` for more databases."
-            };
-            lines.push(Line::from(Span::styled(
-                format!("  {}", msg),
-                Style::default().fg(app.theme.fg_dim),
-            )));
-            // Always show create option
-            let create_selected = app.search_cursor == 0;
-            let create_style = if create_selected {
-                Style::default()
-                    .fg(app.theme.accent)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(app.theme.fg_dim)
-            };
-            let create_cursor = if create_selected { "▸ " } else { "  " };
-            lines.push(Line::from(""));
-            lines.push(Line::from(vec![
-                Span::styled(create_cursor, create_style),
-                Span::styled("+ Create custom food...", create_style),
-            ]));
+            let title = app.barcode_miss();
+            let looking = app.search_rows()[0].0 == Row::Looking;
+            let width = usize::from(inner.width).saturating_sub(2);
+            let lines: Vec<_> = empty_search(app)
+                .into_iter()
+                .enumerate()
+                .map(|(line, (row, text))| {
+                    let text = truncate_str(&text, width);
+                    let plain = Style::default();
+                    if title && line == 0 && (row.is_none() || looking) {
+                        Line::styled(format!("  {text}"), plain.fg(app.theme.fg))
+                    } else if row == Some(app.search_cursor) {
+                        let chosen = plain.fg(app.theme.accent).add_modifier(Modifier::BOLD);
+                        Line::styled(format!("▸ {text}"), chosen)
+                    } else {
+                        Line::styled(format!("  {text}"), plain.fg(app.theme.fg_dim))
+                    }
+                })
+                .collect();
             f.render_widget(Paragraph::new(lines), results_area);
         } else {
             let result_count = app.search_results.len();
@@ -878,7 +1041,10 @@ fn render_search_overlay(f: &mut Frame, app: &App, area: Rect) {
                     let is_selected = i == app.search_cursor;
                     let cursor = if is_selected { "▸ " } else { "  " };
 
-                    let macros = app.db.search_macros(result.food_id).unwrap_or_default();
+                    let macros = match &result.packaged {
+                        Some(item) => item.macros(),
+                        None => app.drawn(app.db.search_macros(result.food_id)),
+                    };
 
                     let style = if is_selected {
                         Style::default()
@@ -901,11 +1067,17 @@ fn render_search_overlay(f: &mut Frame, app: &App, area: Rect) {
                     let name_col = (inner.width as usize)
                         .saturating_sub(MACROS_SUFFIX_W + CURSOR_W)
                         .max(12);
+                    let basis = match macros.per_serving {
+                        true => " per serving",
+                        false => "",
+                    };
+                    let name_col = name_col.saturating_sub(basis.width());
                     let name = truncate_str(&result.description, name_col);
 
                     Line::from(vec![
                         Span::styled(cursor, style),
                         Span::styled(format!("{:<width$}", name, width = name_col), style),
+                        Span::styled(basis, Style::default().fg(app.theme.fg_dim)),
                         Span::styled(macros.kcal_cell(), Style::default().fg(app.theme.accent)),
                         Span::styled(
                             format!(" {:>3}P", crate::food::display_value(macros.protein, 0)),
@@ -924,8 +1096,24 @@ fn render_search_overlay(f: &mut Frame, app: &App, area: Rect) {
                 .collect();
             lines.extend(food_lines);
 
+            if let Some(label) = app.words_row() {
+                let chosen = app.search_cursor == result_count;
+                let style = match chosen {
+                    true => Style::default()
+                        .fg(app.theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                    false => Style::default().fg(app.theme.fg_dim),
+                };
+                let cursor = if chosen { "▸ " } else { "  " };
+                let (note, _) = words_note(app, inner.width);
+                lines.push(Line::from(vec![
+                    Span::styled(format!("{cursor}{label}  "), style),
+                    Span::styled(note, Style::default().fg(app.theme.fg_dim)),
+                ]));
+            }
+
             // "Create custom food" row at the bottom
-            let create_selected = app.search_cursor == result_count;
+            let create_selected = app.search_cursor == app.last_search_row();
             let create_style = if create_selected {
                 Style::default()
                     .fg(app.theme.accent)
@@ -944,95 +1132,26 @@ fn render_search_overlay(f: &mut Frame, app: &App, area: Rect) {
     }
 }
 
-fn render_edit_serving(f: &mut Frame, app: &App, area: Rect) {
-    let width = 40u16.min(area.width);
-    let x = (area.width.saturating_sub(width)) / 2;
-    let y = area.height / 2;
-    let overlay = Rect::new(x, y, width, 3);
-
-    clear(f, app, overlay);
-
-    let block = Block::default()
-        .title(Span::styled(
-            " Edit Serving (grams) ",
-            Style::default()
-                .fg(app.theme.accent)
-                .add_modifier(Modifier::BOLD),
-        ))
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(app.theme.accent));
-
-    let inner = block.inner(overlay);
-    f.render_widget(block, overlay);
-
-    let input =
-        Paragraph::new(format!("> {}", app.input_buffer)).style(Style::default().fg(app.theme.fg));
-    f.render_widget(input, inner);
-
-    let cursor_x = inner.x + 2 + app.input_buffer.len() as u16;
-    if cursor_x < inner.x + inner.width {
-        f.set_cursor_position((cursor_x, inner.y));
+/// The note beside the online row, or for the info line when it has no room
+/// there or no row.
+fn words_note(app: &App, width: u16) -> (String, String) {
+    let Some(note) = app.words_note() else {
+        return Default::default();
+    };
+    let width = usize::from(width);
+    let text = note.join(" ").trim_end().to_owned();
+    match app.words_row() {
+        Some(label) if label.width() + text.width() + 4 <= width => (text, String::new()),
+        _ if text.width() + 2 <= width => (String::new(), text),
+        _ => (String::new(), note[0].to_owned()),
     }
-}
-
-fn render_meal_selector(f: &mut Frame, app: &App, area: Rect) {
-    let meal_count = app.meals.len();
-    let height = (meal_count as u16 + 3).min(area.height);
-    let width = 35u16.min(area.width);
-    let x = (area.width.saturating_sub(width)) / 2;
-    let y = (area.height.saturating_sub(height)) / 2;
-    let overlay = Rect::new(x, y, width, height);
-
-    clear(f, app, overlay);
-
-    let block = Block::default()
-        .title(Span::styled(
-            " Move to Meal ",
-            Style::default()
-                .fg(app.theme.accent)
-                .add_modifier(Modifier::BOLD),
-        ))
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(app.theme.accent));
-
-    let inner = block.inner(overlay);
-    f.render_widget(block, overlay);
-
-    let meal_colors = [
-        app.theme.meal_breakfast,
-        app.theme.meal_lunch,
-        app.theme.meal_dinner,
-        app.theme.meal_snacks,
-    ];
-
-    let lines: Vec<Line> = app
-        .meals
-        .iter()
-        .enumerate()
-        .map(|(i, name)| {
-            let key = format!("{}", i + 1);
-            let first_char = name.chars().next().unwrap_or('?').to_ascii_lowercase();
-            let color = meal_colors[i % meal_colors.len()];
-            Line::from(vec![
-                Span::styled(
-                    format!("  {}/{} ", key, first_char),
-                    Style::default()
-                        .fg(app.theme.accent)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(name.as_str(), Style::default().fg(color)),
-            ])
-        })
-        .collect();
-
-    f.render_widget(Paragraph::new(lines), inner);
 }
 
 fn render_day_actions(f: &mut Frame, app: &App, area: Rect) {
     let actions = app.day_actions();
     let height = (actions.len() as u16 + 2).min(area.height);
 
-    // Each row renders as `<cursor 2>< key 2><space 1><label>` inside
+    // Each row renders as `<cursor 2><label><space 1+><key 1><space 1>` inside
     // the block's inner area; the block adds 2 columns of borders.
     // The widest label ("Clone this day to today (replace)" today)
     // used to overflow the hardcoded 34-wide popup — labels showed
@@ -1082,15 +1201,16 @@ fn render_day_actions(f: &mut Frame, app: &App, area: Rect) {
             } else {
                 Style::default().fg(app.theme.fg)
             };
+            let room = usize::from(inner.width).saturating_sub(4);
             Line::from(vec![
                 Span::styled(cursor, label_style),
-                Span::styled(format!("{:<2}", key), key_style),
-                Span::styled(format!(" {}", label), label_style),
+                Span::styled(format!("{label:<room$}"), label_style),
+                Span::styled(*key, key_style),
             ])
         })
         .collect();
 
-    f.render_widget(Paragraph::new(lines), inner);
+    render_rows(f, app, inner, 0, lines);
 }
 
 fn render_save_day_template(f: &mut Frame, app: &App, area: Rect) {
@@ -1126,7 +1246,10 @@ fn render_save_day_template(f: &mut Frame, app: &App, area: Rect) {
         Line::from(vec![
             Span::styled("  Name: ", Style::default().fg(app.theme.fg)),
             Span::styled(
-                format!("{}_", app.input_buffer),
+                format!(
+                    "{}_",
+                    create_food::tail(&app.input_buffer, inner.width.saturating_sub(9) as usize)
+                ),
                 Style::default().fg(app.theme.accent),
             ),
         ]),
@@ -1135,7 +1258,7 @@ fn render_save_day_template(f: &mut Frame, app: &App, area: Rect) {
             Style::default().fg(app.theme.fg_dim),
         )),
     ];
-    f.render_widget(Paragraph::new(lines), inner);
+    render_with_keys(f, app, inner, lines);
 }
 
 fn render_day_template_picker(f: &mut Frame, app: &App, area: Rect) {
@@ -1160,7 +1283,9 @@ fn render_day_template_picker(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(block, overlay);
 
     let mut lines: Vec<Line> = Vec::new();
-    for (i, t) in app.day_templates.iter().enumerate().take(10) {
+    let count = app.day_templates.len();
+    let first = popup::top(app, app.day_template_cursor, count, 10);
+    for (i, t) in app.day_templates.iter().enumerate().skip(first).take(10) {
         let selected = i == app.day_template_cursor;
         let marker = if selected { "> " } else { "  " };
         let style = if selected {
@@ -1170,11 +1295,14 @@ fn render_day_template_picker(f: &mut Frame, app: &App, area: Rect) {
         } else {
             Style::default().fg(app.theme.fg)
         };
+        let name = truncate_str(&t.name, 21);
         let mut spans = vec![Span::styled(
             format!(
-                "{}{:<22} {:>3} entr{}",
+                "{}{:<4} {}{} {:>3} entr{}",
                 marker,
-                t.name,
+                if t.kind == "day" { "Day" } else { "Meal" },
+                name,
+                " ".repeat(21usize.saturating_sub(name.width())),
                 t.entry_count,
                 if t.entry_count == 1 { "y" } else { "ies" }
             ),
@@ -1188,14 +1316,20 @@ fn render_day_template_picker(f: &mut Frame, app: &App, area: Rect) {
                 Style::default().fg(app.theme.good),
             ));
         }
+        let row = line_at(inner, lines.len());
+        app.popup.borrow_mut().add(row, Hit::Row(i));
         lines.push(Line::from(spans));
     }
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        "  Enter = add, r = replace, * = default, d = delete",
+        if app.selected_day_template_can_replace() {
+            "  Enter = add, r = replace, * = default, d = delete"
+        } else {
+            "  Enter = add, * = default, d = delete"
+        },
         Style::default().fg(app.theme.fg_dim),
     )));
-    f.render_widget(Paragraph::new(lines), inner);
+    render_with_keys(f, app, inner, lines);
 }
 
 fn render_confirm_replace_with_template(f: &mut Frame, app: &App, area: Rect) {
@@ -1242,7 +1376,7 @@ fn render_confirm_replace_with_template(f: &mut Frame, app: &App, area: Rect) {
             ),
         ]),
     ];
-    f.render_widget(Paragraph::new(lines), inner);
+    render_with_keys(f, app, inner, lines);
 }
 
 fn render_confirm_clear_day(f: &mut Frame, app: &App, area: Rect) {
@@ -1291,7 +1425,7 @@ fn render_confirm_clear_day(f: &mut Frame, app: &App, area: Rect) {
             ),
         ]),
     ];
-    f.render_widget(Paragraph::new(lines), inner);
+    render_with_keys(f, app, inner, lines);
 }
 
 /// Show the affected date even when browsing a past or future day.
@@ -1340,7 +1474,7 @@ fn render_confirm_clone_previous_day(f: &mut Frame, app: &App, area: Rect) {
             ),
         ]),
     ];
-    f.render_widget(Paragraph::new(lines), inner);
+    render_with_keys(f, app, inner, lines);
 }
 
 fn render_confirm_clone_day_to_today(f: &mut Frame, app: &App, area: Rect) {
@@ -1368,7 +1502,7 @@ fn render_confirm_clone_day_to_today(f: &mut Frame, app: &App, area: Rect) {
     let inner = block.inner(overlay);
     f.render_widget(block, overlay);
 
-    let from = app.selected_date.format("%b %-d").to_string();
+    let from = app.short_date(app.selected_date);
     let lines = vec![
         Line::from(Span::styled(
             format!("  Replace today's entries with {}?", from),
@@ -1392,7 +1526,7 @@ fn render_confirm_clone_day_to_today(f: &mut Frame, app: &App, area: Rect) {
             ),
         ]),
     ];
-    f.render_widget(Paragraph::new(lines), inner);
+    render_with_keys(f, app, inner, lines);
 }
 
 fn render_confirm_delete_meal(f: &mut Frame, app: &App, area: Rect) {
@@ -1448,21 +1582,28 @@ fn render_confirm_delete_meal(f: &mut Frame, app: &App, area: Rect) {
             ),
         ]),
     ];
-    f.render_widget(Paragraph::new(lines), inner);
+    render_with_keys(f, app, inner, lines);
 }
 
 fn render_confirm_delete_entry(f: &mut Frame, app: &App, area: Rect) {
-    use crate::app::PendingDelete;
-
     let (title, msg) = match &app.pending_delete {
-        Some(PendingDelete::FoodEntry { description, .. }) => {
-            (" Delete Entry ", format!("  Delete \"{}\"?", description))
-        }
-        Some(PendingDelete::Activity { name, .. }) => (
-            " Delete Activity ",
-            format!("  Delete activity \"{}\"?", name),
+        Some(PendingDelete::FoodEntry(entry)) => (
+            " Delete Entry ",
+            format!("  Delete \"{}\"?", entry.food_name),
         ),
+        Some(PendingDelete::Activity(activity)) => (
+            " Delete Activity ",
+            format!("  Delete activity \"{}\"?", activity.name),
+        ),
+        Some(PendingDelete::Template { name, .. }) => {
+            (" Delete Template ", format!("  Delete \"{name}\"?"))
+        }
         None => (" Delete ", "  Delete this entry?".to_string()),
+    };
+    // Everything else comes back with Ctrl+Z.
+    let warning = match &app.pending_delete {
+        Some(PendingDelete::Template { .. }) => "  This cannot be undone.",
+        _ => "",
     };
 
     let width = 48u16.min(area.width);
@@ -1488,7 +1629,7 @@ fn render_confirm_delete_entry(f: &mut Frame, app: &App, area: Rect) {
 
     let lines = vec![
         Line::from(Span::styled(msg, Style::default().fg(app.theme.fg))),
-        Line::from(""),
+        Line::from(warning),
         Line::from(vec![
             Span::styled(
                 "  y",
@@ -1502,600 +1643,7 @@ fn render_confirm_delete_entry(f: &mut Frame, app: &App, area: Rect) {
             ),
         ]),
     ];
-    f.render_widget(Paragraph::new(lines), inner);
-}
-
-/// Sizing math for the Options popup, shared between the render and
-/// the mouse hit-test in `App::handle_mouse`. Keeping a single source
-/// of truth means a click maps to the same row the user sees.
-pub fn options_overlay_rect(area: Rect) -> Rect {
-    let width = 42u16.min(area.width.saturating_sub(4));
-    let height = 27u16.min(area.height.saturating_sub(2));
-    let x = (area.width.saturating_sub(width)) / 2;
-    let y = (area.height.saturating_sub(height)) / 2;
-    Rect::new(x, y, width, height)
-}
-
-fn render_options(f: &mut Frame, app: &App, area: Rect) {
-    let overlay = options_overlay_rect(area);
-
-    clear(f, app, overlay);
-
-    let block = Block::default()
-        .title(Span::styled(
-            " Options ",
-            Style::default()
-                .fg(app.theme.accent)
-                .add_modifier(Modifier::BOLD),
-        ))
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(app.theme.accent));
-
-    let inner = block.inner(overlay);
-    f.render_widget(block, overlay);
-
-    let iw = inner.width as usize;
-    let sep_line = "─".repeat(iw);
-
-    let mut lines: Vec<Line> = Vec::new();
-
-    // Helper to render a "[x] Label" toggle row keyed to an options_cursor index.
-    let render_toggle = |lines: &mut Vec<Line>, idx: usize, label: &str, enabled: bool| {
-        let cursor = if idx == app.options_cursor {
-            "▸ "
-        } else {
-            "  "
-        };
-        let toggle = if enabled { "[x]" } else { "[ ]" };
-        let style = if idx == app.options_cursor {
-            Style::default()
-                .fg(app.theme.fg)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(app.theme.fg_dim)
-        };
-        lines.push(Line::from(vec![
-            Span::styled(cursor, style),
-            Span::styled(
-                format!("{} ", toggle),
-                Style::default().fg(app.theme.accent),
-            ),
-            Span::styled(label.to_string(), style),
-        ]));
-    };
-
-    // ── Display ──
-    lines.push(Line::from(Span::styled(
-        "  DISPLAY",
-        Style::default()
-            .fg(app.theme.fg_dim)
-            .add_modifier(Modifier::BOLD),
-    )));
-    render_toggle(
-        &mut lines,
-        App::OPT_DESC,
-        "Description tooltips",
-        app.show_description_tooltips,
-    );
-    render_toggle(
-        &mut lines,
-        App::OPT_BREAKDOWN,
-        "Food breakdown tooltips",
-        app.show_breakdown_tooltips,
-    );
-    render_toggle(
-        &mut lines,
-        App::OPT_OTHER,
-        "Other tooltips",
-        app.show_other_tooltips,
-    );
-    render_toggle(
-        &mut lines,
-        App::OPT_TEF,
-        "Thermic Effect of Food",
-        app.tef_enabled,
-    );
-
-    // ── separator ──
-    lines.push(Line::from(Span::styled(
-        sep_line.clone(),
-        Style::default().fg(app.theme.border),
-    )));
-
-    // ── Behavior ──
-    lines.push(Line::from(Span::styled(
-        "  BEHAVIOR",
-        Style::default()
-            .fg(app.theme.fg_dim)
-            .add_modifier(Modifier::BOLD),
-    )));
-    render_toggle(
-        &mut lines,
-        App::OPT_CONFIRM_DELETE,
-        "Confirm before deleting",
-        app.confirm_before_delete,
-    );
-    render_toggle(
-        &mut lines,
-        App::OPT_SHOW_WATER,
-        "Show water tracker",
-        app.show_water_tracker,
-    );
-    render_toggle(
-        &mut lines,
-        App::OPT_SHOW_NOTES,
-        "Show notes row",
-        app.show_notes_row,
-    );
-
-    // ── separator ──
-    lines.push(Line::from(Span::styled(
-        sep_line.clone(),
-        Style::default().fg(app.theme.border),
-    )));
-
-    // ── Appearance ──
-    lines.push(Line::from(Span::styled(
-        "  APPEARANCE",
-        Style::default()
-            .fg(app.theme.fg_dim)
-            .add_modifier(Modifier::BOLD),
-    )));
-    let theme_idx = App::OPT_THEME;
-    let cursor = if theme_idx == app.options_cursor {
-        "▸ "
-    } else {
-        "  "
-    };
-    let style = if theme_idx == app.options_cursor {
-        Style::default()
-            .fg(app.theme.fg)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(app.theme.fg_dim)
-    };
-    lines.push(Line::from(vec![
-        Span::styled(cursor, style),
-        Span::styled("Theme         ", style),
-        Span::styled(
-            "◀ ",
-            if theme_idx == app.options_cursor {
-                Style::default().fg(app.theme.fg_dim)
-            } else {
-                Style::default().fg(app.theme.border)
-            },
-        ),
-        Span::styled(
-            app.theme.preset_name,
-            Style::default()
-                .fg(app.theme.accent)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            " ▶",
-            if theme_idx == app.options_cursor {
-                Style::default().fg(app.theme.fg_dim)
-            } else {
-                Style::default().fg(app.theme.border)
-            },
-        ),
-        Span::styled(
-            if app.config.theme.preset.is_some() {
-                "  (session only)"
-            } else {
-                ""
-            },
-            Style::new().fg(app.theme.fg_dim),
-        ),
-    ]));
-
-    // Weight unit (default for the profile graphs and other places
-    // that can't pick a unit per field). Per-field unit pickers in
-    // the diary log dialogs continue to override on entry.
-    let wu_idx = App::OPT_WEIGHT_UNIT;
-    let wu_cursor = if wu_idx == app.options_cursor {
-        "▸ "
-    } else {
-        "  "
-    };
-    let wu_style = if wu_idx == app.options_cursor {
-        Style::default()
-            .fg(app.theme.fg)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(app.theme.fg_dim)
-    };
-    let wu_arrow_style = if wu_idx == app.options_cursor {
-        Style::default().fg(app.theme.fg_dim)
-    } else {
-        Style::default().fg(app.theme.border)
-    };
-    let wu_label = if app.weight_unit_kg { "kg" } else { "lbs" };
-    lines.push(Line::from(vec![
-        Span::styled(wu_cursor, wu_style),
-        Span::styled("Weight units  ", wu_style),
-        Span::styled("◀ ", wu_arrow_style),
-        Span::styled(
-            wu_label,
-            Style::default()
-                .fg(app.theme.accent)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(" ▶", wu_arrow_style),
-    ]));
-
-    // Height unit (mirrors weight units — drives the BODY → Height
-    // row's display format on the Profile page and ft'in entry mode).
-    let hu_idx = App::OPT_HEIGHT_UNIT;
-    let hu_cursor = if hu_idx == app.options_cursor {
-        "▸ "
-    } else {
-        "  "
-    };
-    let hu_style = if hu_idx == app.options_cursor {
-        Style::default()
-            .fg(app.theme.fg)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(app.theme.fg_dim)
-    };
-    let hu_arrow_style = if hu_idx == app.options_cursor {
-        Style::default().fg(app.theme.fg_dim)
-    } else {
-        Style::default().fg(app.theme.border)
-    };
-    let hu_label = if app.height_unit_cm { "cm" } else { "ft'in" };
-    lines.push(Line::from(vec![
-        Span::styled(hu_cursor, hu_style),
-        Span::styled("Height units  ", hu_style),
-        Span::styled("◀ ", hu_arrow_style),
-        Span::styled(
-            hu_label,
-            Style::default()
-                .fg(app.theme.accent)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(" ▶", hu_arrow_style),
-    ]));
-
-    // ── separator ──
-    lines.push(Line::from(Span::styled(
-        sep_line.clone(),
-        Style::default().fg(app.theme.border),
-    )));
-
-    // ── Data ──
-    lines.push(Line::from(Span::styled(
-        "  DATA",
-        Style::default()
-            .fg(app.theme.fg_dim)
-            .add_modifier(Modifier::BOLD),
-    )));
-    {
-        let idx = App::OPT_EXPORT_CSV;
-        let cursor = if idx == app.options_cursor {
-            "▸ "
-        } else {
-            "  "
-        };
-        let style = if idx == app.options_cursor {
-            Style::default()
-                .fg(app.theme.fg)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(app.theme.fg_dim)
-        };
-        lines.push(Line::from(vec![
-            Span::styled(cursor, style),
-            Span::styled("Export diary to CSV...", style),
-        ]));
-    }
-
-    // ── separator ──
-    lines.push(Line::from(Span::styled(
-        sep_line.clone(),
-        Style::default().fg(app.theme.border),
-    )));
-
-    // ── Targets ──
-    lines.push(Line::from(Span::styled(
-        "  TARGETS",
-        Style::default()
-            .fg(app.theme.fg_dim)
-            .add_modifier(Modifier::BOLD),
-    )));
-    for &(i, label) in &[
-        (App::OPT_EDIT_TARGETS, "Edit Nutrient Targets..."),
-        (App::OPT_RESET_TARGETS, "Reset All Targets to Default"),
-    ] {
-        let cursor = if i == app.options_cursor {
-            "▸ "
-        } else {
-            "  "
-        };
-        let style = if i == app.options_cursor {
-            Style::default()
-                .fg(app.theme.fg)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(app.theme.fg_dim)
-        };
-        let fg = if i == App::OPT_RESET_TARGETS {
-            app.theme.danger
-        } else {
-            style.fg.unwrap_or(app.theme.fg_dim)
-        };
-        lines.push(Line::from(vec![
-            Span::styled(cursor, style),
-            Span::styled(
-                label,
-                Style::default()
-                    .fg(fg)
-                    .add_modifier(if i == app.options_cursor {
-                        Modifier::BOLD
-                    } else {
-                        Modifier::empty()
-                    }),
-            ),
-        ]));
-    }
-
-    // ── separator ──
-    lines.push(Line::from(Span::styled(
-        sep_line,
-        Style::default().fg(app.theme.border),
-    )));
-
-    // ── About ──
-    lines.push(Line::from(Span::styled(
-        "  ABOUT",
-        Style::default()
-            .fg(app.theme.fg_dim)
-            .add_modifier(Modifier::BOLD),
-    )));
-    {
-        let i = App::OPT_LEGAL;
-        let cursor = if i == app.options_cursor {
-            "▸ "
-        } else {
-            "  "
-        };
-        let style = if i == app.options_cursor {
-            Style::default()
-                .fg(app.theme.fg)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(app.theme.fg_dim)
-        };
-        lines.push(Line::from(vec![
-            Span::styled(cursor, style),
-            Span::styled("Legal & Disclaimer...", style),
-        ]));
-    }
-
-    // Keep the cursor row inside the visible window on terminals
-    // shorter than the popup content. Stateless: if the cursor's
-    // line index already fits in the first `inner.height` lines,
-    // no scroll; otherwise scroll just enough to put the cursor
-    // on the bottom row.
-    let cursor_line = app.options_cursor_line(app.options_cursor);
-    let inner_h = inner.height;
-    let scroll: u16 = if inner_h == 0 || cursor_line < inner_h {
-        0
-    } else {
-        cursor_line + 1 - inner_h
-    };
-    f.render_widget(Paragraph::new(lines).scroll((scroll, 0)), inner);
-}
-
-/// Sizing math for the Nutrient Targets popup. Same single-source-of-
-/// truth idea as [`options_overlay_rect`] — mouse hit-test reads this
-/// so a click hits the row the user sees.
-pub fn nutrient_targets_overlay_rect(area: Rect, filtered_len: usize) -> Rect {
-    // 56 cols fits 2 marker + 22 name + 1 custom + 12 RDA + 12 UL +
-    // border, with a few cols of headroom. Lets long names like
-    // "Pantothenic Acid" + "Monounsaturated*" render in full instead
-    // of being chopped to 15 chars at the asterisk.
-    let width = 56u16.min(area.width.saturating_sub(4));
-    let max_h = area.height.saturating_sub(4);
-    let height = max_h.min(filtered_len as u16 + 4).max(8);
-    let x = (area.width.saturating_sub(width)) / 2;
-    let y = (area.height.saturating_sub(height)) / 2;
-    Rect::new(x, y, width, height)
-}
-
-fn render_nutrient_targets(f: &mut Frame, app: &App, area: Rect) {
-    let targets = app.cached_targets();
-    let profile = app.db.get_profile().unwrap_or_default();
-    let sex = profile.sex.as_deref().unwrap_or("male");
-    let age = profile.age.unwrap_or(30);
-
-    let filtered: Vec<i64> = if app.target_filter.is_empty() {
-        app.target_list.clone()
-    } else {
-        let q = app.target_filter.to_lowercase();
-        app.target_list
-            .iter()
-            .filter(|&&id| App::chart_metric_name(id).to_lowercase().contains(&q))
-            .copied()
-            .collect()
-    };
-
-    let overlay = nutrient_targets_overlay_rect(area, filtered.len());
-
-    clear(f, app, overlay);
-
-    let title = if app.target_filter.is_empty() {
-        " Nutrient Targets (type to search) ".to_string()
-    } else {
-        format!(" Search: {} ", app.target_filter)
-    };
-
-    let block = Block::default()
-        .title(Span::styled(
-            title,
-            Style::default()
-                .fg(app.theme.accent)
-                .add_modifier(Modifier::BOLD),
-        ))
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(app.theme.accent));
-
-    let inner = block.inner(overlay);
-    f.render_widget(block, overlay);
-
-    let mut lines: Vec<Line> = Vec::new();
-
-    // Header — widths: 2(marker) + 23(name + custom_marker) + 12(rda) + 12(ul)
-    lines.push(Line::from(vec![
-        Span::styled(
-            format!("{:<25}", "  Nutrient"),
-            Style::default()
-                .fg(app.theme.fg_dim)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            format!("{:>12}", "RDA"),
-            Style::default()
-                .fg(app.theme.good)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            format!("{:>12}", "UL"),
-            Style::default()
-                .fg(app.theme.warning)
-                .add_modifier(Modifier::BOLD),
-        ),
-    ]));
-
-    let visible_rows = inner.height.saturating_sub(2) as usize;
-    let scroll = if app.target_cursor >= visible_rows {
-        app.target_cursor - visible_rows + 1
-    } else {
-        0
-    };
-
-    for (list_i, &nid) in filtered.iter().enumerate().skip(scroll).take(visible_rows) {
-        let name = App::chart_metric_name(nid);
-        let unit = App::chart_metric_unit(nid);
-        let effective = targets.effective(nid, sex, age);
-        let is_custom = targets.is_custom(nid);
-        let rda_val = effective.and_then(|r| r.rda);
-        let ul_val = effective.and_then(|r| r.ul);
-
-        let is_selected = list_i == app.target_cursor;
-        let editing = is_selected && app.input_mode == InputMode::NutrientTargetEdit;
-        let editing_rda = editing && app.target_edit_field == 0;
-        let editing_ul = editing && app.target_edit_field == 1;
-
-        let marker = if is_selected { "▸ " } else { "  " };
-        let name_style = if is_selected {
-            Style::default()
-                .fg(app.theme.fg)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(app.theme.fg_dim)
-        };
-
-        let fmt_val = |v: Option<f64>, is_editing: bool| -> String {
-            if is_editing {
-                format!("[{}{}]", app.input_buffer, unit)
-            } else {
-                v.map(|v| format!("{v}{unit}"))
-                    .unwrap_or_else(|| "-".to_string())
-            }
-        };
-
-        let custom_marker = if is_custom { "*" } else { " " };
-        let short_name = if name.len() > 22 { &name[..22] } else { name };
-
-        lines.push(Line::from(vec![
-            Span::styled(marker, name_style),
-            Span::styled(format!("{:<22}{}", short_name, custom_marker), name_style),
-            Span::styled(
-                format!("{:>12}", fmt_val(rda_val, editing_rda)),
-                if editing_rda {
-                    Style::default()
-                        .fg(app.theme.good)
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default().fg(app.theme.good)
-                },
-            ),
-            Span::styled(
-                format!("{:>12}", fmt_val(ul_val, editing_ul)),
-                if editing_ul {
-                    Style::default()
-                        .fg(app.theme.warning)
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default().fg(app.theme.warning)
-                },
-            ),
-        ]));
-    }
-
-    // Bottom hint. Kept under 46 chars so it fits the 48-col popup
-    // border. ←/→:field is editor-mode-only and doesn't apply on the
-    // list itself, so it's dropped here (the editor surfaces it in
-    // the status bar when active).
-    if lines.len() < inner.height as usize {
-        lines.push(Line::from(Span::styled(
-            " Enter:edit  d/D:revert  PgUp/Dn  Esc:back",
-            Style::default().fg(app.theme.fg_dim),
-        )));
-    }
-
-    f.render_widget(Paragraph::new(lines), inner);
-
-    // Confirmation popup overlay
-    if let Some(revert_id) = app.target_confirm_revert {
-        let msg = if revert_id == -1 {
-            "Reset ALL nutrient targets to defaults?"
-        } else {
-            "Reset this nutrient target to default?"
-        };
-        let popup_w = (msg.len() as u16 + 6).min(area.width.saturating_sub(4));
-        let popup_h = 5u16;
-        let px = (area.width.saturating_sub(popup_w)) / 2;
-        let py = (area.height.saturating_sub(popup_h)) / 2;
-        let popup = Rect::new(px, py, popup_w, popup_h);
-
-        clear(f, app, popup);
-        let block = Block::default()
-            .title(Span::styled(
-                " Confirm ",
-                Style::default()
-                    .fg(app.theme.warning)
-                    .add_modifier(Modifier::BOLD),
-            ))
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(app.theme.warning));
-        let popup_inner = block.inner(popup);
-        f.render_widget(block, popup);
-
-        let popup_lines = vec![
-            Line::from(Span::styled(msg, Style::default().fg(app.theme.fg))),
-            Line::from(""),
-            Line::from(vec![
-                Span::styled(
-                    "  y",
-                    Style::default()
-                        .fg(app.theme.good)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(":yes  ", Style::default().fg(app.theme.fg_dim)),
-                Span::styled(
-                    "n",
-                    Style::default()
-                        .fg(app.theme.warning)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(":cancel", Style::default().fg(app.theme.fg_dim)),
-            ]),
-        ];
-        f.render_widget(Paragraph::new(popup_lines), popup_inner);
-    }
+    render_with_keys(f, app, inner, lines);
 }
 
 fn render_nutrient_sidebar(f: &mut Frame, app: &App, area: Rect) {
@@ -2114,18 +1662,14 @@ fn render_nutrient_sidebar(f: &mut Frame, app: &App, area: Rect) {
     let inner = block.inner(area);
     f.render_widget(block, area);
 
-    let report = app
-        .db
-        .nutrient_report(app.selected_date)
-        .unwrap_or_default();
+    let report = app.drawn(app.db.nutrient_report(app.selected_date));
     let bars = NutrientBars {
         name_width: 13,
         width: inner.width as usize,
         theme: &app.theme,
         report: &report,
     };
-    let profile = app.db.get_profile().unwrap_or_default();
-    let sex = profile.sex.as_deref().unwrap_or("male");
+    let profile = app.drawn(app.db.get_profile());
     let budget = app.budget_on(app.selected_date, &profile);
     let targets = app.cached_targets();
     let target = |id| targets.goal(id, &profile, budget);
@@ -2134,11 +1678,11 @@ fn render_nutrient_sidebar(f: &mut Frame, app: &App, area: Rect) {
         bars.line(nutrition::ENERGY_KCAL, "Energy", budget, None),
         bars.draw(
             "Water",
-            Some(app.db.daily_water(app.selected_date) as f64 / 1000.0),
+            app.water_shown().map(|ml| ml as f64 / 1000.0),
             "L",
             Some(app.water_target_ml() as f64 / 1000.0),
             Some(WATER_SAFE_MAX_ML as f64 / 1000.0),
-            None,
+            false,
         ),
         Line::from(""),
         section_header("Macros", &app.theme),
@@ -2151,8 +1695,11 @@ fn render_nutrient_sidebar(f: &mut Frame, app: &App, area: Rect) {
         bars.target(nutrition::TOTAL_FAT, "Fat", target(nutrition::TOTAL_FAT)),
         bars.target(nutrition::FIBER, "Fiber", target(nutrition::FIBER)),
     ];
-    let sat = budget.map(|c| c * 0.10 / 9.0);
-    lines.push(bars.line(nutrition::SATURATED_FAT, "Sat Fat", sat, sat));
+    lines.push(bars.target(
+        nutrition::SATURATED_FAT,
+        "Sat Fat",
+        target(nutrition::SATURATED_FAT),
+    ));
     for (section, nutrients) in [
         ("Vitamins", VITAMIN_NUTRIENTS),
         ("Minerals", MINERAL_NUTRIENTS),
@@ -2165,9 +1712,14 @@ fn render_nutrient_sidebar(f: &mut Frame, app: &App, area: Rect) {
     }
     lines.push(Line::from(""));
     lines.push(section_header("Caffeine & Alcohol", &app.theme));
-    lines.push(bars.line(nutrition::CAFFEINE, "Caffeine", Some(400.0), Some(400.0)));
-    let alcohol_limit = Some(if sex == "female" { 14.0 } else { 28.0 });
-    lines.push(bars.line(nutrition::ALCOHOL, "Alcohol", alcohol_limit, alcohol_limit));
+    for (id, name) in [
+        (nutrition::CAFFEINE, "Caffeine"),
+        (nutrition::ALCOHOL, "Alcohol"),
+    ] {
+        // The bar fills towards the limit.
+        let limit = target(id).and_then(|t| t.ul);
+        lines.push(bars.line(id, name, limit, limit));
+    }
     let alcohol = report.amount(nutrition::ALCOHOL).unwrap_or_default();
     let std_drinks = alcohol / 14.0;
     if alcohol > 0.0 {
@@ -2197,6 +1749,7 @@ fn sidebar_name(nutrient_id: i64) -> &'static str {
         VITAMIN_B6 => "B6",
         BIOTIN => "B7 Biotin",
         FOLATE => "Folate (DFE)",
+        TOTAL_FOLATE => "Folate, total",
         FOLIC_ACID => "Folic acid",
         VITAMIN_B12 => "B12",
         CALCIUM => "Calcium",
@@ -2244,15 +1797,13 @@ impl NutrientBars<'_> {
 
     fn line(&self, id: i64, name: &str, goal: Option<f64>, limit: Option<f64>) -> Line<'static> {
         let count = self.report.reported(id);
-        let coverage =
-            (count > 0 && count < self.report.entries).then_some((count, self.report.entries));
         self.draw(
             name,
             self.report.amount(id),
             crate::nutrition::nutrient_unit(id),
             goal,
             limit,
-            coverage,
+            count > 0 && count < self.report.entries,
         )
     }
 
@@ -2263,14 +1814,13 @@ impl NutrientBars<'_> {
         unit: &str,
         goal: Option<f64>,
         limit: Option<f64>,
-        coverage: Option<(usize, usize)>,
+        partial: bool,
     ) -> Line<'static> {
         let pct = amount
             .zip(goal.filter(|g| *g > 0.0))
             .map(|(v, g)| v / g * 100.0);
         let color = match (amount, limit) {
             (Some(value), Some(max)) if value > max => self.theme.danger,
-            _ if coverage.is_some() => self.theme.fg_dim,
             _ => pct
                 .map(|p| {
                     self.theme
@@ -2286,10 +1836,9 @@ impl NutrientBars<'_> {
             Some(v) if v > 0.0 && v < 0.01 => format!("<0.01{unit}"),
             Some(v) => format!("{v:.2}{unit}"),
         };
-        let status = match (coverage, pct) {
-            (Some((known, total)), _) => format!("{known}/{total}"),
-            (_, Some(p)) => format!("{:.0}%", if p < 100.0 { p.round().min(99.0) } else { p }),
-            _ => "—".to_owned(),
+        let status = match pct {
+            Some(p) => format!("{:.0}%", if p < 100.0 { p.round().min(99.0) } else { p }),
+            None => "—".to_owned(),
         };
         let name_w = self.name_width;
         let short = if name.chars().count() > name_w {
@@ -2297,13 +1846,14 @@ impl NutrientBars<'_> {
         } else {
             name.to_owned()
         };
-        let tail = format!("{amount:>9} {status:>4}");
-        let bar_len = self.width.saturating_sub(name_w + 2 + tail.width());
-        let filled = if coverage.is_some() {
-            0
-        } else {
-            ((pct.unwrap_or_default() / 100.0).clamp(0.0, 1.0) * bar_len as f64) as usize
-        };
+        let amount = format!("{amount:>9}");
+        // Some of the day's foods have no value, so the real total is higher.
+        let more = if partial { "+?" } else { "  " };
+        let status = format!(" {status:>4}");
+        let bar_len = self
+            .width
+            .saturating_sub(name_w + 2 + amount.width() + more.len() + status.width());
+        let filled = ((pct.unwrap_or_default() / 100.0).clamp(0.0, 1.0) * bar_len as f64) as usize;
         Line::from(vec![
             Span::styled(
                 format!(" {short:<name_w$} "),
@@ -2314,165 +1864,11 @@ impl NutrientBars<'_> {
                 "─".repeat(bar_len - filled),
                 Style::default().fg(self.theme.border),
             ),
-            Span::styled(tail, Style::default().fg(color)),
+            Span::styled(amount, Style::default().fg(color)),
+            Span::styled(more, Style::default().fg(self.theme.fg_dim)),
+            Span::styled(status, Style::default().fg(color)),
         ])
     }
-}
-
-fn render_confirm_serving(f: &mut Frame, app: &App, area: Rect) {
-    let portion_count = app.search_portions.len() + 1; // +1 for "grams"
-    let height = (portion_count as u16 + 10).min(area.height);
-    let width = area.width.min(55);
-    let x = (area.width.saturating_sub(width)) / 2;
-    let y = (area.height.saturating_sub(height)) / 2;
-    let overlay = Rect::new(x, y, width, height);
-
-    clear(f, app, overlay);
-
-    let title = if app.editing_entry_id.is_some() {
-        " Edit Serving "
-    } else {
-        " Add Food "
-    };
-
-    let block = Block::default()
-        .title(Span::styled(
-            title,
-            Style::default()
-                .fg(app.theme.accent)
-                .add_modifier(Modifier::BOLD),
-        ))
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(app.theme.accent));
-
-    let inner = block.inner(overlay);
-    f.render_widget(block, overlay);
-
-    let food_name = &app.search_selected_food_name;
-
-    // Get macros for preview
-    let macros = app
-        .search_selected_food_id
-        .and_then(|id| app.db.search_macros(id).ok())
-        .unwrap_or_default();
-
-    let is_grams_mode = app.search_portion_idx >= app.search_portions.len();
-    let entered: f64 = app.search_qty_buffer.parse().unwrap_or(0.0);
-
-    // Compute total grams for the preview
-    let total_grams = if is_grams_mode {
-        entered
-    } else if let Some(portion) = app.search_portions.get(app.search_portion_idx) {
-        portion.gram_weight * entered
-    } else {
-        entered
-    };
-    let scale = total_grams / 100.0;
-
-    let amount_label = if is_grams_mode {
-        " Grams: "
-    } else {
-        " Count: "
-    };
-    let amount_style = Style::default()
-        .fg(app.theme.accent)
-        .add_modifier(Modifier::BOLD);
-
-    let mut lines = vec![
-        Line::from(Span::styled(
-            format!(" {}", truncate_str(food_name, 48)),
-            Style::default()
-                .fg(app.theme.fg)
-                .add_modifier(Modifier::BOLD),
-        )),
-        Line::from(""),
-        // Amount input
-        Line::from(vec![
-            Span::styled(amount_label, Style::default().fg(app.theme.fg)),
-            Span::styled(
-                format!("{}▏", app.search_qty_buffer),
-                if app.serving_amount_selected {
-                    app.theme.selected()
-                } else {
-                    amount_style
-                },
-            ),
-            Span::styled(
-                format!("  ({}g)", crate::nutrition::format_grams(total_grams)),
-                Style::default().fg(app.theme.fg_dim),
-            ),
-            Span::raw("    "),
-            Span::styled("Meal: ", Style::default().fg(app.theme.fg_dim)),
-            Span::styled(
-                app.search_meal.as_str(),
-                Style::default().fg(app.theme.accent),
-            ),
-            Span::styled(" (Tab to cycle)", Style::default().fg(app.theme.fg_dim)),
-        ]),
-        Line::from(""),
-        // Preview
-        Line::from(vec![Span::styled(
-            format!(
-                " {} kcal  |  {}g P  {}g C  {}g F",
-                crate::food::display_value(macros.kcal.map(|v| v * scale), 0),
-                crate::food::display_value(macros.protein.map(|v| v * scale), 0),
-                crate::food::display_value(macros.carbs.map(|v| v * scale), 0),
-                crate::food::display_value(macros.fat.map(|v| v * scale), 0),
-            ),
-            Style::default().fg(app.theme.fg),
-        )]),
-        Line::from(""),
-        // Section header for portions
-        Line::from(Span::styled(
-            " Serving size (↑/↓ or click):",
-            Style::default().fg(app.theme.fg_dim),
-        )),
-    ];
-
-    // Portion list — each is a selectable row
-    for (i, portion) in app.search_portions.iter().enumerate() {
-        let is_selected = i == app.search_portion_idx;
-        let desc = portion.description.as_deref().unwrap_or(&portion.unit);
-        let marker = if is_selected { " ▸ " } else { "   " };
-
-        let style = if is_selected {
-            Style::default()
-                .fg(app.theme.accent)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(app.theme.fg)
-        };
-
-        lines.push(Line::from(vec![
-            Span::styled(marker, style),
-            Span::styled(
-                format!(
-                    "{} ({}g)",
-                    desc,
-                    crate::nutrition::format_grams(portion.gram_weight)
-                ),
-                style,
-            ),
-        ]));
-    }
-
-    // "Custom grams" option at the end
-    let grams_selected = app.search_portion_idx >= app.search_portions.len();
-    let grams_marker = if grams_selected { " ▸ " } else { "   " };
-    let grams_style = if grams_selected {
-        Style::default()
-            .fg(app.theme.accent)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(app.theme.fg)
-    };
-    lines.push(Line::from(vec![
-        Span::styled(grams_marker, grams_style),
-        Span::styled("Custom (grams)", grams_style),
-    ]));
-
-    let paragraph = Paragraph::new(lines);
-    f.render_widget(paragraph, inner);
 }
 
 fn render_rename_meal(f: &mut Frame, app: &App, area: Rect) {
@@ -2496,25 +1892,48 @@ fn render_rename_meal(f: &mut Frame, app: &App, area: Rect) {
     let inner = block.inner(overlay);
     f.render_widget(block, overlay);
 
-    let input = Paragraph::new(format!("{}▏", app.input_buffer)).style(
+    let visible = create_food::tail(&app.input_buffer, inner.width.saturating_sub(1) as usize);
+    let input = Paragraph::new(format!("{visible}▏")).style(
         Style::default()
             .fg(app.theme.accent)
             .add_modifier(Modifier::BOLD),
     );
     f.render_widget(input, inner);
 
-    let cursor_x = inner.x + app.input_buffer.len() as u16;
+    let cursor_x = inner.x + visible.width() as u16;
     if cursor_x < inner.x + inner.width {
         f.set_cursor_position((cursor_x, inner.y));
     }
 }
 
+/// The frame of a one-line editor, for drawing it and for clicks beside it.
+pub(crate) fn field_rect(mode: InputMode, area: Rect) -> Option<Rect> {
+    let middle = area.height / 2;
+    let (width, y, height) = match mode {
+        InputMode::NoteInput => (60.min(area.width.saturating_sub(4)), area.height / 3, 4),
+        InputMode::SleepInput => (40, middle, 4),
+        InputMode::QuickCalories => (40, middle, 3),
+        InputMode::WeightInput => (36, middle, 3),
+        InputMode::BodyFatInput => (32, middle, 3),
+        _ => return None,
+    };
+    let width = width.min(area.width);
+    Some(Rect::new((area.width - width) / 2, y, width, height))
+}
+
+/// The open unit list, which hangs below the weight editor.
+pub(crate) fn weight_unit_rect(app: &App, area: Rect) -> Option<Rect> {
+    let field = field_rect(app.input_mode, area)?;
+    let x = field.x + 7 + app.input_buffer.len() as u16;
+    let open = app.input_mode == InputMode::WeightInput && app.weight_unit_open;
+    open.then(|| Rect::new(x, field.y + 2, 7, 4))
+}
+
 fn render_weight_overlay(f: &mut Frame, app: &App, area: Rect) {
+    let Some(overlay) = field_rect(InputMode::WeightInput, area) else {
+        return;
+    };
     let unit = if app.weight_unit_kg { "kg" } else { "lbs" };
-    let width = 36u16.min(area.width);
-    let x = (area.width.saturating_sub(width)) / 2;
-    let y = area.height / 2;
-    let overlay = Rect::new(x, y, width, 3);
 
     clear(f, app, overlay);
 
@@ -2554,16 +1973,12 @@ fn render_weight_overlay(f: &mut Frame, app: &App, area: Rect) {
         Span::raw(" "),
         Span::styled(format!(" {} ▾ ", unit), btn_style),
     ]);
+    popup::number_and_unit(app, inner, &line, None);
     f.render_widget(Paragraph::new(line), inner);
 
     // Unit dropdown overlay
-    if app.weight_unit_open {
+    if let Some(dd_area) = weight_unit_rect(app, area) {
         let opts = ["kg", "lbs"];
-        let dd_x = inner.x + 2 + app.input_buffer.len() as u16 + 4;
-        let dd_y = inner.y + 1;
-        let dd_w = 7u16;
-        let dd_h = 4u16;
-        let dd_area = Rect::new(dd_x, dd_y, dd_w, dd_h);
         clear(f, app, dd_area);
 
         let dd_block = Block::default()
@@ -2586,15 +2001,14 @@ fn render_weight_overlay(f: &mut Frame, app: &App, area: Rect) {
                 )));
             }
         }
-        f.render_widget(Paragraph::new(dd_lines), dd_inner);
+        render_rows(f, app, dd_inner, 0, dd_lines);
     }
 }
 
 fn render_body_fat_overlay(f: &mut Frame, app: &App, area: Rect) {
-    let width = 32u16.min(area.width);
-    let x = (area.width.saturating_sub(width)) / 2;
-    let y = area.height / 2;
-    let overlay = Rect::new(x, y, width, 3);
+    let Some(overlay) = field_rect(InputMode::BodyFatInput, area) else {
+        return;
+    };
 
     clear(f, app, overlay);
 
@@ -2624,10 +2038,9 @@ fn render_body_fat_overlay(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn render_sleep_overlay(f: &mut Frame, app: &App, area: Rect) {
-    let width = 40u16.min(area.width);
-    let x = (area.width.saturating_sub(width)) / 2;
-    let y = area.height / 2;
-    let overlay = Rect::new(x, y, width, 4);
+    let Some(overlay) = field_rect(InputMode::SleepInput, area) else {
+        return;
+    };
 
     clear(f, app, overlay);
 
@@ -2671,10 +2084,9 @@ fn render_sleep_overlay(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn render_note_overlay(f: &mut Frame, app: &App, area: Rect) {
-    let width = 60u16.min(area.width.saturating_sub(4));
-    let x = (area.width.saturating_sub(width)) / 2;
-    let y = area.height / 3;
-    let overlay = Rect::new(x, y, width, 4);
+    let Some(overlay) = field_rect(InputMode::NoteInput, area) else {
+        return;
+    };
 
     clear(f, app, overlay);
 
@@ -2691,10 +2103,11 @@ fn render_note_overlay(f: &mut Frame, app: &App, area: Rect) {
     let inner = block.inner(overlay);
     f.render_widget(block, overlay);
 
+    let visible = create_food::tail(&app.input_buffer, inner.width.saturating_sub(5) as usize);
     let lines = vec![Line::from(vec![
         Span::styled(" 📝 ", Style::default().fg(app.theme.fg)),
         Span::styled(
-            format!("{}▏", app.input_buffer),
+            format!("{visible}▏"),
             Style::default()
                 .fg(app.theme.accent)
                 .add_modifier(Modifier::BOLD),
@@ -2703,7 +2116,7 @@ fn render_note_overlay(f: &mut Frame, app: &App, area: Rect) {
 
     f.render_widget(Paragraph::new(lines), inner);
 
-    let cursor_x = inner.x + 4 + app.input_buffer.width() as u16;
+    let cursor_x = inner.x + 4 + visible.width() as u16;
     if cursor_x < inner.x + inner.width {
         f.set_cursor_position((cursor_x, inner.y));
     }
@@ -2716,7 +2129,7 @@ fn render_activity_overlay(f: &mut Frame, app: &App, area: Rect) {
     const VALUE_W: usize = 28; // editable text-field width
     const CHECKBOX_TEXT: &str = "Include in today's calorie total";
 
-    let editing = app.editing_activity_id.is_some();
+    let editing = app.editing_activity.is_some();
     let title = if editing {
         " Edit Activity "
     } else {
@@ -2798,7 +2211,19 @@ fn render_activity_overlay(f: &mut Frame, app: &App, area: Rect) {
             ])
         };
 
-    let name_line = field_row("Name", &app.activity_input_name, "—", "", on_name);
+    let room = inner.width as usize - PAD_X as usize - LABEL_W - 1;
+    let visible = create_food::tail(&app.activity_input_name, room);
+    let name_line = field_row(
+        "Name",
+        if on_name {
+            visible
+        } else {
+            &app.activity_input_name
+        },
+        "—",
+        "",
+        on_name,
+    );
     let kcal_line = field_row(
         "Burned",
         &app.activity_input_kcal_buf,
@@ -2850,6 +2275,20 @@ fn render_activity_overlay(f: &mut Frame, app: &App, area: Rect) {
         Span::styled(done_label, done_style),
     ]);
 
+    {
+        let mut drawn = app.popup.borrow_mut();
+        for (field, line) in [1, 2, 4].into_iter().enumerate() {
+            drawn.add(line_at(inner, line), Hit::Row(field));
+        }
+        let buttons = line_at(inner, 6);
+        let cancel = right_pad as u16;
+        let done = cancel + cancel_label.len() as u16 + 4;
+        for (field, x, label) in [(3, cancel, cancel_label), (4, done, done_label)] {
+            let button = Rect::new(inner.x + x, buttons.y, label.len() as u16, buttons.height);
+            drawn.add(button.intersection(inner), Hit::Row(field));
+        }
+    }
+
     let blank = Line::from("");
     let lines = vec![
         blank.clone(),
@@ -2865,7 +2304,7 @@ fn render_activity_overlay(f: &mut Frame, app: &App, area: Rect) {
     // Place the terminal cursor in the focused text field
     let value_x_offset = inner.x + PAD_X + LABEL_W as u16;
     if on_name {
-        let cx = value_x_offset + app.activity_input_name.width() as u16;
+        let cx = value_x_offset + visible.width() as u16;
         if cx < inner.x + inner.width {
             f.set_cursor_position((cx, inner.y + 1));
         }
@@ -2903,29 +2342,16 @@ fn render_activity_catalog_overlay(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(block, popup);
 
     // Layout: search row (1) + filter hint (1) + spacer (1) + list (rest-4) + duration (1) + preview (1) + hint (1)
-    let dur: Option<i64> = app.catalog_duration_buf.trim().parse().ok();
-    let valid_dur = matches!(
-        dur,
-        Some(d) if (crate::activities::MIN_DURATION_MINUTES..=crate::activities::MAX_DURATION_MINUTES).contains(&d)
-    );
+    let typed = crate::app::typed_whole(&app.catalog_duration_buf, numbers::ACTIVITY_MINUTES);
+    let dur = typed.ok().flatten().map(i64::from);
     let weight = app
-        .db
-        .latest_weight_on_or_before(app.selected_date)
+        .drawn(app.db.last_weight(app.selected_date))
         .map(|(_, w, _)| w);
     let preview_kcal = app
         .catalog_results
         .get(app.catalog_pick_idx)
-        .and_then(|cat| {
-            if valid_dur {
-                Some(crate::activities::kcal_from_met(
-                    cat.met,
-                    weight,
-                    dur.unwrap_or(0),
-                ))
-            } else {
-                None
-            }
-        });
+        .zip(dur)
+        .map(|(cat, dur)| crate::activities::kcal_from_met(cat.met, weight, dur));
 
     // Search line
     let search_caret = if app.catalog_focus == 0 { "▌" } else { "" };
@@ -2943,6 +2369,9 @@ fn render_activity_catalog_overlay(f: &mut Frame, app: &App, area: Rect) {
         height: 1,
     };
     f.render_widget(Paragraph::new(search_line), search_rect);
+    if app.catalog_focus != 0 {
+        app.popup.borrow_mut().add(search_rect, KeyCode::Left);
+    }
 
     // Result count + (when something went wrong) a diagnostic line
     // so the user can see why the list is empty. No mid-modal log
@@ -2992,9 +2421,18 @@ fn render_activity_catalog_overlay(f: &mut Frame, app: &App, area: Rect) {
             ListItem::new(label)
         })
         .collect();
-    let mut list_state = ListState::default();
+    // The rows stay where they are as long as the chosen one is in view, so a
+    // second click lands on the row that the first one chose.
+    let rows = app.catalog_results.len();
+    let visible = usize::from(list_height);
+    let top = popup::top(app, app.catalog_pick_idx, rows, visible);
+    let mut list_state = ListState::default().with_offset(top);
     if !app.catalog_results.is_empty() {
         list_state.select(Some(app.catalog_pick_idx));
+    }
+    for (line, row) in (top..rows).take(visible).enumerate() {
+        let line = line_at(list_rect, line);
+        app.popup.borrow_mut().add(line, Hit::Row(row));
     }
     let highlight = if app.catalog_focus == 0 {
         app.theme.selected()
@@ -3025,6 +2463,9 @@ fn render_activity_catalog_overlay(f: &mut Frame, app: &App, area: Rect) {
         height: 1,
     };
     f.render_widget(Paragraph::new(dur_line), dur_rect);
+    if app.catalog_focus == 0 {
+        app.popup.borrow_mut().add(dur_rect, KeyCode::Enter);
+    }
 
     // Preview row
     let preview_text = match preview_kcal {
@@ -3062,41 +2503,8 @@ fn render_activity_catalog_overlay(f: &mut Frame, app: &App, area: Rect) {
         width: inner.width,
         height: 1,
     };
+    popup::hints(app, hint_rect, &hint_line);
     f.render_widget(Paragraph::new(hint_line), hint_rect);
-}
-
-fn render_water_input(f: &mut Frame, app: &App, area: Rect) {
-    let width = 40u16.min(area.width);
-    let x = (area.width.saturating_sub(width)) / 2;
-    let y = area.height / 2;
-    let overlay = Rect::new(x, y, width, 3);
-
-    clear(f, app, overlay);
-
-    let block = Block::default()
-        .title(Span::styled(
-            " Log Water (ml) ",
-            Style::default()
-                .fg(app.theme.accent)
-                .add_modifier(Modifier::BOLD),
-        ))
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(app.theme.accent));
-
-    let inner = block.inner(overlay);
-    f.render_widget(block, overlay);
-
-    let input = Paragraph::new(format!("{}▏ ml", app.input_buffer)).style(
-        Style::default()
-            .fg(app.theme.accent)
-            .add_modifier(Modifier::BOLD),
-    );
-    f.render_widget(input, inner);
-
-    let cursor_x = inner.x + app.input_buffer.len() as u16;
-    if cursor_x < inner.x + inner.width {
-        f.set_cursor_position((cursor_x, inner.y));
-    }
 }
 
 fn render_add_meal(f: &mut Frame, app: &App, area: Rect) {
@@ -3120,14 +2528,15 @@ fn render_add_meal(f: &mut Frame, app: &App, area: Rect) {
     let inner = block.inner(overlay);
     f.render_widget(block, overlay);
 
-    let input = Paragraph::new(format!("{}▏", app.input_buffer)).style(
+    let visible = create_food::tail(&app.input_buffer, inner.width.saturating_sub(1) as usize);
+    let input = Paragraph::new(format!("{visible}▏")).style(
         Style::default()
             .fg(app.theme.accent)
             .add_modifier(Modifier::BOLD),
     );
     f.render_widget(input, inner);
 
-    let cursor_x = inner.x + app.input_buffer.len() as u16;
+    let cursor_x = inner.x + visible.width() as u16;
     if cursor_x < inner.x + inner.width {
         f.set_cursor_position((cursor_x, inner.y));
     }
@@ -3170,11 +2579,9 @@ fn render_calendar(f: &mut Frame, app: &App, area: Rect) {
     let first_of_month = NaiveDate::from_ymd_opt(view.year(), view.month(), 1).unwrap();
     let last_day = crate::app::days_in_month(view.year(), view.month());
     let last_of_month = NaiveDate::from_ymd_opt(view.year(), view.month(), last_day).unwrap();
-    let entry_dates: std::collections::HashSet<NaiveDate> = app
-        .db
-        .dates_with_entries(first_of_month, last_of_month)
-        .into_iter()
-        .collect();
+    let read = app.db.dates_with_entries(first_of_month, last_of_month);
+    let unreadable = read.is_err();
+    let entry_dates: std::collections::HashSet<NaiveDate> = app.drawn(read).into_iter().collect();
 
     let mut lines: Vec<Line> = Vec::new();
 
@@ -3199,6 +2606,13 @@ fn render_calendar(f: &mut Frame, app: &App, area: Rect) {
         " Mo Tu We Th Fr Sa Su ",
         Style::default().fg(app.theme.fg_dim),
     )));
+
+    // Without their marks, the days would look like days without food.
+    if unreadable {
+        lines.push(Line::from(app.read_error().unwrap_or_default()));
+        let text = Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: false });
+        return f.render_widget(text, inner);
+    }
 
     // Calendar grid
     let start_weekday = first_of_month.weekday().num_days_from_monday() as usize;
@@ -3308,13 +2722,16 @@ fn render_calendar_month_picker(f: &mut Frame, app: &App, area: Rect) {
         })
         .collect();
 
-    f.render_widget(Paragraph::new(lines), inner);
+    render_rows(f, app, inner, 0, lines);
 }
+
+/// The years above the chosen one in the list of years.
+pub(crate) const YEARS_BEFORE: i32 = 4;
 
 fn render_calendar_year_picker(f: &mut Frame, app: &App, area: Rect) {
     use chrono::Datelike;
     let current_year = app.calendar_year_cursor;
-    let range_start = current_year - 4;
+    let range_start = current_year - YEARS_BEFORE;
     let range_end = current_year + 4;
 
     let width = 14u16.min(area.width);
@@ -3356,7 +2773,7 @@ fn render_calendar_year_picker(f: &mut Frame, app: &App, area: Rect) {
         })
         .collect();
 
-    f.render_widget(Paragraph::new(lines), inner);
+    render_rows(f, app, inner, 0, lines);
 }
 
 /// `s` cut to at most `max` columns, ending in "…" when cut. Cuts
@@ -3381,6 +2798,8 @@ pub fn truncate_str(s: &str, max: usize) -> String {
 }
 
 fn render_nutrient_tooltip(f: &mut Frame, app: &App, hover: &HoverNutrient, area: Rect) {
+    use crate::nutrition::target_text;
+
     let breakdown = &hover.breakdown;
     let total: f64 = breakdown.iter().map(|(_, a)| a).sum();
 
@@ -3395,10 +2814,13 @@ fn render_nutrient_tooltip(f: &mut Frame, app: &App, hover: &HoverNutrient, area
     // Look up RDA/UL for this nutrient. We always render an RDA/UL line
     // (falling back to "No RDA/UL set") so every nutrient — even ones
     // without targets or intake — has a visible hover tooltip.
-    let profile = app.db.get_profile().unwrap_or_default();
+    let profile = app.drawn(app.db.get_profile());
     let sex = profile.sex.as_deref().unwrap_or("male");
     let age = profile.age.unwrap_or(30);
-    let rda_target = app.cached_targets().effective(hover.nutrient_id, sex, age);
+    let budget = app.budget_on(app.selected_date, &profile);
+    let rda_target = app
+        .cached_targets()
+        .effective_on(hover.nutrient_id, sex, age, budget);
 
     // Calculate tooltip dimensions
     let max_name_len = entries
@@ -3416,13 +2838,13 @@ fn render_nutrient_tooltip(f: &mut Frame, app: &App, hover: &HoverNutrient, area
     let rda_line_w = if let Some(ref t) = rda_target {
         let mut w = 1; // leading space
         if let Some(rda) = t.rda {
-            w += 4 + format!("{:.0}{}", rda, hover.unit).len();
+            w += 4 + format!("{}{}", target_text(rda), hover.unit).len();
         }
         if let Some(ul) = t.ul {
             if t.rda.is_some() {
                 w += 2;
             }
-            w += 3 + format!("{:.0}{}", ul, hover.unit).len();
+            w += 3 + format!("{}{}", target_text(ul), hover.unit).len();
         }
         if t.rda.is_none() && t.ul.is_none() {
             w += 13;
@@ -3432,13 +2854,26 @@ fn render_nutrient_tooltip(f: &mut Frame, app: &App, hover: &HoverNutrient, area
         1 + 13 // " No RDA/UL set"
     };
 
+    let report = app.drawn(app.db.nutrient_report(app.selected_date));
+    let known = report.reported(hover.nutrient_id);
+    let missing = (known > 0 && known < report.entries).then(|| {
+        format!(
+            " No value from {} of {} entries",
+            report.entries - known,
+            report.entries
+        )
+    });
+
     let title_w = hover.name.len() + 3; // " Name " + border
-    let content_w = breakdown_w.max(rda_line_w).max(title_w);
+    let missing_w = missing.as_ref().map_or(0, String::len);
+    let content_w = breakdown_w.max(rda_line_w).max(title_w).max(missing_w);
     let tooltip_w = (content_w + 2).min(52) as u16; // +2 for borders
     let sep_lines = if !entries.is_empty() { 1 } else { 0 };
     let rda_lines = 1; // always rendered
     let no_data_line = if entries.is_empty() { 1 } else { 0 };
-    let tooltip_h = (entries.len() + no_data_line + sep_lines + rda_lines + 2) as u16;
+    let missing_lines = usize::from(missing.is_some());
+    let tooltip_h =
+        (entries.len() + no_data_line + missing_lines + sep_lines + rda_lines + 2) as u16;
 
     // Position: anchored to the mouse cursor, tooltip to the left and below
     let x = hover.screen_x.saturating_sub(tooltip_w);
@@ -3481,7 +2916,7 @@ fn render_nutrient_tooltip(f: &mut Frame, app: &App, hover: &HoverNutrient, area
         };
         let pct_str = format!("{:.0}%", pct);
 
-        let name_w = inner_w.saturating_sub(value_str.len() + pct_str.len() + 3);
+        let name_w = inner_w.saturating_sub(value_str.len() + 7); // " name", " " and "100% "
 
         tooltip_lines.push(Line::from(vec![
             Span::styled(
@@ -3502,19 +2937,17 @@ fn render_nutrient_tooltip(f: &mut Frame, app: &App, hover: &HoverNutrient, area
     // "No intake" line when breakdown is empty
     if entries.is_empty() {
         tooltip_lines.push(Line::from(Span::styled(
-            if app
-                .db
-                .nutrient_report(app.selected_date)
-                .ok()
-                .and_then(|r| r.amount(hover.nutrient_id))
-                .is_some()
-            {
+            if report.amount(hover.nutrient_id).is_some() {
                 " Reported zero"
             } else {
                 " No data today"
             },
             Style::default().fg(app.theme.fg_dim),
         )));
+    }
+
+    if let Some(missing) = missing {
+        tooltip_lines.push(Line::styled(missing, app.theme.fg_dim));
     }
 
     // RDA/UL summary line — always rendered. If the nutrient has no
@@ -3533,7 +2966,7 @@ fn render_nutrient_tooltip(f: &mut Frame, app: &App, hover: &HoverNutrient, area
             if let Some(rda) = target.rda {
                 parts.push(Span::styled("RDA ", Style::default().fg(app.theme.fg_dim)));
                 parts.push(Span::styled(
-                    format!("{:.0}{}", rda, hover.unit),
+                    format!("{}{}", target_text(rda), hover.unit),
                     Style::default()
                         .fg(app.theme.good)
                         .add_modifier(Modifier::BOLD),
@@ -3545,7 +2978,7 @@ fn render_nutrient_tooltip(f: &mut Frame, app: &App, hover: &HoverNutrient, area
                 }
                 parts.push(Span::styled("UL ", Style::default().fg(app.theme.fg_dim)));
                 parts.push(Span::styled(
-                    format!("{:.0}{}", ul, hover.unit),
+                    format!("{}{}", target_text(ul), hover.unit),
                     Style::default()
                         .fg(app.theme.warning)
                         .add_modifier(Modifier::BOLD),
@@ -3581,7 +3014,7 @@ fn render_description_tooltip(f: &mut Frame, app: &App, hover: &HoverDescription
     // Word-wrap description to fit tooltip width
     let tooltip_w = 52u16;
     let inner_w = (tooltip_w - 2) as usize; // borders
-    let wrapped = wrap_words(desc, inner_w);
+    let wrapped = wrap_words(desc, inner_w - 2); // a space on each side
 
     let tooltip_h = (wrapped.len() + 2) as u16; // +2 for borders
 
@@ -3639,7 +3072,7 @@ pub(crate) fn wrap_words(text: &str, max_width: usize) -> Vec<String> {
     for word in text.split_whitespace() {
         if line.is_empty() {
             line = word.to_string();
-        } else if line.len() + 1 + word.len() <= max {
+        } else if line.width() + 1 + word.width() <= max {
             line.push(' ');
             line.push_str(word);
         } else {
@@ -3705,19 +3138,32 @@ mod coverage_tests {
             theme: &theme,
             report: &Default::default(),
         };
-        let row = |value, goal, count| bars.draw("Test", value, "g", goal, Some(100.0), count);
-        assert!(!row(None, Some(10.0), None).to_string().contains("0g"));
-        assert!(row(Some(0.0), None, None).to_string().contains("0g"));
-        assert!(row(Some(3.0), Some(3.0), Some((1, 2)))
-            .to_string()
-            .contains("1/2"));
-        assert!(row(Some(99.7), Some(100.0), None)
+        let row = |value, goal, partial| bars.draw("Test", value, "g", goal, Some(100.0), partial);
+        let color = |line: &Line| line.spans.last().unwrap().style.fg;
+        assert!(!row(None, Some(10.0), false).to_string().contains("0g"));
+        assert!(row(Some(0.0), None, false).to_string().contains("0g"));
+        assert!(row(Some(99.7), Some(100.0), false)
             .to_string()
             .contains("99%"));
-        assert_eq!(
-            row(Some(101.0), None, None).spans.last().unwrap().style.fg,
-            Some(theme.danger)
-        );
+        assert_eq!(color(&row(Some(101.0), None, false)), Some(theme.danger));
+
+        // A total with missing values keeps its bar, percent and color.
+        for (value, percent, fg) in [
+            (5.0, "50%", theme.warning),
+            (12.0, "120%", theme.good),
+            (101.0, "1010%", theme.danger),
+        ] {
+            let (whole, part) = (
+                row(Some(value), Some(10.0), false),
+                row(Some(value), Some(10.0), true),
+            );
+            assert_eq!((color(&whole), color(&part)), (Some(fg), Some(fg)));
+            assert_eq!(whole.spans[1], part.spans[1]);
+            assert!(!whole.to_string().contains("+?"));
+            assert!(part.to_string().contains("g+? "));
+            assert!(part.to_string().contains(percent));
+            assert_eq!(whole.width(), part.width());
+        }
     }
 }
 
@@ -3762,63 +3208,61 @@ mod wrap_tests {
 
 #[cfg(test)]
 mod search_scroll_tests {
-    use super::compute_search_scroll_offset;
+    use super::*;
 
-    // Window of 5 rows means we show foods at offset..offset+5 on screen.
+    fn app() -> App {
+        let db = crate::db::Database::open_in_memory().unwrap();
+        App::new(crate::config::Config::default(), db)
+    }
 
     #[test]
-    fn no_scroll_when_cursor_fits_in_first_window() {
-        // Results fit entirely in the window — no scrolling needed even
-        // if cursor moves through every visible row.
-        for cursor in 0..5 {
-            assert_eq!(
-                compute_search_scroll_offset(cursor, 20, 5),
-                0,
-                "cursor {cursor} in first 5 rows should not scroll",
+    fn the_list_moves_only_when_the_chosen_food_would_leave_it() {
+        let app = app();
+        let down: Vec<_> = (0..=20).map(|at| search_top(&app, at, 20, 5)).collect();
+        // The row below the foods keeps the last five in view.
+        let mut expected = vec![0; 5];
+        expected.extend(1..=15);
+        expected.push(15);
+        assert_eq!(down, expected);
+        let up: Vec<_> = (0..20)
+            .rev()
+            .map(|at| search_top(&app, at, 20, 5))
+            .collect();
+        let mut expected = vec![15; 5];
+        expected.extend((0..15).rev());
+        assert_eq!(up, expected);
+    }
+
+    #[test]
+    fn a_jump_or_a_new_search_brings_the_chosen_food_into_view() {
+        let app = app();
+        for (cursor, count, rows) in [
+            (19, 20, 5),
+            (0, 20, 5),
+            (10, 20, 5),
+            (3, 3, 5),
+            (0, 1, 1),
+            (7, 20, 1),
+        ] {
+            let top = search_top(&app, cursor, count, rows);
+            let food = cursor.min(count - 1);
+            assert!(
+                (top..top + rows).contains(&food),
+                "{cursor} of {count}: {top}"
+            );
+            assert!(
+                top == 0 || top + rows <= count,
+                "{cursor} of {count}: {top}"
             );
         }
     }
 
     #[test]
-    fn scrolls_so_cursor_is_last_visible_row_when_past_window() {
-        // Cursor at index 5 with a 5-row window: scroll to 1 so the
-        // visible slice is [1, 6) and cursor (5) is the last row.
-        assert_eq!(compute_search_scroll_offset(5, 20, 5), 1);
-        assert_eq!(compute_search_scroll_offset(6, 20, 5), 2);
-        assert_eq!(compute_search_scroll_offset(19, 20, 5), 15);
-    }
-
-    #[test]
-    fn cursor_on_create_row_shows_last_food_rows_worth() {
-        // Cursor at result_count (the Create custom food row) pins
-        // foods to the bottom so the user can read the last `food_rows`
-        // foods above Create.
-        assert_eq!(
-            compute_search_scroll_offset(20, 20, 5),
-            15,
-            "Create cursor on 20-result list with 5-row window shows foods 15..20",
-        );
-    }
-
-    #[test]
-    fn small_result_set_with_cursor_on_create_does_not_scroll() {
-        // 3 results + Create row, 5-row window — everything fits, no
-        // scroll needed.
-        assert_eq!(compute_search_scroll_offset(3, 3, 5), 0);
-    }
-
-    #[test]
-    fn zero_food_rows_returns_zero_offset_no_panic() {
-        // Degenerate case: terminal so small the food area has 0 rows.
-        // Don't panic on underflow.
-        assert_eq!(compute_search_scroll_offset(10, 20, 0), 0);
-        assert_eq!(compute_search_scroll_offset(0, 0, 0), 0);
-    }
-
-    #[test]
-    fn empty_results_clamps_to_zero() {
-        // No foods, cursor on Create — nothing to skip.
-        assert_eq!(compute_search_scroll_offset(0, 0, 5), 0);
+    fn nothing_to_show_starts_at_the_first_food() {
+        let app = app();
+        for (cursor, count, rows) in [(10, 20, 0), (0, 0, 0), (0, 0, 5)] {
+            assert_eq!(search_top(&app, cursor, count, rows), 0);
+        }
     }
 }
 
@@ -3827,7 +3271,7 @@ mod create_food_tests {
     use super::*;
     use crate::app::{CreateFoodField, RecipeField, RecipeIngredient};
 
-    fn draw(app: &App, width: u16, height: u16) -> Vec<String> {
+    pub(super) fn draw(app: &App, width: u16, height: u16) -> Vec<String> {
         let backend = ratatui::backend::TestBackend::new(width, height);
         let mut terminal = ratatui::Terminal::new(backend).unwrap();
         terminal.draw(|f| render(f, app)).unwrap();
@@ -3906,6 +3350,30 @@ mod create_food_tests {
     }
 
     #[test]
+    fn template_picker_shows_scope_and_scrolls_to_the_selected_meal() {
+        let mut app = App::new(
+            crate::config::Config::default(),
+            crate::db::Database::open_in_memory().unwrap(),
+        );
+        app.input_mode = InputMode::ApplyDayTemplate;
+        app.day_templates = (0..=11)
+            .map(|id| crate::db::DayTemplate {
+                id,
+                kind: if id == 11 { "meal" } else { "day" }.into(),
+                name: format!("Template {id}"),
+                is_default: false,
+                entry_count: 1,
+            })
+            .collect();
+        let day = draw(&app, MIN_COLS, MIN_ROWS).join("\n");
+        assert!(day.contains("> Day") && day.contains("r = replace"));
+        app.day_template_cursor = 11;
+        let meal = draw(&app, MIN_COLS, MIN_ROWS).join("\n");
+        assert!(meal.contains("> Meal Template 11"));
+        assert!(!meal.contains("r = replace"));
+    }
+
+    #[test]
     fn short_recipe_window_keeps_the_edited_weight_and_hint_visible() {
         let db = crate::db::Database::open_in_memory().unwrap();
         let mut app = App::new(crate::config::Config::default(), db);
@@ -3930,6 +3398,14 @@ mod create_food_tests {
             .iter()
             .any(|r| r.contains("Esc") && r.contains("Cancel edit")));
         app.input_mode = InputMode::CreateFoodRecipe;
+        app.recipe_field = RecipeField::ServingGrams;
+        app.recipe_serving_grams = "45".into();
+        let fixed = draw(&app, MIN_COLS, MIN_ROWS).join("\n");
+        assert!(fixed.contains("Fixed weight") && fixed.contains("Calculate from ingredients"));
+        assert!(fixed.contains("Auto · 500 g"));
+        app.handle_key(crossterm::event::KeyCode::Delete.into());
+        assert!(app.recipe_serving_grams.is_empty());
+        app.recipe_field = RecipeField::Ingredients;
         app.status_msg = Some("Error: example".into());
         let rows = draw(&app, MIN_COLS, MIN_ROWS);
         for label in [
@@ -3972,7 +3448,7 @@ mod palette_tests {
         terminal.draw(|f| render(f, &app)).unwrap();
         let buf = terminal.backend().buffer();
         assert_eq!(buf[(0, 0)].bg, app.theme.bg);
-        let popup = options_overlay_rect(buf.area);
+        let popup = app.popup.borrow().outer;
         assert_eq!(buf[(popup.x + 1, popup.y + 1)].bg, app.theme.bg);
     }
 }

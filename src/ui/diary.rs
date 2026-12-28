@@ -1,3 +1,4 @@
+// Modified for Nutriterm 1.0 from v0.6.1 on 2026-12-20.
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -35,7 +36,7 @@ pub fn render_summary(f: &mut Frame, app: &App, area: Rect) {
     let field_active = app.theme.selected().add_modifier(Modifier::BOLD);
 
     // ── Calories + budget ──
-    let profile = app.db.get_profile().unwrap_or_default();
+    let profile = app.drawn(app.db.get_profile());
     let cal_target = app.budget_on(app.selected_date, &profile);
 
     let ([cal, protein, carbs, fat], complete) = app.summary_labels();
@@ -86,8 +87,8 @@ pub fn render_summary(f: &mut Frame, app: &App, area: Rect) {
     // fall back to a placeholder. Editing starts from the buffer state
     // owned by the click/key handlers so we never pre-fill a carried
     // value into the input box.
-    let weight_entry = app.db.latest_weight_on_or_before(app.selected_date);
-    let weight_today_value = app.db.get_weight(app.selected_date);
+    let weight_entry = app.drawn(app.db.last_weight(app.selected_date));
+    let weight_today_value = app.drawn(app.db.weight_on(app.selected_date));
     let weight_unit = if app.weight_unit_kg { "kg" } else { "lbs" };
     let weight_active = app.input_mode == InputMode::WeightInput;
     let today = chrono::Local::now().date_naive();
@@ -119,7 +120,7 @@ pub fn render_summary(f: &mut Frame, app: &App, area: Rect) {
         let date_label = if is_today_label {
             "Today".to_string()
         } else {
-            entry_date.format("%b %-d").to_string()
+            app.short_date(entry_date)
         };
         vec![
             Span::styled("⚖ ", dim),
@@ -134,8 +135,8 @@ pub fn render_summary(f: &mut Frame, app: &App, area: Rect) {
     // Same carry-forward + "(Today)" rules as weight so the two fields
     // read consistently. BF is always a percentage so there's no unit
     // toggle to mirror.
-    let body_fat_entry = app.db.latest_body_fat_on_or_before(app.selected_date);
-    let body_fat_today_value = app.db.get_body_fat(app.selected_date);
+    let body_fat_entry = app.drawn(app.db.last_body_fat(app.selected_date));
+    let body_fat_today_value = app.drawn(app.db.body_fat_on(app.selected_date));
     let body_fat_active = app.input_mode == InputMode::BodyFatInput;
 
     let body_fat_spans = if body_fat_active {
@@ -150,7 +151,7 @@ pub fn render_summary(f: &mut Frame, app: &App, area: Rect) {
         let date_label = if is_today_label {
             "Today".to_string()
         } else {
-            entry_date.format("%b %-d").to_string()
+            app.short_date(entry_date)
         };
         vec![
             Span::styled("BF ", dim),
@@ -162,7 +163,7 @@ pub fn render_summary(f: &mut Frame, app: &App, area: Rect) {
     };
 
     // ── Sleep ──
-    let sleep = app.db.get_sleep(app.selected_date);
+    let sleep = app.drawn(app.db.sleep_on(app.selected_date));
     let sleep_active = app.input_mode == InputMode::SleepInput;
 
     let sleep_spans = if let Some(h) = sleep {
@@ -272,7 +273,9 @@ fn render_rows(f: &mut Frame, app: &App, area: Rect) {
 
         match row {
             DiaryRow::NoteEntry => {
-                let note = app.db.get_note(app.selected_date);
+                let read = app.db.note_on(app.selected_date);
+                let unread = read.is_err().then(|| "—".to_string());
+                let note = app.drawn(read).or(unread);
                 let cursor = if is_cursor { "▸ " } else { "  " };
                 let (icon, text) = if let Some(ref n) = note {
                     ("📝 ", n.as_str())
@@ -685,26 +688,31 @@ pub fn screen_y_to_diary_row(app: &App, y: u16, term_h: u16) -> Option<usize> {
 /// - `serving_unit = Some("1g")` on a row under a gram → the weight, as
 ///   above. Older builds rounded the label they stored, so a 0.6 g row
 ///   can say `1g`.
-/// - `serving_unit = Some("28 g")` (already contains a leading digit)
-///   → use the unit verbatim. These come from custom-portion picks
-///   where the qty is baked into the unit string.
+/// - `serving_unit = Some("4 oz")` (starts with a number) → the unit, with
+///   how many of them: `"2x 4 oz"`. A number of grams that is the whole
+///   weight already, or a name an older build put the count in, stands as
+///   it is.
 /// - `serving_unit = Some("tsp" | "cup" | …)` → render as
 ///   `"{serving_qty} {unit}"`, e.g. `"1 tsp"` or `"2.5 cups"`.
-fn format_serving_label(serving_qty: f64, serving_unit: Option<&str>, gram_weight: f64) -> String {
+pub fn format_serving_label(
+    serving_qty: f64,
+    serving_unit: Option<&str>,
+    gram_weight: f64,
+) -> String {
     let trimmed = serving_unit.map(str::trim).unwrap_or("");
     let is_raw_weight = trimmed.is_empty()
         || trimmed.eq_ignore_ascii_case("g")
         || trimmed.eq_ignore_ascii_case("kg");
-    let rounded_label = gram_weight > 0.0 && gram_weight < 1.0 && is_plain_grams(trimmed);
+    let grams = plain_grams(trimmed);
+    let rounded_label = gram_weight > 0.0 && gram_weight < 1.0 && grams.is_some();
     if is_raw_weight || rounded_label {
         return format!("{}g", format_grams(gram_weight));
     }
-    // Some entries come in with the qty already embedded in the unit
-    // (e.g. "28 g" from a custom portion picker). Don't double-print
-    // the qty in that case.
     let starts_with_digit = trimmed.chars().next().is_some_and(|c| c.is_ascii_digit());
     if starts_with_digit {
-        if serving_qty != 1.0 && !is_plain_grams(trimmed) && !trimmed.contains("x ") {
+        let counted = crate::food::portion_name(trimmed) != trimmed;
+        let total = grams.is_some_and(|g| (g * serving_qty - gram_weight).abs() > 0.5);
+        if serving_qty != 1.0 && !counted && !total {
             return format!("{}x {}", format_qty(serving_qty), trimmed);
         }
         return trimmed.to_string();
@@ -712,11 +720,9 @@ fn format_serving_label(serving_qty: f64, serving_unit: Option<&str>, gram_weigh
     format!("{} {}", format_qty(serving_qty), trimmed)
 }
 
-/// `"1g"` or `"28 g"`: a number of grams and nothing else.
-fn is_plain_grams(label: &str) -> bool {
-    label
-        .strip_suffix('g')
-        .is_some_and(|number| number.trim_end().parse::<f64>().is_ok())
+/// The grams in `"1g"` or `"28 g"`, a number of grams and nothing else.
+fn plain_grams(label: &str) -> Option<f64> {
+    label.strip_suffix('g')?.trim_end().parse().ok()
 }
 
 /// Format a serving quantity for display. Whole numbers come out
@@ -725,6 +731,8 @@ fn is_plain_grams(label: &str) -> bool {
 fn format_qty(q: f64) -> String {
     if (q - q.round()).abs() < 1e-9 {
         format!("{:.0}", q)
+    } else if q < 0.01 {
+        format_grams(q)
     } else {
         let s = format!("{:.2}", q);
         s.trim_end_matches('0').trim_end_matches('.').to_string()
@@ -809,6 +817,21 @@ mod tests {
         // unit (e.g. "28 g" or "1/2 cup"). Don't double-print.
         assert_eq!(format_serving_label(1.0, Some("28 g"), 28.0), "28 g");
         assert_eq!(format_serving_label(1.0, Some("3 oz"), 85.0), "3 oz",);
+    }
+
+    #[test]
+    fn a_count_of_a_portion_with_a_number_is_always_shown() {
+        for (qty, unit, grams, wanted) in [
+            (2.0, "4 oz", 226.0, "2x 4 oz"),
+            (0.5, "0.5 cup", 56.5, "0.5x 0.5 cup"),
+            (2.0, "45 g", 90.0, "2x 45 g"),
+            (0.003, "1 serving", 0.3, "0.003x 1 serving"),
+            (3.0, "1 slice (4\" x 1\")", 90.0, "3x 1 slice (4\" x 1\")"),
+            // An older version put the count in the name.
+            (2.0, "2x cup", 452.0, "2x cup"),
+        ] {
+            assert_eq!(format_serving_label(qty, Some(unit), grams), wanted);
+        }
     }
 
     #[test]

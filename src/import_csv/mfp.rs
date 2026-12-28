@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 
-use super::nutrients::{lbs_to_kg, mfp_column_to_nid};
+use super::nutrients::mfp_column_to_nid;
 use super::records::{self, Rows};
 use super::types::{
     ImportSource, ParsedActivity, ParsedCustomFood, ParsedDailyMeal, ParsedDiaryEntry,
@@ -64,6 +64,7 @@ fn parse_nutrition(
             food_external_id: external_id,
             qty: 1.0,
             gram_weight: 100.0,
+            logged_at: None,
         });
         meal_keys.push((date, meal));
     }
@@ -103,6 +104,7 @@ fn parse_exercise(rows: Rows) -> Vec<ParsedActivity> {
             name,
             kcal: kcal.map(|k| k.round() as i64).unwrap_or(0),
             duration_min: minutes,
+            logged_at: None,
         });
     }
     out
@@ -112,15 +114,13 @@ fn parse_measurement(rows: Rows) -> Vec<ParsedWeight> {
     let mut out = Vec::new();
     for row in rows {
         let date = row.get("Date").map(|s| s.trim()).unwrap_or("").to_string();
-        let lbs = row.get("Weight").and_then(|s| parse_num(s));
-        if date.is_empty() || lbs.is_none() {
+        let Some(weight) = row.get("Weight").and_then(|s| parse_num(s)) else {
+            continue;
+        };
+        if date.is_empty() {
             continue;
         }
-        out.push(ParsedWeight {
-            external_id: date.clone(),
-            date,
-            weight_kg: lbs_to_kg(lbs.unwrap()),
-        });
+        out.push(ParsedWeight::unlabelled(date, weight));
     }
     out
 }

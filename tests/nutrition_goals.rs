@@ -178,7 +178,7 @@ fn target_editor_preserves_precision_rejects_invalid_edits_and_filters_sodium() 
     }
     replace_input(&mut app, "12.56");
     key(&mut app, KeyCode::Enter);
-    assert!(app.status_msg.as_deref().unwrap().contains("12.56g"));
+    assert!(app.status_msg.as_deref().unwrap().contains("12.56 g"));
     key(&mut app, KeyCode::Enter);
     key(&mut app, KeyCode::Tab);
     replace_input(&mut app, "");
@@ -204,7 +204,7 @@ fn water_editor_individual_and_bulk_reset_use_the_diary_setting() {
         assert_eq!(app.target_edit_field, 0);
         key(&mut app, KeyCode::Enter);
         assert_eq!(app.water_target_ml(), 3200);
-        assert!(display(&mut app, View::Diary, 164, 56).contains("3200ml"));
+        assert!(display(&mut app, View::Diary, 164, 56).contains("3200 ml"));
         key(&mut app, KeyCode::Char(reset));
         assert!(app.target_confirm_revert.is_some());
         key(&mut app, KeyCode::Enter);
@@ -237,6 +237,7 @@ fn cli_patch_keeps_other_field_and_sets_a_live_calorie_budget() {
         let out = Command::new(env!("CARGO_BIN_EXE_nutriterm"))
             .env("NUTRITERM_DATA_DIR", &path)
             .env("HOME", &path)
+            .env("USERPROFILE", &path) // The same for Windows.
             .env("XDG_CONFIG_HOME", &path)
             .arg("--json")
             .args(args)
@@ -297,6 +298,7 @@ fn conflicting_calorie_flags_leave_profile_unchanged() {
     let out = Command::new(env!("CARGO_BIN_EXE_nutriterm"))
         .env("NUTRITERM_DATA_DIR", &path)
         .env("HOME", &path)
+        .env("USERPROFILE", &path)
         .env("XDG_CONFIG_HOME", &path)
         .args([
             "profile",

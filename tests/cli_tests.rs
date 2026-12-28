@@ -1,3 +1,4 @@
+// Modified for Nutriterm 1.0 from v0.6.1 on 2026-12-20.
 //! CLI integration tests for the nutriterm binary.
 //!
 //! Each test runs the compiled binary via `std::process::Command` and verifies
@@ -54,6 +55,8 @@ fn make_test_env() -> (PathBuf, PathBuf) {
 fn run_nutriterm(config: &Path, args: &[&str]) -> (bool, String, String) {
     let bin = binary_path();
     let output = Command::new(&bin)
+        // Nothing listens there, so no test can download anything.
+        .env("ALL_PROXY", "http://127.0.0.1:9")
         .arg("-c")
         .arg(config)
         .args(args)
@@ -73,6 +76,38 @@ fn cleanup(dir: &Path) {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+#[test]
+fn cli_requires_consent_before_upgrading_a_legacy_diary() {
+    let (dir, config) = make_test_env();
+    let db = nutriterm::db::Database::open(Some(&dir)).unwrap();
+    db.conn()
+        .execute("UPDATE schema_version SET version=1 WHERE version=2", [])
+        .unwrap();
+    drop(db);
+    let copies = || {
+        fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("before-v2-"))
+            .count()
+    };
+    let (ok, _, error) = run_nutriterm(&config, &["info", "--json"]);
+    assert!(!ok);
+    let payload: serde_json::Value = serde_json::from_str(&error).unwrap();
+    assert!(payload["error"]
+        .as_str()
+        .unwrap()
+        .contains("--upgrade-diary"));
+    assert!(nutriterm::db::Database::needs_upgrade(&dir).unwrap());
+    assert_eq!(copies(), 0);
+    let (ok, _, error) = run_nutriterm(&config, &["--upgrade-diary", "info"]);
+    assert!(ok, "{error}");
+    assert!(!nutriterm::db::Database::needs_upgrade(&dir).unwrap());
+    assert!(run_nutriterm(&config, &["info"]).0);
+    assert_eq!(copies(), 1);
+    cleanup(&dir);
+}
 
 #[test]
 fn backup_reopens_with_local_foods_settings_and_meals() {
@@ -143,6 +178,10 @@ fn quantity_and_weight_edits_survive_reopen_and_export() {
     assert_eq!(both["gram_weight"], 90.0);
     assert_eq!(both["serving_qty"], 3.0);
     assert!(both["serving_unit"].is_null());
+    json(&["--json", "edit", &id, "--grams", "0.03"]);
+    let tiny = &json(&["export", "--json"])["entries"][0];
+    assert_eq!(tiny["grams"], 0.03);
+    assert!(tiny["calories"].as_f64().unwrap() > 0.0);
     cleanup(&dir);
 }
 
@@ -293,7 +332,7 @@ fn first_food_log_bootstraps_without_tui() {
     assert!(!ok);
     let message = parse_json(&err);
     let message = message["error"].as_str().unwrap();
-    assert!(message.contains("raw and cooked") && message.contains("--id"));
+    assert!(message.contains("uncooked and cooked") && message.contains("--id"));
     let (_, summary, _) = run_nutriterm(&config, &["--json", "summary"]);
     let day: serde_json::Value = serde_json::from_str(&summary).unwrap();
     assert_eq!(day["entries"].as_array().unwrap().len(), 1);
@@ -526,7 +565,7 @@ fn test_version_or_help_short_flag() {
 #[test]
 fn test_config_flag_nonexistent_uses_defaults() {
     // Passing a config path that does not exist should fall through to
-    // defaults (the load_config function returns defaults for missing files).
+    // defaults when NUTRITERM_DATA_DIR names the diary.
     let (dir, _) = make_test_env();
     let fake_config = dir.join("does_not_exist.toml");
 
@@ -676,8 +715,8 @@ fn test_weight_rejects_zero_or_negative() {
     let (ok, _stdout, stderr) = run_nutriterm(&config, &["weight", "0"]);
     assert!(!ok, "weight 0 should fail");
     assert!(
-        stderr.contains("positive"),
-        "error should mention positive, got: {}",
+        stderr.contains("Choose 1 to 500 kg."),
+        "error should name the range, got: {}",
         stderr
     );
 
@@ -752,6 +791,74 @@ fn test_sleep_rejects_out_of_range() {
     );
     let (ok, _stdout, _s) = run_nutriterm(&config, &["sleep", "-1"]);
     assert!(!ok, "-1 hours should fail");
+    cleanup(&dir);
+}
+
+#[test]
+fn sync_incompatible_values_are_refused_by_the_cli() {
+    let (dir, config) = make_test_env();
+    for (args, message) in [
+        (
+            &["settings", "set", "water_target_ml", "2.5"][..],
+            "Water target",
+        ),
+        (
+            &["log", "--id", "173944", "--qty", "0", "--grams", "50"],
+            "positive",
+        ),
+        (&["note", "bad\u{1b}text"], "control characters"),
+        (&["template", "save", "Empty"], "Log food"),
+    ] {
+        let (ok, _, err) = run_nutriterm(&config, args);
+        assert!(!ok && err.contains(message), "{args:?}: {err}");
+    }
+    cleanup(&dir);
+}
+
+#[test]
+fn sync_portable_lists_optional_foods_and_saves_copies_only_with_apply() {
+    let (dir, config) = make_test_env();
+    let run = |args: &[&str]| {
+        let (ok, out, err) = run_nutriterm(&config, args);
+        assert!(ok, "{args:?}: {err}");
+        out
+    };
+    let day = "2041-05-09";
+    run(&["log", "--id", "173944", "--grams", "90", "--date", day]);
+    assert!(run(&["sync", "portable"]).contains("no foods from optional"));
+    let db = rusqlite::Connection::open(dir.join("diary.sqlite3")).unwrap();
+    db.execute_batch(
+        "INSERT INTO food_sources(code,name) VALUES ('branded','Branded');
+         INSERT INTO foods(id,description,source_id,source_food_id)
+           SELECT 9000001,'Example oats',id,'2100001' FROM food_sources WHERE code='branded';
+         INSERT INTO food_nutrients(food_id,nutrient_id,amount) VALUES (9000001,1008,370.25);",
+    )
+    .unwrap();
+    drop(db);
+    run(&["log", "--id", "9000001", "--grams", "40", "--date", day]);
+    let summary = run(&["--json", "summary", "--date", day]);
+    for _ in 0..2 {
+        let review = run(&["sync", "portable"]);
+        assert!(
+            review.contains("Example oats (branded 2100001)"),
+            "{review}"
+        );
+        assert!(review.contains("Nothing saved"), "{review}");
+    }
+    let saved = run(&["--json", "sync", "portable", "--apply"]);
+    let saved: serde_json::Value = serde_json::from_str(&saved).unwrap();
+    assert_eq!(saved["entries"], 1);
+    assert_eq!(saved["applied"], true);
+    assert!(run(&["sync", "portable"]).contains("no foods from optional"));
+    let totals = |text: &str| {
+        let value: serde_json::Value = serde_json::from_str(text).unwrap();
+        value["totals"].clone()
+    };
+    assert!(!totals(&summary).is_null());
+    assert_eq!(
+        totals(&run(&["--json", "summary", "--date", day])),
+        totals(&summary)
+    );
     cleanup(&dir);
 }
 
@@ -850,7 +957,7 @@ fn test_activity_rejects_negative_kcal() {
     let (ok, _stdout, stderr) = run_nutriterm(&config, &["activity", "Lazy day", "--kcal=-50"]);
     assert!(!ok);
     assert!(
-        stderr.to_lowercase().contains("negative"),
+        stderr.contains("Choose 0 to 10,000,000 kcal."),
         "got: {}",
         stderr
     );
@@ -960,12 +1067,11 @@ fn test_edit_missing_entry_reports_error() {
 }
 
 #[test]
-fn test_delete_missing_diary_entry_is_idempotent() {
-    // SQLite UPDATE with WHERE id=X matches zero rows and succeeds;
-    // we document that behavior here so it stays consistent.
+fn test_delete_missing_diary_entry_is_an_error() {
     let (dir, config) = make_test_env();
-    let (ok, _stdout, _s) = run_nutriterm(&config, &["delete", "99999"]);
-    assert!(ok, "delete of missing id should still succeed (no-op)");
+    let (ok, stdout, stderr) = run_nutriterm(&config, &["delete", "99999"]);
+    assert!(!ok && stdout.is_empty(), "{stdout}");
+    assert!(stderr.contains("#99999"), "{stderr}");
     cleanup(&dir);
 }
 
@@ -1020,8 +1126,17 @@ fn first_food_search_loads_bundled_catalog_once() {
     assert_eq!(sources[1]["count"], 7793);
     assert_eq!(sources[2]["code"], "supplements");
     assert_eq!(sources[2]["count"], 199);
-    let (ok, _, err) = run_nutriterm(&config, &["download", "fndds"]);
-    assert!(ok && err.contains("already installed"), "{err}");
+    let (ok, out, err) = run_nutriterm(&config, &["download", "fndds"]);
+    assert!(ok && err.is_empty(), "{err}");
+    assert_eq!(out, "USDA FNDDS is already installed.\n");
+    let (ok, out, err) = run_nutriterm(&config, &["--json", "download", "fndds"]);
+    assert!(ok && err.is_empty(), "{err}");
+    assert_eq!(
+        parse_json(&out),
+        serde_json::json!({
+            "schema_version": 1, "ok": true, "source": "fndds", "already_installed": true,
+        })
+    );
     cleanup(&dir);
 }
 
@@ -1337,6 +1452,16 @@ fn test_profile_set_and_show_roundtrip() {
 }
 
 #[test]
+fn test_profile_age_matches_the_phone_range() {
+    let (dir, config) = make_test_env();
+    for age in ["0", "1", "150", "151"] {
+        let (ok, _, _) = run_nutriterm(&config, &["profile", "set", "--age", age]);
+        assert_eq!(ok, matches!(age, "1" | "150"), "age {age}");
+    }
+    cleanup(&dir);
+}
+
+#[test]
 fn test_profile_set_rejects_invalid_sex() {
     let (dir, config) = make_test_env();
     let (ok, _stdout, stderr) = run_nutriterm(&config, &["profile", "set", "--sex", "other"]);
@@ -1360,6 +1485,39 @@ fn test_profile_set_rejects_invalid_activity() {
         "got: {}",
         stderr
     );
+    cleanup(&dir);
+}
+
+#[test]
+fn profile_goal_bounds_and_zero_to_clear_match_terminal() {
+    let (dir, config) = make_test_env();
+    let set =
+        |value: &str| run_nutriterm(&config, &["profile", "set", "--calorie-target", value]).0;
+    let profile = || parse_json(&run_nutriterm(&config, &["--json", "profile", "show"]).1);
+    assert!(set("1000000"));
+    assert!(!set("1000001"));
+    assert_eq!(profile()["calorie_target"], 1_000_000);
+    assert!(set("0"));
+    assert!(profile()["calorie_target"].is_null());
+    assert!(
+        run_nutriterm(
+            &config,
+            &[
+                "profile",
+                "set",
+                "--activity",
+                "light",
+                "--calorie-target",
+                "0"
+            ]
+        )
+        .0
+    );
+    assert_eq!(profile()["activity_level"], "light");
+    for amount in ["101", "2147483647"] {
+        let (ok, _, err) = run_nutriterm(&config, &["profile", "set", "--protein-pct", amount]);
+        assert!(!ok && err.contains("between 0 and 100"), "{err}");
+    }
     cleanup(&dir);
 }
 
@@ -1636,6 +1794,55 @@ fn test_meals_rename_missing_fails() {
 }
 
 #[test]
+fn logging_a_barcode_needs_a_unique_label() {
+    let (dir, config) = make_test_env();
+    let create = |name, code| {
+        let (ok, _, err) = run_nutriterm(
+            &config,
+            &[
+                "custom-food",
+                "create",
+                name,
+                "--kcal",
+                "240",
+                "--protein",
+                "20",
+                "--carbs",
+                "25",
+                "--fat",
+                "7",
+                "--barcode",
+                code,
+            ],
+        );
+        assert!(ok, "{err}");
+    };
+    create("Original label", "036000291452");
+    let (ok, out, err) = run_nutriterm(&config, &["--json", "search", "0036000291452"]);
+    assert!(ok, "{err}");
+    assert_eq!(parse_json(&out)["results"][0]["gtin"], "00036000291452");
+    let log = || run_nutriterm(&config, &["log", "036000291452", "--grams", "100"]);
+    let (ok, _, err) = log();
+    assert!(ok, "{err}");
+    create("Revised label", "036000291452");
+    let (ok, _, err) = log();
+    assert!(!ok && err.contains("--id"), "{err}");
+    create("UPC-E only", "04963406");
+    let (ok, _, err) = run_nutriterm(&config, &["log", "04963406", "--grams", "100"]);
+    assert!(ok, "{err}");
+    create("Small label", "01234558");
+    create("Other EAN label", "00000001234558");
+    let (ok, _, err) = run_nutriterm(&config, &["log", "01234558", "--grams", "100"]);
+    assert!(
+        !ok && err.contains("--id")
+            && err.contains("Small label")
+            && err.contains("Other EAN label"),
+        "{err}"
+    );
+    cleanup(&dir);
+}
+
+#[test]
 fn test_custom_food_create_returns_negative_id() {
     let (dir, config) = make_test_env();
     let (ok, stdout, stderr) = run_nutriterm(
@@ -1804,7 +2011,7 @@ fn test_custom_food_rejects_negative_macro() {
     );
     assert!(!ok);
     assert!(
-        stderr.to_lowercase().contains("negative"),
+        stderr.contains("--kcal") && stderr.contains("Choose 0 to 1,000,000,000."),
         "got: {}",
         stderr
     );
@@ -2232,10 +2439,15 @@ fn test_edit_happy_path_updates_values() {
 fn log_and_move_resolve_custom_meals_on_the_entry_date() {
     let (dir, config) = make_test_env();
     let date = "2026-07-02";
-    for name in ["Pre-Workout", "Late Snack", "Late SNACK"] {
+    for name in ["Pre-Workout", "Late Snack", "Supper"] {
         let (ok, _, err) = run_nutriterm(&config, &["meals", "add", name, "--date", date]);
         assert!(ok, "{err}");
     }
+    // Older versions could leave a day with two names this close.
+    let db = rusqlite::Connection::open(dir.join("diary.sqlite3")).unwrap();
+    let sql = "UPDATE daily_meals SET meal_name = 'Late SNACK' WHERE meal_name = 'Supper'";
+    assert_eq!(db.execute(sql, []).unwrap(), 1);
+    drop(db);
     let id = log_custom_food(&config, "Test Food", "pre-WORKOUT", date);
     let (ok, _, err) = run_nutriterm(&config, &["move", &id.to_string(), "--meal", "late snack"]);
     assert!(!ok);
@@ -2711,6 +2923,11 @@ fn test_schema_command_dumps_canonical_lists() {
     let v = parse_json(&stdout);
     assert_eq!(v["schema_version"], 1);
 
+    assert_eq!(
+        v["trend_metrics"],
+        serde_json::json!(["calories", "protein", "carbs", "fat", "water", "weight", "sleep"])
+    );
+
     // Nutrients: canonical macros should be present.
     let nuts = v["nutrients"].as_array().expect("nutrients array");
     assert!(
@@ -3017,8 +3234,16 @@ fn test_data_dir_env_var_loses_to_config_flag() {
 #[test]
 fn info_expands_a_configured_home_directory() {
     let (dir, _) = make_test_env();
+    // Windows itself names the home folder, whatever the environment says.
+    let home = match cfg!(windows) {
+        true => dirs::home_dir().unwrap(),
+        false => dir.clone(),
+    };
+    let name = dir.file_name().unwrap().to_str().unwrap();
+    let diary = home.join(name);
+    assert!(!diary.exists());
     let config = dir.join("custom.toml");
-    fs::write(&config, "data_dir = \"~/example\"\n").unwrap();
+    fs::write(&config, format!("data_dir = \"~/{name}\"\n")).unwrap();
     let output = Command::new(binary_path())
         .env("HOME", &dir)
         .current_dir(&dir)
@@ -3027,16 +3252,15 @@ fn info_expands_a_configured_home_directory() {
         .args(["--json", "info"])
         .output()
         .unwrap();
+    let made = diary.join("diary.sqlite3").is_file();
+    let taken_literally = dir.join("~").exists();
+    cleanup(&diary);
+    cleanup(&dir);
     assert!(output.status.success());
     let info = parse_json(&String::from_utf8(output.stdout).unwrap());
     assert_eq!(info["config_path"], config.to_string_lossy().as_ref());
-    assert_eq!(
-        info["data_dir"],
-        dir.join("example").to_string_lossy().as_ref()
-    );
-    assert!(dir.join("example/diary.sqlite3").is_file());
-    assert!(!dir.join("~").exists());
-    cleanup(&dir);
+    assert_eq!(info["data_dir"], diary.to_string_lossy().as_ref());
+    assert!(made && !taken_literally);
 }
 
 #[test]
@@ -3123,6 +3347,61 @@ fn test_template_save_list_and_apply_round_trip() {
     assert!(names.iter().any(|n| n.contains("Oats")), "got {:?}", names);
     assert!(names.iter().any(|n| n.contains("Soup")), "got {:?}", names);
 
+    cleanup(&dir);
+}
+
+#[test]
+fn cli_meal_and_ambiguous_templates_cannot_replace_a_day() {
+    let (dir, config) = make_test_env();
+    let target = "2026-08-04";
+    log_custom_food(&config, "Oats", "breakfast", "2026-08-03");
+    log_custom_food(&config, "Soup", "dinner", target);
+    let run = |args: &[&str]| {
+        let (ok, out, err) = run_nutriterm(&config, args);
+        assert!(ok, "{err}");
+        parse_json(&out)
+    };
+    let id = run(&[
+        "--json",
+        "template",
+        "save",
+        "Morning",
+        "--date",
+        "2026-08-03",
+    ])["id"]
+        .as_i64()
+        .unwrap()
+        .to_string();
+    let kind = || run(&["--json", "template", "list"])["templates"][0]["kind"].clone();
+    assert_eq!(kind(), "day");
+    let meta = format!("template_kind/{id}");
+    let refuse = || {
+        assert_eq!(kind(), "meal");
+        let (ok, _, err) = run_nutriterm(
+            &config,
+            &["template", "apply", &id, "--date", target, "--replace"],
+        );
+        assert!(!ok && err.contains("Omit --replace"), "{err}");
+        let rows = run(&["--json", "list", "--date", target]);
+        assert_eq!(rows["entries"].as_array().unwrap().len(), 1);
+        assert!(rows["entries"][0]["food_name"]
+            .as_str()
+            .unwrap()
+            .contains("Soup"));
+    };
+    // A synced meal and a single-meal legacy template without kind metadata.
+    run(&["--json", "settings", "set", &meta, "meal"]);
+    refuse();
+    run(&["--json", "settings", "delete", &meta]);
+    refuse();
+    run(&["--json", "template", "apply", &id, "--date", target]);
+    assert_eq!(
+        run(&["--json", "list", "--date", target])["entries"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
     cleanup(&dir);
 }
 

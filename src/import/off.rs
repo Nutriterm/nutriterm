@@ -19,6 +19,12 @@ const NUTRIENT_MAP: &[(&str, i64, f64)] = &[
     ("sodium_100g", 1093, 1000.0),     // OFF=g, USDA=mg, multiply by 1000
 ];
 
+/// Runs for every product with a barcode. The plus sign keeps SQLite off the
+/// index on the source, which matches everything imported so far.
+pub(super) const INSTALLED: &str =
+    "SELECT EXISTS(SELECT 1 FROM food_barcodes b JOIN foods f ON f.id=b.food_id
+     WHERE b.gtin=?1 AND +f.source_id=?2 AND f.deleted_at IS NULL)";
+
 /// Import Open Food Facts from a TSV file.
 pub fn import_from_file(conn: &Connection, path: &Path) -> Result<()> {
     if path.extension().map(|e| e == "gz").unwrap_or(false) {
@@ -32,6 +38,7 @@ pub fn import_from_file(conn: &Connection, path: &Path) -> Result<()> {
     eprintln!("This may take several minutes for the full dataset.");
 
     let tx = begin_import(conn)?;
+    crate::barcode::install(&tx)?;
 
     // Register source
     let now = chrono::Local::now().to_rfc3339();
@@ -75,7 +82,7 @@ pub fn import_from_file(conn: &Connection, path: &Path) -> Result<()> {
     let name_col = name_idx.context("product_name column not found in OFF data")?;
 
     // Dedup index: skip foods that already exist with same name+brand
-    let mut dedup = build_dedup_index(&tx);
+    let mut dedup = build_dedup_index(&tx)?;
 
     let mut food_stmt = tx.prepare(
         "INSERT INTO foods (description, brand, is_custom, is_recipe, source_id, source_food_id)
@@ -149,7 +156,14 @@ pub fn import_from_file(conn: &Connection, path: &Path) -> Result<()> {
             description.to_lowercase(),
             brand.unwrap_or("").to_lowercase(),
         );
-        if dedup.contains_key(&key) {
+        let gtin = crate::barcode::normalize(barcode);
+        let duplicate = if let Some(code) = &gtin {
+            tx.prepare_cached(INSTALLED)?
+                .query_row(params![code, source_id], |r| r.get::<_, bool>(0))?
+        } else {
+            dedup.contains_key(&key)
+        };
+        if duplicate {
             skipped += 1;
             continue;
         }
@@ -157,6 +171,9 @@ pub fn import_from_file(conn: &Connection, path: &Path) -> Result<()> {
         // Insert food
         food_stmt.execute(params![description, brand, source_id, barcode])?;
         let food_id = tx.last_insert_rowid();
+        if let Some(code) = gtin {
+            crate::barcode::assign(&tx, food_id, &code)?;
+        }
         dedup.insert(key, food_id);
 
         // Insert nutrients

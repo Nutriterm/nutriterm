@@ -522,6 +522,7 @@ fn tagged_import(tag: &str, n: usize) -> ParsedImport {
             food_external_id: food_ext,
             qty: 1.0,
             gram_weight: 100.0,
+            logged_at: None,
         });
     }
     p

@@ -1,0 +1,68 @@
+# Nutriterm Web + Sync
+
+**@VERSION@ · Linux x86-64**
+
+Run a diary in your browser and optionally share it with other Nutriterm apps. This kit includes Web, Sync and the food library. You can start offline.
+
+**One installation serves one person.** Coming from 0.6.1? Read the [upgrade guide](docs/migrate.md) first. For a first try, use a fresh diary or a backup. Read the [disclaimer](DISCLAIMER.md) before using the diary.
+
+## First Run
+
+Use a regular user account. Ubuntu 22.04, Debian 12 and Fedora, or newer, have everything the kit needs. For another distribution, [check requirements and install missing tools](docs/self-hosting.md#linux-kit) first.
+
+**Already in the extracted folder?** Run `./start`. Otherwise, open a terminal in the folder with the archive and `SHA256SUMS`.
+
+```sh
+kit=nutriterm-server-@VERSION@-x86_64-unknown-linux-gnu &&
+sha256sum --ignore-missing -c SHA256SUMS &&
+tar -xzf "$kit.tar.gz" &&
+cd "$kit" &&
+./start
+```
+
+1. Leave the terminal open. When it says **Nutriterm ready**, open [http://127.0.0.1:8175](http://127.0.0.1:8175) on this computer. Use that exact address.
+2. Select **Choose browser key**. Open **NutritermServer** in your home folder and select `browser.key`.
+3. Choose **Standalone** for a local web diary. To sync across devices, choose **Self-hosted**, select `webhost.token` in the same folder, review the preview and select **Apply changes**.
+4. Press **/** in Diary, find a food and add a serving. If paired, open **Sync settings** and select **Sync now**. Automatic sync is optional and requires an open tab.
+
+**Keep both files private.** `browser.key` unlocks the web diary. Everyone who unlocks it shares one diary and settings. `webhost.token` lets the web host read and change the synced copy.
+
+For more packaged foods, you can [allow an optional download](docs/self-hosting.md#extra-barcodes-in-web).
+
+## Stop And Return
+
+- **Lock the diary** — Select **Settings → Lock diary** before stepping away. A browser session lasts up to 12 hours.
+- **Stop** — Press **Ctrl+C** in the terminal to stop both services and end all browser sessions. Closing the terminal also stops Nutriterm. To start with the computer, see [Keep It Running](OPERATIONS.md#keep-it-running).
+- **Return** — Run `./start` in the extracted folder. Select the same `browser.key`. Your data stays in `~/NutritermServer`, separate from the kit.
+
+For Web alone, run `./start web`. For Sync alone, run `./start sync`. To pair a Standalone diary later, restart with `./start`, open **Settings → Diary mode → Sync settings** and select the device file.
+
+## Back Up
+
+Press **Ctrl+C** first. Run this in the extracted folder.
+
+```sh
+./start backup
+```
+
+The command prints the name of a private file containing the web diary, synced copy and keys. Keep a copy on another disk. Run `./start` to continue. See [Back Up, Restore And Upgrade](OPERATIONS.md#back-up-restore-and-upgrade).
+
+## Add Another Client
+
+**Sync uses port 8174. Web uses port 8175.** Both listen on this computer only. To let phones and computers at home connect, start with `./start --home` and [use the addresses it prints](docs/self-hosting.md#home-network).
+
+For a desktop app on this computer, leave the server running. Open a second terminal in the extracted folder and create a device file.
+
+```sh
+./start pair laptop
+```
+
+In the desktop app’s sync settings, enter `http://127.0.0.1:8174` and select `laptop.token`. Give each installation its own name and file.
+
+- [A phone away from home](docs/self-hosting.md#phone) needs a private HTTPS address for Sync.
+- [Another computer](docs/self-hosting.md#another-computer) can also use an SSH tunnel.
+- [Operating Nutriterm](OPERATIONS.md) covers the terminal client, services, folders and ports.
+
+## Source Code
+
+Nutriterm uses [GNU AGPL version 3 only](LICENSE). Keep the [matching source](LICENSING.md) supplied alongside this archive. See the [build instructions](BUILDING.md) and [Source For Remote Users](OPERATIONS.md#source-for-remote-users).

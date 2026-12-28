@@ -1,6 +1,12 @@
 nutriterm
 Copyright 2026 Richly Labs Inc.
 
+The combined work in this release is licensed under GNU AGPL version 3 only,
+with the additional permissions in LICENSING.md.
+This version modifies earlier Nutriterm releases. The Apache 2.0 terms for
+the earlier work remain in LICENSE-APACHE. See LICENSING.md for scope.
+There is no warranty to the extent permitted by applicable law.
+
 This product includes software developed by Richly Labs Inc.
 (https://richly.fyi).
 

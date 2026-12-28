@@ -1,0 +1,168 @@
+/* On a phone every dialog is a sheet from the bottom, above the keyboard. */
+@media (max-width: 760px) {
+  .overlay {
+    container: sheet / size;
+    visibility: visible; /* The button that opened it may sit in a closed sheet. */
+    align-items: end;
+    padding: calc(12px + max(env(safe-area-inset-top), var(--hidden, 0px))) max(7px, env(safe-area-inset-right))
+      calc(max(env(safe-area-inset-bottom), var(--keyboard, 0px)) + 7px) max(7px, env(safe-area-inset-left));
+  }
+  .backdrop { touch-action: none; }
+  .overlay > .panel {
+    width: 100%;
+    max-width: 600px;
+    max-height: 100%;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    border-radius: var(--sheet-radius);
+    background: var(--sheet, var(--surface));
+    animation: rise .2s ease-out;
+  }
+  .overlay > .plain { padding: 34px 17px 17px; }
+  .plain > :global(:is(h2, h3, form > h2)) { padding-right: 52px; }
+  .plain :global(button.rounded-md) { min-height: 44px; }
+  .handle {
+    position: absolute;
+    z-index: 2;
+    top: 0;
+    left: calc(50% - 60px);
+    width: 120px;
+    height: 24px;
+    cursor: grab;
+    touch-action: none;
+  }
+  .handle::before {
+    content: "";
+    position: absolute;
+    inset: 8px 42px auto;
+    height: 4px;
+    border-radius: 2px;
+    background: color-mix(in srgb, var(--foreground) 26%, transparent);
+  }
+  .close {
+    position: absolute;
+    z-index: 2;
+    top: 20px;
+    right: 13px;
+    display: grid;
+    place-items: center;
+    width: 44px;
+    height: 44px;
+    color: var(--text-dim);
+  }
+  .close::before {
+    content: "";
+    position: absolute;
+    z-index: -1;
+    inset: 4px;
+    border: 1px solid var(--border);
+    border-radius: 50%;
+    background: color-mix(in srgb, var(--foreground) 4%, transparent);
+  }
+  .panel > .close:hover { color: var(--accent); }
+  /* A dialog with a close button of its own keeps that one. */
+  .panel:has(:global([aria-label^="Close"]):not(.close)) > .close { display: none; }
+
+  /* The name stays at the top and the main button at the bottom. What is
+     marked data-sheet-body scrolls between them. */
+  .overlay > .panel:has(:global([data-sheet-body])),
+  .panel :global(:has(> [data-sheet-body])) {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    overflow: hidden;
+  }
+  .overlay > .panel:has(:global([data-sheet-body])) { padding: 0; }
+  .panel :global([data-sheet-body]) {
+    flex: 0 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: 2px 17px 17px;
+  }
+  .panel :global([data-sheet-foot]) {
+    display: flex;
+    flex: none;
+    align-items: stretch;
+    gap: 10px;
+    margin: 0;
+    padding: 14px 17px 17px;
+    border-top: 1px solid var(--border);
+  }
+  .title {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: 11px;
+    min-height: 80px;
+    padding: 20px 62px 14px 17px;
+  }
+  .title > div { position: relative; min-width: 0; }
+  .title > div > h2 {
+    font: 600 19px/1.3 var(--title-font);
+    letter-spacing: var(--title-spacing);
+    overflow-wrap: anywhere;
+  }
+  .title > div > small { display: block; margin-top: 3px; font: 13px/1.4 var(--body-font); color: var(--text-dim); }
+  .icon {
+    display: grid;
+    flex: none;
+    place-items: center;
+    width: 39px;
+    height: 39px;
+    border: 1px solid color-mix(in srgb, var(--accent) 15%, transparent);
+    border-radius: min(14px, calc(var(--control-radius) * 1.4));
+    background: color-mix(in srgb, var(--accent) 11%, transparent);
+    color: var(--accent);
+  }
+  .icon > svg { display: block; }
+  .title > .back { display: grid; flex: none; place-items: center; width: 44px; height: 44px; margin: 0 -8px 0 -13px; }
+  .title > .back, .panel > .close { padding: 0; border: 0; background: none; }
+  .back svg { rotate: 180deg; }
+
+  /* Fields and buttons for any sheet. The main button is
+     data-sheet-action="main". */
+  .panel :is(input:not([type="checkbox"], [type="radio"], [type="range"]), select, textarea) {
+    min-height: 46px;
+    border-radius: min(12px, calc(var(--control-radius) * 1.2));
+    font-size: 16px;
+  }
+  .panel :global([data-sheet-action]) {
+    flex: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    width: 100%;
+    min-height: 48px;
+    padding: 8px 14px;
+    border: 1px solid var(--border-field);
+    border-radius: min(15px, calc(var(--control-radius) * 1.5));
+    background: color-mix(in srgb, var(--foreground) 4%, transparent);
+    color: var(--foreground);
+    font: 600 15px/1.25 var(--body-font);
+    text-align: center;
+  }
+  .panel :global([data-sheet-action="main"]) {
+    border-color: transparent;
+    background: linear-gradient(165deg, color-mix(in srgb, var(--accent) 82%, var(--foreground)), var(--accent));
+    color: var(--background);
+  }
+  .panel :global([data-sheet-action]:hover:enabled) { border-color: var(--accent); }
+  .panel :global([data-sheet-action="main"]:hover:enabled) { background: var(--accent); }
+  .panel :global([data-sheet-action]:disabled) { opacity: .45; }
+}
+/* Too low for that with the keyboard up or the phone on its side. */
+@container sheet (max-height: 430px) {
+  .overlay > .panel:has(:global([data-sheet-body])) { overflow-y: auto; }
+  .panel :global(:has(> [data-sheet-body])) { flex: none; overflow: visible; }
+  .panel :global([data-sheet-body]) { flex: none; overflow: visible; }
+}
+/* Let the sheet scroll, not the page behind it. */
+@media (max-width: 760px) and (hover: none) {
+  :global(html):has(.panel) { overflow: hidden; }
+}
+@keyframes rise { from { opacity: .4; translate: 0 24px; } }
+@media (prefers-reduced-motion: reduce) {
+  .overlay > .panel { animation: none; }
+}

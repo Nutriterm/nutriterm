@@ -36,6 +36,11 @@ fn clear_input(app: &mut App) {
     }
 }
 
+fn assert_diary_empty(app: &App) {
+    let entries = app.db.get_diary_entries(app.selected_date).unwrap();
+    assert!(entries.is_empty());
+}
+
 fn screen(app: &App, width: u16, height: u16) -> Vec<String> {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     terminal.draw(|f| ui::render(f, app)).unwrap();
@@ -181,9 +186,10 @@ fn recipe_portion_weight_and_label_are_independently_optional() {
         type_text(&mut app, count);
         keys(&mut app, &[Tab, Enter]);
         type_text(&mut app, "Oats");
-        keys(&mut app, &[Enter, F(10), Char('/')]);
-        type_text(&mut app, "Porridge");
-        keys(&mut app, &[Enter]);
+        keys(&mut app, &[Enter, F(10)]);
+        assert_eq!(app.input_mode, InputMode::ConfirmServing);
+        assert_eq!(app.search_selected_food_name, "Porridge");
+        assert_diary_empty(&app);
         let calories = format!("{} kcal", 4.0 * expected);
         assert!(screen(&app, 120, 40).iter().any(|s| s.contains(&calories)));
         keys(&mut app, &[Enter]);
@@ -288,13 +294,25 @@ fn search_clicks_match_rendered_foods_after_scrolling_and_with_frequent_header()
                     Some((y, index))
                 })
                 .expect("visible food");
-            app.handle_mouse(MouseEvent {
+            let click = MouseEvent {
                 kind: MouseEventKind::Down(MouseButton::Left),
                 column: w / 2,
                 row: y as u16,
                 modifiers: KeyModifiers::NONE,
-            });
+            };
+            // The first click chooses a food and the next one opens it.
+            if app.search_cursor != expected {
+                app.handle_mouse(click);
+                assert_eq!(app.input_mode, InputMode::Search);
+            }
             assert_eq!(app.search_cursor, expected);
+            let name = app.search_results[expected].description.clone();
+            let shown = screen(&app, w, h);
+            assert!(shown[y].contains(&name), "{name} for {}", shown[y]);
+            app.handle_mouse(click);
+            assert_eq!(app.input_mode, InputMode::ConfirmServing);
+            assert_eq!(app.search_selected_food_name, name);
+            keys(&mut app, &[Esc]);
             assert_eq!(app.input_mode, InputMode::Search);
         }
         click_create(&mut app);
@@ -315,6 +333,52 @@ fn click_create(app: &mut App) {
         modifiers: KeyModifiers::NONE,
     });
     assert_eq!(app.input_mode, InputMode::CreateFoodPicker);
+}
+
+#[test]
+fn search_hints_fit_at_minimum_size_and_only_offer_to_save_valid_codes() {
+    for (query, code) in [
+        ("oats", false),
+        ("036000291453", false),
+        ("036000291452", true),
+    ] {
+        let mut app = app();
+        keys(&mut app, &[Char('/')]);
+        let initial = screen(&app, 60, 16);
+        assert!(initial.join("\n").contains("Enter a food name or barcode."));
+        let create_row = initial
+            .iter()
+            .position(|row| row.contains("+ Create custom food"))
+            .unwrap();
+        type_text(&mut app, query);
+        let pending = screen(&app, 60, 16).join("\n");
+        assert!(pending.contains("Searching..."));
+        assert!(!pending.contains("No match") && !pending.contains("online?"));
+        app.force_flush_pending_search();
+        app.tick();
+        let rows = screen(&app, 60, 16);
+        let words = query == "oats";
+        // Words add their online row above it, and a code has its own label.
+        let (create_row, create) = match code {
+            true => (create_row + 1, "+ Add from the label..."),
+            false => (create_row + usize::from(words), "+ Create custom food"),
+        };
+        assert!(rows[create_row].contains(create), "{rows:?}");
+        let miss = rows.join("\n");
+        let sources = "More food databases via `nutriterm sources`.";
+        assert_eq!(miss.contains(sources), !code);
+        assert_eq!(miss.contains("Look up packages online?"), code);
+        assert_eq!(miss.contains("No match. Check the name or barcode."), !code);
+        assert_eq!(miss.contains("Search online"), words);
+        if code {
+            keys(&mut app, &[Down, Down]);
+        }
+        keys(&mut app, &[Enter]);
+        let opened = screen(&app, 60, 16).join("\n");
+        assert_eq!(opened.contains(query), code);
+        assert_eq!(opened.contains("Serving weight *"), code, "{opened}");
+        assert_eq!(opened.contains("Build a recipe from ingredients"), !code);
+    }
 }
 
 #[test]
@@ -356,7 +420,6 @@ fn food_picker_click_opens_either_row_even_when_the_other_is_selected() {
         let rows = screen(&app, w, h);
         let y = rows.iter().position(|line| line.contains(label)).unwrap() as u16;
         assert!(!rows[y as usize].contains("▸ m /") && !rows[y as usize].contains("▸ r /"));
-        app.handle_mouse(click(0, y));
         app.handle_mouse(click(w / 2, y - 2));
         app.handle_mouse(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Right),
@@ -367,6 +430,14 @@ fn food_picker_click_opens_either_row_even_when_the_other_is_selected() {
         assert_eq!(app.input_mode, mode);
         keys(&mut app, &[Esc]);
     }
+    // A click beside the choice leaves it, as Esc does.
+    keys(&mut app, &[Char('/'), Enter]);
+    screen(&app, w, h);
+    app.handle_mouse(click(0, h / 2));
+    let beside = app.input_mode;
+    keys(&mut app, &[Esc, Char('/'), Enter, Esc]);
+    assert_eq!(beside, app.input_mode);
+    assert_ne!(beside, InputMode::CreateFoodPicker);
 }
 
 #[test]
@@ -442,6 +513,10 @@ fn food_popups_never_start_or_continue_a_water_drag() {
         app.input_mode = mode;
         app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left)));
         assert!(app.water_drag_start_ml.is_none());
+        // Where that click closed the popup, dragging on still leaves the water.
+        app.handle_mouse(mouse(MouseEventKind::Drag(MouseButton::Left)));
+        assert_eq!(app.db.daily_water(app.selected_date), 0);
+        app.input_mode = mode;
         app.water_drag_start_ml = Some(0);
         app.handle_mouse(mouse(MouseEventKind::Drag(MouseButton::Left)));
         assert!(app.water_drag_start_ml.is_none());
@@ -472,6 +547,82 @@ fn manual_food_navigation_wraps_without_saving_until_enter_on_sodium() {
     assert_eq!(app.create_food_values, draft);
     assert_eq!(app.db.food_count(), 0);
     keys(&mut app, &[Enter]);
+    assert_eq!(app.input_mode, InputMode::ConfirmServing);
+    let saved = screen(&app, 60, 16).join("\n");
+    assert!(saved.contains("Saved to Library"), "{saved}");
+    assert!(saved.contains("Esc Skip"), "{saved}");
+    keys(&mut app, &[Esc]);
     assert_eq!(app.input_mode, InputMode::Normal);
     assert_eq!(app.db.food_count(), 1);
+    assert_diary_empty(&app);
+    assert!(app.undo_stack.is_empty());
+    // A later search still returns to its own results on Escape.
+    keys(&mut app, &[Char('/')]);
+    type_text(&mut app, "Rolled oats");
+    keys(&mut app, &[Enter, Esc]);
+    assert_eq!(app.input_mode, InputMode::Search);
+    assert_diary_empty(&app);
+}
+
+#[test]
+fn slash_uses_the_cursor_and_only_confirms_the_exact_saved_food() {
+    let mut app = app();
+    let old = app.db.create_custom_food("Soup", 10., 0., 0., 0.).unwrap();
+    app.diary_cursor = app
+        .diary_rows
+        .iter()
+        .position(|r| matches!(r, DiaryRow::MealHeader { meal_name } if meal_name == "Dinner"))
+        .unwrap();
+    app.search_meal = "Breakfast".into();
+    keys(&mut app, &[Char('/')]);
+    assert_eq!(app.search_meal, "Dinner");
+    click_create(&mut app);
+    keys(&mut app, &[Char('m')]);
+    app.create_food_values =
+        ["Soup", "jar", "600", "240", "", "", "", "", "", ""].map(String::from);
+    keys(&mut app, &[F(10), F(10)]);
+    assert_eq!(app.input_mode, InputMode::ConfirmServing);
+    let created = app.search_selected_food_id.unwrap();
+    assert_ne!(created, old);
+    assert_eq!(app.search_qty_buffer, "1");
+    assert_diary_empty(&app);
+    keys(&mut app, &[Enter]);
+    let entries = app.db.get_diary_entries(app.selected_date).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].food_id, created);
+    assert_eq!(entries[0].gram_weight, 600.);
+    assert_eq!(entries[0].meal, "Dinner");
+    app.handle_key(KeyEvent::new(Char('z'), KeyModifiers::CONTROL));
+    assert_diary_empty(&app);
+    assert_eq!(app.db.food_count(), 2);
+}
+
+#[test]
+fn calorie_and_serving_validation_use_the_error_color() {
+    let mut app = app();
+    let check = |app: &App, message: &str| {
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|f| ui::render(f, app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let mut shown = (0..24).filter_map(|y| {
+            let row: String = (0..80).map(|x| buf[(x, y)].symbol()).collect();
+            let (before, _) = row.split_once(message)?;
+            Some((before.chars().count() as u16, y))
+        });
+        let at = shown.next().expect("validation shown");
+        assert_eq!(buf[at].fg, app.theme.danger);
+        assert_eq!(shown.next(), None, "said twice");
+    };
+    keys(&mut app, &[Char('A'), Enter]);
+    check(&app, "Enter 1 to 99,999 kcal");
+    keys(&mut app, &[Esc, Char('/'), Enter, Char('m')]);
+    app.create_food_values =
+        ["Milk", "cup", "250", "100", "", "", "", "", "", ""].map(String::from);
+    keys(&mut app, &[F(10), Backspace, Enter]);
+    check(&app, "Enter a number");
+    keys(&mut app, &[Tab, Char('2'), Enter]);
+    let entries = app.db.get_diary_entries(app.selected_date).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].meal, "Lunch");
+    assert_eq!(entries[0].gram_weight, 500.);
 }

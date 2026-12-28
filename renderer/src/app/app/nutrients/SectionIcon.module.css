@@ -1,0 +1,5 @@
+.ink { --section-ink: var(--accent); }
+.ink[data-section="fats"], .ink[data-section="other_aa"] { --section-ink: var(--tone-violet); }
+.ink[data-section="carbs"], .ink[data-section="carotenoids"] { --section-ink: var(--tone-amber); }
+.ink[data-section="essential_aa"], .ink[data-section="minerals"] { --section-ink: var(--tone-sky); }
+.ink[data-section="vitamins"] { --section-ink: var(--tone-mint); }

@@ -1,13 +1,22 @@
-use std::path::PathBuf;
+// Modified for Nutriterm 1.0 from v0.6.1 on 2026-12-20.
+use std::collections::BTreeMap;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::{Local, NaiveDate, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
+use sha2::{Digest, Sha256};
 
 use crate::food::{
     ClipboardEntry, DiaryEntry, Food, FoodPortion, MacroSummary, NutrientValue, DEFAULT_MEALS,
 };
+use crate::numbers;
 use crate::nutrition::WATER_METRIC_ID;
+
+mod edits;
+mod files;
+mod food_search;
+pub use edits::{can_retry, ChangedElsewhere, EntryMove, MealOrder, WriteTransaction};
+pub(crate) use files::{discard, private_folder, UNFINISHED};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct DayCounts {
@@ -23,11 +32,28 @@ pub struct WaterChange {
     added: Option<i64>,
 }
 
+impl WaterChange {
+    /// Nothing was left to take away.
+    pub fn is_empty(&self) -> bool {
+        self.added.is_none() && self.removed.is_empty()
+    }
+}
+
+/// A whole meal remembers the time shown when it was copied.
+#[derive(Debug, Clone)]
+pub struct ClipboardMeal {
+    pub name: String,
+    pub time: Option<String>,
+}
+
+/// A meal and its place in the day.
+pub type PlacedMeal = (ClipboardMeal, i32);
+
 /// The rows created by one paste, scoped to the destination date.
 #[derive(Debug, Clone)]
 pub struct DiaryPaste {
     pub date: NaiveDate,
-    pub added_meals: Vec<String>,
+    pub added_meals: Vec<ClipboardMeal>,
     entry_ids: Vec<i64>,
     original_layout: Option<MealLayout>,
 }
@@ -38,10 +64,112 @@ pub struct DiaryPaste {
 struct MealLayout {
     names: Vec<String>,
     positions: Vec<i64>,
+    times: BTreeMap<String, String>,
 }
 
-const CURRENT_SCHEMA_VERSION: u32 = 1;
-const DIARY_FILENAME: &str = "diary.sqlite3";
+const CURRENT_SCHEMA_VERSION: u32 = 2;
+// Limits apply to new user input only. Old rows and imported snapshots
+// remain readable. Count Unicode scalar values, as Array.from does in JS.
+pub const MAX_MEAL_CHARS: usize = 60;
+pub const MAX_TEMPLATE_CHARS: usize = 120;
+pub const MAX_FOOD_CHARS: usize = 180;
+pub const MAX_BRAND_CHARS: usize = 90;
+pub const MAX_SERVING_CHARS: usize = 50;
+pub const MAX_ACTIVITY_CHARS: usize = 250;
+pub const MAX_NOTE_CHARS: usize = 10_000;
+/// A slip of the finger past this is a typo, not a meal.
+pub const MAX_QUICK_KCAL: f64 = 99_999.0;
+/// The reusable custom food behind [`Database::add_quick_calories`].
+pub const QUICK_CALORIES: &str = "Quick calories";
+const QUICK_CALORIES_KEY: &str = "food/3ce93c91-9c32-4f0d-bdfa-cf9774ca7fe5";
+
+pub(crate) fn limit(text: &str, max: usize, field: &str) -> Result<()> {
+    anyhow::ensure!(
+        text.chars().nth(max).is_none(),
+        "{field} can have at most {max} characters"
+    );
+    Ok(())
+}
+
+pub(crate) const DIARY_FILENAME: &str = "diary.sqlite3";
+
+pub(crate) fn valid_text(text: &str) -> bool {
+    text.chars()
+        .all(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
+}
+
+fn check_name(name: &str) -> Result<()> {
+    anyhow::ensure!(
+        !name.trim().is_empty() && valid_text(name),
+        "Enter a name without control characters"
+    );
+    Ok(())
+}
+
+// Two headings that differ only in case or spaces look like one meal, and a
+// command can't tell which one is meant.
+fn same_meal(a: &str, b: &str) -> bool {
+    a == b || a.trim().to_lowercase() == b.trim().to_lowercase()
+}
+
+/// The meal a typed name stands for: that name, or the only one like it.
+fn typed_meal<'a>(meals: &'a [String], typed: &str) -> Option<&'a String> {
+    meals.iter().find(|meal| *meal == typed).or_else(|| {
+        let mut alike = meals.iter().filter(|meal| same_meal(meal, typed));
+        alike.next().filter(|_| alike.next().is_none())
+    })
+}
+
+// Pasted PDF text can contain vertical tabs, form feeds or next-line
+// characters. Keep the line breaks while using the same text rules as sync.
+fn note_text(note: &str) -> Result<String> {
+    let text = note.replace(['\u{b}', '\u{c}', '\u{85}'], "\n");
+    anyhow::ensure!(valid_text(&text), "Remove control characters from the note");
+    Ok(text)
+}
+
+fn check_serving(quantity: f64, grams: f64, unit: Option<&str>) -> Result<()> {
+    anyhow::ensure!(
+        quantity.is_finite() && quantity > 0.0 && grams.is_finite() && grams > 0.0,
+        "Serving quantity and weight must be positive finite numbers"
+    );
+    // The forms check what is typed. This check, the one for activities and
+    // the ones in `save_profile` are for every way in: a phone stops
+    // syncing the whole diary at a value past them.
+    numbers::GRAMS.check(grams)?;
+    anyhow::ensure!(unit.is_none_or(valid_text), "Invalid serving label");
+    Ok(())
+}
+
+// Water counts and charts use an i32. Show the most it holds, never zero.
+fn whole_ml(total: i64) -> i32 {
+    i32::try_from(total).unwrap_or(i32::MAX)
+}
+
+fn row_date(row: &rusqlite::Row, column: usize) -> rusqlite::Result<NaiveDate> {
+    row.get_ref(column)?.as_str()?.parse().map_err(|error| {
+        let kind = rusqlite::types::Type::Text;
+        rusqlite::Error::FromSqlConversionFailure(column, kind, Box::new(error))
+    })
+}
+
+// Name-based UUID v8 independent of local IDs, time zone and later edits.
+// Sync reconstructs the same slot identities on concurrently stamped days.
+pub(crate) fn automatic_entry_key(template: &str, date: &str, index: usize) -> String {
+    let key = format!("nutriterm/default/v1/{template}/{date}/{index}");
+    let digest = Sha256::digest(key.as_bytes());
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    let uuid = uuid::Builder::from_custom_bytes(bytes).into_uuid();
+    format!("entry/{uuid}")
+}
+
+// Local wall-clock time on the recorded day. No date or timezone conversion.
+pub(crate) fn valid_meal_time(raw: &str) -> bool {
+    raw.len() == 5
+        && chrono::NaiveTime::parse_from_str(raw, "%H:%M")
+            .is_ok_and(|t| t.format("%H:%M").to_string() == raw)
+}
 
 // Reserve a separate range for imported items to keep them distinct
 // from hand-entered foods and recipes.
@@ -70,11 +198,58 @@ const SUGAR: i64 = 2000;
 const SATURATED_FAT: i64 = 1258;
 const SODIUM: i64 = 1093;
 
+/// SQL for the name of a portion `p`. USDA's older catalog keeps the number
+/// apart: 4 and "oz". It has 0 where the number is unknown.
+macro_rules! portion_name {
+    () => {
+        "CASE WHEN p.unit='undetermined' AND p.amount>0 AND p.amount<>1
+              AND p.description GLOB '[^0-9]*'
+         THEN format('%.15g ',p.amount)||p.description ELSE p.description END"
+    };
+}
+
+/// SQL for the unit of an entry `de`. Older versions saved "oz" for 4 oz. The
+/// weight tells which portion it was. They also logged supplements by weight,
+/// with 100 g for a serving.
+pub(crate) const SERVING_UNIT: &str = concat!(
+    "COALESCE((SELECT ",
+    portion_name!(),
+    " FROM food_portions p
+       WHERE p.food_id=de.food_id AND (p.unit='label serving'
+          OR p.unit='undetermined' AND p.amount<>1 AND p.description=de.serving_unit
+             AND abs(p.gram_weight*de.serving_qty-de.gram_weight)<=1e-6*de.gram_weight)
+       LIMIT 1),de.serving_unit)"
+);
+
+/// SQL for the number of those units.
+pub(crate) const SERVING_QTY: &str = "COALESCE((
+    SELECT round(de.gram_weight/p.gram_weight,9) FROM food_portions p
+    WHERE p.food_id=de.food_id AND p.unit='label serving'
+      AND abs(p.gram_weight*de.serving_qty-de.gram_weight)>1e-6*de.gram_weight
+    LIMIT 1),de.serving_qty)";
+
+/// SQL for whether an entry `de` is counted in label servings.
+pub(crate) const PER_SERVING: &str = "EXISTS(SELECT 1 FROM food_portions p
+    WHERE p.food_id=de.food_id AND p.unit='label serving')";
+
+/// A food to log again with the serving of its latest entry.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecentFood {
+    pub food_id: i64,
+    pub name: String,
+    pub quantity: f64,
+    pub unit: Option<String>,
+    pub grams: f64,
+    pub calories: Option<f64>,
+}
+
 pub struct SearchDetails {
     pub source: Option<String>,
+    pub gtin: Option<String>,
     pub calories_per_100g: Option<f64>,
     pub default_portion_g: Option<f64>,
     pub default_portion_label: Option<String>,
+    pub per_serving: bool,
 }
 
 #[derive(Default)]
@@ -102,98 +277,6 @@ pub struct Database {
 }
 
 impl Database {
-    pub fn resolve_data_dir(data_dir: Option<&PathBuf>) -> PathBuf {
-        if let Some(d) = data_dir {
-            return d.clone();
-        }
-        if let Ok(env_dir) = std::env::var("NUTRITERM_DATA_DIR") {
-            if !env_dir.trim().is_empty() {
-                return PathBuf::from(env_dir);
-            }
-        }
-        dirs::data_dir()
-            .unwrap_or_else(|| PathBuf::from("~/.local/share"))
-            .join("nutriterm")
-    }
-
-    pub fn open(data_dir: Option<&PathBuf>) -> Result<Self> {
-        let db_dir = Self::resolve_data_dir(data_dir);
-
-        let mut builder = std::fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder.recursive(true).create(&db_dir)?;
-        let db_path = db_dir.join(DIARY_FILENAME);
-        let conn = Connection::open(&db_path)?;
-
-        conn.execute_batch("PRAGMA journal_mode=WAL;")?;
-        conn.execute_batch("PRAGMA foreign_keys=ON;")?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        Self::lock_down_db_perms(&db_path);
-
-        Self::initialize(&conn)?;
-        let _ = crate::activities::seed_bundled_catalog_if_empty(&conn);
-
-        Ok(Self { conn })
-    }
-
-    /// Make a consistent snapshot including committed changes in the WAL.
-    /// Requiring a new directory keeps existing backups intact.
-    pub fn backup(&self, directory: &std::path::Path) -> Result<PathBuf> {
-        let mut builder = std::fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder.create(directory).map_err(|err| {
-            anyhow::anyhow!(
-                "Cannot create backup directory {}: {err}",
-                directory.display()
-            )
-        })?;
-        let path = directory.canonicalize()?.join(DIARY_FILENAME);
-        let file = path
-            .to_str()
-            .ok_or_else(|| anyhow::anyhow!("Invalid backup path"))?;
-        self.conn.execute("VACUUM INTO ?1", [file])?;
-        Self::lock_down_db_perms(&path);
-        let snapshot =
-            Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        let result: String = snapshot.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
-        anyhow::ensure!(result == "ok", "Incomplete backup: {result}");
-        Ok(path)
-    }
-
-    /// Open an in-memory database (for testing).
-    pub fn open_in_memory() -> Result<Self> {
-        let conn = Connection::open_in_memory()?;
-        conn.execute_batch("PRAGMA foreign_keys=ON;")?;
-        Self::initialize(&conn)?;
-        let _ = crate::activities::seed_bundled_catalog_if_empty(&conn);
-        Ok(Self { conn })
-    }
-
-    /// Restrict the SQLite files on Unix. An existing data directory
-    /// can also contain unrelated files, so leave its permissions alone.
-    fn lock_down_db_perms(_db_path: &std::path::Path) {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            for suffix in ["", "-wal", "-shm"] {
-                let mut path = _db_path.as_os_str().to_owned();
-                path.push(suffix);
-                let path = std::path::PathBuf::from(path);
-                if path.exists() {
-                    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-                }
-            }
-        }
-    }
-
     fn create_schema(conn: &Connection) -> Result<()> {
         conn.execute_batch(
             "
@@ -357,6 +440,7 @@ impl Database {
             CREATE TABLE IF NOT EXISTS daily_meals (
                 date        TEXT NOT NULL,
                 meal_name   TEXT NOT NULL,
+                meal_time   TEXT,
                 sort_order  INTEGER NOT NULL DEFAULT 0,
                 updated_at  TEXT NOT NULL DEFAULT '1970-01-01T00:00:00Z',
                 deleted_at  TEXT,
@@ -472,7 +556,7 @@ impl Database {
         Ok(())
     }
 
-    fn initialize(conn: &Connection) -> Result<()> {
+    fn initialize_with_consent(conn: &Connection, upgrade: bool) -> Result<()> {
         let tx =
             rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
         let populated: bool = tx.query_row(
@@ -483,11 +567,33 @@ impl Database {
         if populated {
             let version: u32 =
                 tx.query_row("SELECT version FROM schema_version", [], |row| row.get(0))?;
-            anyhow::ensure!(
-                version == CURRENT_SCHEMA_VERSION,
-                "Unsupported diary version {version}. Select another data directory."
-            );
+            files::check_version(Some(version), upgrade)?;
+            // Old preview clients rewrite whole slots without preserving
+            // times. Upgrade the data and version in the same transaction.
+            if version == 1 {
+                // The old public client cannot read schema 2. Snapshot via
+                // a second reader while the migration holds the writer lock,
+                // so the fallback includes WAL changes and no newer edits
+                // can slip between the snapshot and the upgrade.
+                if let Some(path) = conn.path().filter(|s| !s.is_empty()) {
+                    let path = std::path::Path::new(path);
+                    let dir = path.with_file_name(format!("before-v2-{}", uuid::Uuid::new_v4()));
+                    let reader = Connection::open_with_flags(
+                        path,
+                        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                    )?;
+                    Self::snapshot(&reader, &dir, |_| Ok(()))
+                        .context("Could not back up the version 1 diary. Upgrade cancelled.")?;
+                }
+                if !Self::column_exists(&tx, "daily_meals", "meal_time") {
+                    tx.execute_batch("ALTER TABLE daily_meals ADD COLUMN meal_time TEXT;")?;
+                }
+                crate::import_csv::persist::count_unweighed(&tx)?;
+                tx.execute("UPDATE schema_version SET version=2 WHERE version=1", [])?;
+            }
             crate::import::supplements::correct_dfe_labels(&tx)?;
+            crate::import::bundled::restore_survey_amounts(&tx)?;
+            crate::import::dsld::add_servings(&tx)?;
         } else {
             Self::create_schema(&tx)?;
             tx.execute(
@@ -497,6 +603,7 @@ impl Database {
             Self::install_touch_triggers(&tx)?;
             tx.execute_batch("CREATE INDEX IF NOT EXISTS idx_foods_source ON foods(source_id);")?;
         }
+        crate::barcode::install(&tx)?;
         // Older diaries may lack the index or entries created from the CLI.
         // Limit the repair to local ids when the catalog is already indexed.
         let indexed: bool = tx.query_row(
@@ -515,8 +622,126 @@ impl Database {
                 [IMPORTED_FOOD_ID_TOP],
             )?;
         }
+        crate::import_csv::persist::install_log(&tx)?;
+        Self::ensure_record_identities(&tx, false)?;
         Self::seed_default_meals(&tx)?;
         tx.commit()?;
+        Ok(())
+    }
+
+    /// Rows older than the identities, or saved without their trigger.
+    fn lacks_record_identities(conn: &Connection) -> rusqlite::Result<bool> {
+        conn.query_row(
+            "WITH own(kind, id) AS (
+                 SELECT 'entry', id FROM diary_entries
+                 UNION ALL SELECT 'activity', id FROM activity_entries
+                 UNION ALL SELECT 'template', id FROM day_templates
+                 UNION ALL SELECT 'food', id FROM foods WHERE is_custom = 1 OR is_recipe = 1)
+             SELECT EXISTS (SELECT 1 FROM own WHERE NOT EXISTS (
+                 SELECT 1 FROM sync_entities s WHERE s.kind = own.kind AND s.local_id = own.id))",
+            [],
+            |row| row.get(0),
+        )
+    }
+
+    // Generate IDs in SQLite so every writer (including imports, copies and
+    // older clients) records the ID in the same transaction as the row. Only
+    // private foods need these IDs. Catalog rows use their source identifier.
+    fn ensure_record_identities(conn: &Connection, before_backup: bool) -> Result<()> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS sync_entities (
+                kind TEXT NOT NULL, local_id INTEGER NOT NULL, wire TEXT UNIQUE NOT NULL,
+                PRIMARY KEY (kind, local_id)
+            );",
+        )?;
+        // UUID v4, using built-in SQLite functions only. A client opening a
+        // copy without any sync configuration can still create records.
+        const UUID: &str = "lower(hex(randomblob(4)) || '-' || hex(randomblob(2))
+            || '-4' || substr(hex(randomblob(2)),2) || '-'
+            || substr('89ab',1+(random() & 3),1) || substr(hex(randomblob(2)),2)
+            || '-' || hex(randomblob(6)))";
+        for (table, kind) in [
+            ("diary_entries", "entry"),
+            ("activity_entries", "activity"),
+            ("day_templates", "template"),
+            ("foods", "food"),
+        ] {
+            let trigger = format!("{table}_sync_identity");
+            let installed: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name=?1)",
+                [&trigger],
+                |r| r.get(0),
+            )?;
+            if installed && !before_backup {
+                continue;
+            }
+            // A diary imported before it supported sync has no row UUIDs.
+            // Reconstruct only previously unbound, stable source identities.
+            if kind != "template" {
+                let condition = if kind == "food" {
+                    "(d.is_custom=1 OR d.is_recipe=1)"
+                } else {
+                    "b.mode='skip' AND d.import_external_id LIKE 'v2:%'"
+                };
+                let mut imported = conn.prepare(&format!(
+                    "SELECT d.id,d.import_source,d.import_external_id FROM {table} d
+                     JOIN import_batch_history b ON b.id=d.import_batch_id
+                     WHERE d.import_source IS NOT NULL AND d.import_external_id IS NOT NULL
+                       AND {condition} AND NOT EXISTS (SELECT 1 FROM sync_entities
+                         WHERE kind='{kind}' AND local_id=d.id)"
+                ))?;
+                let mut bind = conn.prepare(
+                    "INSERT OR IGNORE INTO sync_entities(kind,local_id,wire) VALUES (?1,?2,?3)",
+                )?;
+                let mut rows = imported.query([])?;
+                while let Some(row) = rows.next()? {
+                    let source: String = row.get(1)?;
+                    let external: String = row.get(2)?;
+                    let key = crate::import_csv::persist::import_key(kind, &source, &external);
+                    bind.execute(params![kind, row.get::<_, i64>(0)?, key])?;
+                }
+            }
+            let eligible = if kind == "food" {
+                "(NEW.is_custom=1 OR NEW.is_recipe=1)"
+            } else {
+                "1"
+            };
+            // Copies of an older diary can be upgraded on two computers. Both
+            // have to give a row the same identity, or every meal counts twice
+            // once they sync. Rows added to one copy have their own moment.
+            let mut older = conn.prepare(&format!(
+                "SELECT NEW.id,NEW.created_at FROM {table} AS NEW
+                 WHERE {eligible} AND NEW.created_at LIKE '%:%.%' AND NOT EXISTS (
+                     SELECT 1 FROM sync_entities WHERE kind='{kind}' AND local_id=NEW.id)"
+            ))?;
+            let mut bind = conn.prepare(
+                "INSERT OR IGNORE INTO sync_entities(kind,local_id,wire) VALUES (?1,?2,?3)",
+            )?;
+            let mut rows = older.query([])?;
+            while let Some(row) = rows.next()? {
+                let (id, made): (i64, String) = (row.get(0)?, row.get(1)?);
+                let key = crate::import_csv::persist::derived_key(
+                    kind,
+                    &format!("nutriterm/row/v1/{kind}/{id}/{made}"),
+                );
+                bind.execute(params![kind, id, key])?;
+            }
+            // Remote food allocation may have bound the wire ID already.
+            conn.execute_batch(&format!(
+                "CREATE TRIGGER IF NOT EXISTS {trigger}
+                 AFTER INSERT ON {table}
+                 WHEN {eligible} AND NOT EXISTS (
+                     SELECT 1 FROM sync_entities WHERE kind='{kind}' AND local_id=NEW.id)
+                 BEGIN
+                     INSERT INTO sync_entities(kind,local_id,wire)
+                     VALUES ('{kind}',NEW.id,'{kind}/' || {UUID});
+                 END;
+                 INSERT INTO sync_entities(kind,local_id,wire)
+                 SELECT '{kind}',NEW.id,'{kind}/' || {UUID} FROM {table} AS NEW
+                 WHERE {eligible} AND NOT EXISTS (
+                     SELECT 1 FROM sync_entities WHERE kind='{kind}' AND local_id=NEW.id);"
+            ))?;
+        }
         Ok(())
     }
 
@@ -639,9 +864,7 @@ impl Database {
     }
 
     fn seed_default_meals(conn: &Connection) -> Result<()> {
-        let count: i64 = conn
-            .query_row("SELECT COUNT(*) FROM meals", [], |row| row.get(0))
-            .unwrap_or(0);
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM meals", [], |row| row.get(0))?;
         if count == 0 {
             for (i, name) in DEFAULT_MEALS.iter().enumerate() {
                 conn.execute(
@@ -660,84 +883,24 @@ impl Database {
         let mut stmt = self
             .conn
             .prepare("SELECT name FROM meals ORDER BY sort_order")?;
-        let rows = stmt
-            .query_map([], |row| row.get(0))?
-            .filter_map(|r| r.ok())
-            .collect();
-        Ok(rows)
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Add a new meal. Returns true if added, false if already exists.
     pub fn add_meal(&self, name: &str) -> Result<bool> {
-        let max_order: i32 = self
-            .conn
-            .query_row(
-                "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM meals",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap_or(0);
+        let name = name.trim();
+        limit(name, MAX_MEAL_CHARS, "Meal name")?;
+        check_name(name)?;
+        if self.get_meals()?.iter().any(|meal| same_meal(meal, name)) {
+            return Ok(false);
+        }
         let result = self.conn.execute(
-            "INSERT OR IGNORE INTO meals (name, sort_order) VALUES (?1, ?2)",
-            params![name, max_order],
+            "INSERT OR IGNORE INTO meals (name, sort_order)
+             SELECT ?1, COALESCE(MAX(sort_order), -1) + 1 FROM meals",
+            [name],
         )?;
         Ok(result > 0)
-    }
-
-    /// Rename a meal. Updates all diary entries that reference the old name.
-    pub fn rename_meal(&self, old_name: &str, new_name: &str) -> Result<bool> {
-        let updated = self.conn.execute(
-            "UPDATE meals SET name = ?1 WHERE name = ?2",
-            params![new_name, old_name],
-        )?;
-        if updated > 0 {
-            self.conn.execute(
-                "UPDATE diary_entries SET meal = ?1 WHERE meal = ?2",
-                params![new_name, old_name],
-            )?;
-            Ok(true)
-        } else {
-            Ok(false)
-        }
-    }
-
-    /// Move a meal to appear before another meal in sort order.
-    pub fn reorder_meal_before(&self, meal_to_move: &str, before_meal: &str) -> Result<()> {
-        // Get current order
-        let mut meals: Vec<(i64, String)> = Vec::new();
-        {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT id, name FROM meals ORDER BY sort_order")?;
-            let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
-            for r in rows.flatten() {
-                meals.push(r);
-            }
-        }
-
-        // Remove the meal being moved
-        let moved_idx = meals.iter().position(|(_, n)| n == meal_to_move);
-        let moved = match moved_idx {
-            Some(idx) => meals.remove(idx),
-            None => return Ok(()),
-        };
-
-        // Insert before the target
-        let target_idx = meals
-            .iter()
-            .position(|(_, n)| n == before_meal)
-            .unwrap_or(meals.len());
-        meals.insert(target_idx, moved);
-
-        // Update sort_order for all meals
-        for (i, (id, _)) in meals.iter().enumerate() {
-            self.conn.execute(
-                "UPDATE meals SET sort_order = ?1 WHERE id = ?2",
-                params![i as i32, id],
-            )?;
-        }
-
-        Ok(())
     }
 
     /// Remove a meal (only if no diary entries reference it).
@@ -761,15 +924,20 @@ impl Database {
     fn daily_meal_layout(&self, date: NaiveDate) -> Result<MealLayout> {
         let date_str = date.format("%Y-%m-%d").to_string();
         let mut stmt = self.conn.prepare(
-            "SELECT meal_name, sort_order FROM daily_meals
+            "SELECT meal_name, sort_order, meal_time FROM daily_meals
              WHERE date = ?1 AND deleted_at IS NULL
              ORDER BY sort_order, meal_name",
         )?;
         let mut rows = stmt.query(params![date_str])?;
         let mut meals = Vec::new();
         let mut positions = Vec::new();
+        let mut times = BTreeMap::new();
         while let Some(row) = rows.next()? {
-            meals.push(row.get::<_, String>(0)?);
+            let meal: String = row.get(0)?;
+            if let Some(time) = row.get(2)? {
+                times.insert(meal.clone(), time);
+            }
+            meals.push(meal);
             positions.push(row.get(1)?);
         }
         if meals.is_empty() {
@@ -789,102 +957,117 @@ impl Database {
         Ok(MealLayout {
             names: meals,
             positions,
+            times,
         })
     }
 
-    /// Materialize missing slots before editing the displayed list.
+    pub(crate) fn clipboard_meals(
+        &self,
+        date: NaiveDate,
+        names: &[String],
+    ) -> Result<Vec<ClipboardMeal>> {
+        let mut times = self.daily_meal_layout(date)?.times;
+        Ok(names
+            .iter()
+            .map(|name| ClipboardMeal {
+                name: name.clone(),
+                time: times.remove(name),
+            })
+            .collect())
+    }
+
+    /// Materialize missing slots before editing the displayed list. A day
+    /// with only some of its default headings would hide the others.
     pub fn ensure_daily_meals(&self, date: NaiveDate) -> Result<()> {
+        let tx = self.write_transaction()?;
         let date_str = date.format("%Y-%m-%d").to_string();
-        let MealLayout { names, positions } = self.daily_meal_layout(date)?;
+        let MealLayout {
+            names, positions, ..
+        } = self.daily_meal_layout(date)?;
         let next_order = positions.last().map_or(0, |p| p.saturating_add(1));
         for (i, name) in names[positions.len()..].iter().enumerate() {
-            self.conn.execute(
+            tx.execute(
                 "INSERT INTO daily_meals (date, meal_name, sort_order) VALUES (?1, ?2, ?3)
                  ON CONFLICT(date, meal_name) DO UPDATE
-                   SET sort_order = ?3, deleted_at = NULL WHERE deleted_at IS NOT NULL",
+                   SET sort_order = ?3, deleted_at = NULL, meal_time = NULL WHERE deleted_at IS NOT NULL",
                 params![date_str, name, next_order.saturating_add(i as i64)],
             )?;
         }
+        tx.commit()?;
         Ok(())
     }
 
-    /// Add a meal to a specific date.
+    /// Add a meal to a specific date. False when it has that meal, whatever
+    /// the case.
     pub fn add_daily_meal(&self, date: NaiveDate, name: &str) -> Result<bool> {
-        self.ensure_daily_meals(date)?;
-        let date_str = date.format("%Y-%m-%d").to_string();
-        let already_live: i64 = self
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM daily_meals
-             WHERE date = ?1 AND meal_name = ?2 AND deleted_at IS NULL",
-                params![date_str, name],
-                |row| row.get(0),
-            )
-            .unwrap_or(0);
-        if already_live > 0 {
+        let name = name.trim();
+        limit(name, MAX_MEAL_CHARS, "Meal name")?;
+        check_name(name)?;
+        let tx = self.write_transaction()?;
+        let meals = self.get_daily_meals(date)?;
+        if meals.iter().any(|meal| same_meal(meal, name)) {
             return Ok(false);
         }
-        let max_order: i32 = self
-            .conn
-            .query_row(
-                "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM daily_meals
-             WHERE date = ?1 AND deleted_at IS NULL",
-                params![date_str],
-                |row| row.get(0),
-            )
-            .unwrap_or(0);
-        self.conn.execute(
-            "INSERT INTO daily_meals (date, meal_name, sort_order) VALUES (?1, ?2, ?3)
+        self.ensure_daily_meals(date)?;
+        let date_str = date.format("%Y-%m-%d").to_string();
+        let changed = tx.execute(
+            "INSERT INTO daily_meals (date, meal_name, sort_order)
+             SELECT ?1, ?2, COALESCE(MAX(sort_order), -1) + 1 FROM daily_meals
+             WHERE date = ?1 AND deleted_at IS NULL
              ON CONFLICT(date, meal_name) DO UPDATE
-               SET sort_order = ?3, deleted_at = NULL",
-            params![date_str, name, max_order],
+               SET sort_order = excluded.sort_order, deleted_at = NULL, meal_time = NULL
+               WHERE daily_meals.deleted_at IS NOT NULL",
+            params![date_str, name],
         )?;
-        Ok(true)
+        tx.commit()?;
+        Ok(changed > 0)
     }
 
-    /// Rename a meal on a specific date. Also updates diary entries for that date.
+    /// Rename a meal on a specific date. Also updates diary entries for that
+    /// date. False when the day has no such meal.
     pub fn rename_daily_meal(
         &self,
         date: NaiveDate,
         old_name: &str,
         new_name: &str,
     ) -> Result<bool> {
-        if old_name == new_name {
-            return Ok(false);
-        }
-        let tx = self.conn.unchecked_transaction()?;
-        self.ensure_daily_meals(date)?;
-        let date_str = date.format("%Y-%m-%d").to_string();
-
-        // Look up the old row's sort_order so the rename preserves slot
-        // position. If the old row is absent (or already tombstoned), the
-        // rename is a no-op.
-        let sort_order: Option<i32> = self
-            .conn
-            .query_row(
-                "SELECT sort_order FROM daily_meals
-                 WHERE date = ?1 AND meal_name = ?2 AND deleted_at IS NULL",
-                params![date_str, old_name],
-                |row| row.get(0),
-            )
-            .ok();
-        let Some(sort_order) = sort_order else {
+        let new_name = new_name.trim();
+        limit(new_name, MAX_MEAL_CHARS, "Meal name")?;
+        check_name(new_name)?;
+        let tx = self.write_transaction()?;
+        let meals = self.get_daily_meals(date)?;
+        let Some(old_name) = typed_meal(&meals, old_name) else {
             return Ok(false);
         };
-
+        if old_name == new_name {
+            return Ok(true);
+        }
         // Refuse to rename onto a slot that's already live on the same
         // date. The previous behaviour relied on the local UNIQUE
         // constraint surfacing as a raw SQL error — this gives the UI
         // a readable message instead.
-        let live_collision: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM daily_meals
-             WHERE date = ?1 AND meal_name = ?2 AND deleted_at IS NULL",
-            params![date_str, new_name],
-            |row| row.get(0),
-        )?;
-        if live_collision > 0 {
+        if meals
+            .iter()
+            .any(|meal| meal != old_name && same_meal(meal, new_name))
+        {
             anyhow::bail!("A meal named \"{}\" already exists on this date", new_name);
         }
+        self.ensure_daily_meals(date)?;
+        let date_str = date.format("%Y-%m-%d").to_string();
+
+        // Renaming a slot preserves both its position and its time.
+        let slot: Option<(i64, Option<String>)> = self
+            .conn
+            .query_row(
+                "SELECT sort_order, meal_time FROM daily_meals
+                 WHERE date = ?1 AND meal_name = ?2 AND deleted_at IS NULL",
+                params![date_str, old_name],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((sort_order, meal_time)) = slot else {
+            return Ok(false);
+        };
 
         self.conn.execute(
             "UPDATE daily_meals
@@ -893,12 +1076,13 @@ impl Database {
             params![date_str, old_name],
         )?;
         self.conn.execute(
-            "INSERT INTO daily_meals (date, meal_name, sort_order)
-             VALUES (?1, ?2, ?3)
+            "INSERT INTO daily_meals (date, meal_name, sort_order, meal_time)
+             VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(date, meal_name) DO UPDATE SET
                  sort_order = excluded.sort_order,
+                 meal_time = excluded.meal_time,
                  deleted_at = NULL",
-            params![date_str, new_name, sort_order],
+            params![date_str, new_name, sort_order, meal_time],
         )?;
 
         // Repoint diary entries from the old slot to the new one. The
@@ -915,7 +1099,11 @@ impl Database {
 
     /// Remove a meal from a specific date (only if no diary entries reference it on that date).
     pub fn remove_daily_meal(&self, date: NaiveDate, name: &str) -> Result<bool> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.write_transaction()?;
+        let meals = self.get_daily_meals(date)?;
+        let Some(name) = typed_meal(&meals, name) else {
+            return Ok(false);
+        };
         self.ensure_daily_meals(date)?;
         let date_str = date.format("%Y-%m-%d").to_string();
         let deleted = self.conn.execute(
@@ -929,29 +1117,14 @@ impl Database {
         Ok(deleted > 0)
     }
 
-    /// Update sort_order for all daily meals on a date from a given order.
-    pub fn set_daily_meal_order(&self, date: NaiveDate, meals: &[String]) -> Result<()> {
-        let tx = self.conn.unchecked_transaction()?;
-        self.ensure_daily_meals(date)?;
-        let date_str = date.format("%Y-%m-%d").to_string();
-        for (i, name) in meals.iter().enumerate() {
-            self.conn.execute(
-                "UPDATE daily_meals SET sort_order = ?1 WHERE date = ?2 AND meal_name = ?3",
-                params![i as i32, date_str, name],
-            )?;
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
     pub fn paste_diary(
         &self,
         date: NaiveDate,
         cursor: Option<&str>,
-        copied_meals: &[String],
+        copied_meals: &[ClipboardMeal],
         entries: &[ClipboardEntry],
     ) -> Result<DiaryPaste> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.write_transaction()?;
         let mut paste = DiaryPaste {
             date,
             added_meals: Vec::new(),
@@ -961,6 +1134,7 @@ impl Database {
         if !copied_meals.is_empty() {
             let original = self.daily_meal_layout(date)?;
             let mut layout = original.names.clone();
+            let mut times = original.times.clone();
             paste.original_layout = Some(original);
             let at = cursor
                 .map(|name| {
@@ -971,30 +1145,37 @@ impl Database {
                 })
                 .unwrap_or(0);
             for (i, original) in copied_meals.iter().enumerate() {
-                let mut name = original.clone();
+                let mut name = original.name.clone();
                 let mut suffix = 2;
-                while layout.contains(&name) {
-                    name = format!("{original} {suffix}");
+                while layout.iter().any(|meal| same_meal(meal, &name)) {
+                    name = format!("{} {suffix}", original.name);
                     suffix += 1;
                 }
                 layout.insert(at + i, name.clone());
-                paste.added_meals.push(name);
+                if let Some(time) = &original.time {
+                    times.insert(name.clone(), time.clone());
+                }
+                paste.added_meals.push(ClipboardMeal {
+                    name,
+                    time: original.time.clone(),
+                });
             }
             let mut save = tx.prepare(
-                "INSERT INTO daily_meals (date, meal_name, sort_order) VALUES (?1, ?2, ?3)
+                "INSERT INTO daily_meals (date, meal_name, sort_order, meal_time) VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT(date, meal_name) DO UPDATE
-                    SET sort_order = excluded.sort_order, deleted_at = NULL
+                    SET sort_order = excluded.sort_order, deleted_at = NULL, meal_time = excluded.meal_time
                  WHERE deleted_at IS NOT NULL OR sort_order != excluded.sort_order",
             )?;
             let day = date.to_string();
             for (order, name) in layout.iter().enumerate() {
-                save.execute(params![day, name, i64::try_from(order)?])?;
+                save.execute(params![day, name, i64::try_from(order)?, times.get(name)])?;
             }
         }
 
         let targets = copied_meals
             .iter()
             .zip(&paste.added_meals)
+            .map(|(source, target)| (&source.name, &target.name))
             .collect::<std::collections::HashMap<_, _>>();
         for entry in entries {
             let meal = if copied_meals.is_empty() {
@@ -1019,7 +1200,7 @@ impl Database {
     }
 
     pub fn undo_diary_paste(&self, paste: &DiaryPaste) -> Result<()> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.write_transaction()?;
         let day = paste.date.to_string();
         let now = Utc::now().to_rfc3339();
         tx.execute(
@@ -1029,16 +1210,19 @@ impl Database {
             params![now, day, serde_json::to_string(&paste.entry_ids)?],
         )?;
         if let Some(original) = &paste.original_layout {
-            tx.execute(
+            let mut remove = tx.prepare(
                 "UPDATE daily_meals SET deleted_at = ?1
                  WHERE date = ?2 AND deleted_at IS NULL
-                   AND meal_name IN (SELECT value FROM json_each(?3))
+                   AND meal_name = ?3 AND meal_time IS ?4
                    AND NOT EXISTS (SELECT 1 FROM diary_entries
                        WHERE date = ?2 AND meal = daily_meals.meal_name AND deleted_at IS NULL)",
-                params![now, day, serde_json::to_string(&paste.added_meals)?],
             )?;
+            for meal in &paste.added_meals {
+                remove.execute(params![now, day, meal.name, meal.time])?;
+            }
             // If another edit changed this layout, leave its headings alone.
-            if self.get_daily_meals(paste.date)? == original.names {
+            let current = self.daily_meal_layout(paste.date)?;
+            if current.names == original.names && current.times == original.times {
                 // Restore gaps too. A previous cut may need its old slot
                 // when the user presses undo a second time.
                 let mut restore = tx.prepare(
@@ -1072,7 +1256,7 @@ impl Database {
 
     pub fn copy_day_report(&self, from: NaiveDate, to: NaiveDate) -> Result<DayCounts> {
         anyhow::ensure!(from != to, "Choose two different dates");
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.write_transaction()?;
         let counts = self.day_counts(from)?;
         if counts.foods + counts.activities > 0 {
             self.ensure_daily_meals(to)?;
@@ -1100,12 +1284,12 @@ impl Database {
 
     /// The TUI confirms meal layout removal. CLI day clear keeps the layout.
     pub fn clear_day(&self, date: NaiveDate, confirmed: Option<DayCounts>) -> Result<DayCounts> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.write_transaction()?;
         let counts = self.day_counts(date)?;
         if let Some(expected) = confirmed {
             anyhow::ensure!(
                 counts == expected,
-                "Day changed. Review it before clearing."
+                ChangedElsewhere::because("Day changed. Review it before clearing.")
             );
             tx.execute(
                 "UPDATE daily_meals SET deleted_at = CURRENT_TIMESTAMP
@@ -1142,7 +1326,9 @@ impl Database {
         // yesterday's entries on top of today's).
         let mut stmt = self.conn.prepare(
             "SELECT meal, food_id, serving_qty, serving_unit, gram_weight, sort_order
-             FROM diary_entries WHERE date = ?1 AND deleted_at IS NULL ORDER BY sort_order",
+             FROM diary_entries d
+             LEFT JOIN sync_entities s ON s.kind='entry' AND s.local_id=d.id
+             WHERE date = ?1 AND deleted_at IS NULL ORDER BY sort_order, s.wire, id",
         )?;
         let entries: Vec<(String, i64, f64, Option<String>, f64, i32)> = stmt
             .query_map(params![from_str], |row| {
@@ -1155,8 +1341,7 @@ impl Database {
                     row.get(5)?,
                 ))
             })?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<rusqlite::Result<_>>()?;
 
         let count = entries.len();
         for (meal, food_id, serving_qty, serving_unit, gram_weight, sort_order) in &entries {
@@ -1177,7 +1362,9 @@ impl Database {
         // kcal if the user changes weight.
         let mut activity_stmt = self.conn.prepare(
             "SELECT name, kcal, included, activity_catalog_id, duration_minutes
-             FROM activity_entries WHERE date = ?1 AND deleted_at IS NULL ORDER BY sort_order",
+             FROM activity_entries a
+             LEFT JOIN sync_entities s ON s.kind='activity' AND s.local_id=a.id
+             WHERE date = ?1 AND deleted_at IS NULL ORDER BY sort_order, s.wire, id",
         )?;
         #[allow(
             clippy::type_complexity,
@@ -1196,15 +1383,12 @@ impl Database {
             .collect::<rusqlite::Result<_>>()?;
 
         if !activities.is_empty() {
-            let next_activity_order: i32 = self
-                .conn
-                .query_row(
-                    "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM activity_entries
-                     WHERE date = ?1 AND deleted_at IS NULL",
-                    params![to_str],
-                    |row| row.get(0),
-                )
-                .unwrap_or(0);
+            let next_activity_order: i32 = self.conn.query_row(
+                "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM activity_entries
+                 WHERE date = ?1 AND deleted_at IS NULL",
+                params![to_str],
+                |row| row.get(0),
+            )?;
             for (i, (name, kcal, included, catalog_id, duration)) in activities.iter().enumerate() {
                 self.conn.execute(
                     "INSERT INTO activity_entries (
@@ -1234,43 +1418,43 @@ impl Database {
         // to today that wasn't on yesterday — surprising behavior for
         // what the UI labeled as a "copy."
         let mut meal_stmt = self.conn.prepare(
-            "SELECT meal_name FROM daily_meals
+            "SELECT meal_name, meal_time FROM daily_meals
              WHERE date = ?1 AND deleted_at IS NULL ORDER BY sort_order",
         )?;
-        let src_meal_names: Vec<String> = meal_stmt
-            .query_map(params![from_str], |row| row.get(0))?
-            .filter_map(|r| r.ok())
-            .collect();
+        let src_meals: Vec<(String, Option<String>)> = meal_stmt
+            .query_map(params![from_str], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
 
-        if !src_meal_names.is_empty() {
-            let mut next_order: i32 = self
-                .conn
-                .query_row(
-                    "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM daily_meals
-                     WHERE date = ?1 AND deleted_at IS NULL",
-                    params![to_str],
+        if !src_meals.is_empty() {
+            let mut next_order: i32 = self.conn.query_row(
+                "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM daily_meals
+                 WHERE date = ?1 AND deleted_at IS NULL",
+                params![to_str],
+                |row| row.get(0),
+            )?;
+            for (name, meal_time) in &src_meals {
+                let already_live: i64 = self.conn.query_row(
+                    "SELECT COUNT(*) FROM daily_meals
+                     WHERE date = ?1 AND meal_name = ?2 AND deleted_at IS NULL",
+                    params![to_str, name],
                     |row| row.get(0),
-                )
-                .unwrap_or(0);
-            for name in &src_meal_names {
-                let already_live: i64 = self
-                    .conn
-                    .query_row(
-                        "SELECT COUNT(*) FROM daily_meals
-                         WHERE date = ?1 AND meal_name = ?2 AND deleted_at IS NULL",
-                        params![to_str, name],
-                        |row| row.get(0),
-                    )
-                    .unwrap_or(0);
+                )?;
                 if already_live > 0 {
+                    if let Some(time) = meal_time {
+                        self.conn.execute(
+                            "UPDATE daily_meals SET meal_time=?3
+                             WHERE date=?1 AND meal_name=?2 AND deleted_at IS NULL AND meal_time IS NULL",
+                            params![to_str, name, time],
+                        )?;
+                    }
                     continue;
                 }
                 self.conn.execute(
-                    "INSERT INTO daily_meals (date, meal_name, sort_order)
-                     VALUES (?1, ?2, ?3)
+                    "INSERT INTO daily_meals (date, meal_name, sort_order, meal_time)
+                     VALUES (?1, ?2, ?3, ?4)
                      ON CONFLICT(date, meal_name) DO UPDATE
-                       SET sort_order = ?3, deleted_at = NULL",
-                    params![to_str, name, next_order],
+                       SET sort_order = ?3, deleted_at = NULL, meal_time = ?4",
+                    params![to_str, name, next_order, meal_time],
                 )?;
                 next_order += 1;
             }
@@ -1320,10 +1504,7 @@ impl Database {
         replace: bool,
     ) -> Result<DayCounts> {
         anyhow::ensure!(from_date != to_date, "Choose two different dates");
-        let tx = rusqlite::Transaction::new_unchecked(
-            &self.conn,
-            rusqlite::TransactionBehavior::Immediate,
-        )?;
+        let tx = self.write_transaction()?;
         let to_str = to_date.to_string();
         let now_expr = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
         let counts = self.day_counts(from_date)?;
@@ -1379,10 +1560,20 @@ impl Database {
     // so emptying a day on purpose doesn't get undone on the next visit.
 
     /// Freeze `date`'s diary entries into a reusable template. Returns
-    /// the new template id. An empty day is allowed — the user may want
-    /// to build one up entry by entry.
+    /// the new template id. Keep previously saved empty templates readable.
     pub fn save_day_as_template(&self, date: NaiveDate, name: &str) -> Result<i64> {
-        let tx = self.conn.unchecked_transaction()?;
+        self.save_template(date, name, None)
+    }
+
+    pub(crate) fn save_template(
+        &self,
+        date: NaiveDate,
+        name: &str,
+        meal: Option<&str>,
+    ) -> Result<i64> {
+        limit(name, MAX_TEMPLATE_CHARS, "Template name")?;
+        check_name(name)?;
+        let tx = self.write_transaction()?;
         let date_str = date.format("%Y-%m-%d").to_string();
         let now = Utc::now().to_rfc3339();
 
@@ -1392,15 +1583,22 @@ impl Database {
         )?;
         let template_id = self.conn.last_insert_rowid();
 
-        self.conn.execute(
+        let count = self.conn.execute(
             "INSERT INTO day_template_entries
                  (template_id, meal, food_id, serving_qty, serving_unit,
                   gram_weight, sort_order, updated_at)
              SELECT ?1, meal, food_id, serving_qty, serving_unit,
                     gram_weight, sort_order, ?2
-             FROM diary_entries
-             WHERE date = ?3 AND deleted_at IS NULL",
-            params![template_id, now, date_str],
+             FROM diary_entries d
+             LEFT JOIN sync_entities s ON s.kind='entry' AND s.local_id=d.id
+             WHERE date = ?3 AND deleted_at IS NULL AND (?4 IS NULL OR meal = ?4)
+             ORDER BY sort_order, s.wire, id",
+            params![template_id, now, date_str, meal],
+        )?;
+        anyhow::ensure!(count > 0, "Log food before saving a template");
+        self.set_setting(
+            &format!("template_kind/{template_id}"),
+            if meal.is_some() { "meal" } else { "day" },
         )?;
 
         tx.commit()?;
@@ -1413,7 +1611,12 @@ impl Database {
         let mut stmt = self.conn.prepare(
             "SELECT t.id, t.name, t.is_default,
                     (SELECT COUNT(*) FROM day_template_entries e
-                      WHERE e.template_id = t.id AND e.deleted_at IS NULL)
+                      WHERE e.template_id = t.id AND e.deleted_at IS NULL),
+                    COALESCE((SELECT value FROM app_settings
+                               WHERE key='template_kind/'||t.id AND deleted_at IS NULL),
+                        CASE WHEN t.is_default=1 OR (SELECT COUNT(DISTINCT meal)
+                            FROM day_template_entries WHERE template_id=t.id AND deleted_at IS NULL)>1
+                        THEN 'day' ELSE 'meal' END)
              FROM day_templates t
              WHERE t.deleted_at IS NULL
              ORDER BY t.is_default DESC, t.created_at DESC",
@@ -1421,14 +1624,14 @@ impl Database {
         let rows = stmt
             .query_map([], |row| {
                 Ok(DayTemplate {
+                    kind: row.get(4)?,
                     id: row.get(0)?,
                     name: row.get(1)?,
                     is_default: row.get::<_, i64>(2)? != 0,
                     entry_count: row.get::<_, i64>(3)? as usize,
                 })
             })?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<rusqlite::Result<_>>()?;
         Ok(rows)
     }
 
@@ -1442,8 +1645,8 @@ impl Database {
         date: NaiveDate,
         replace: bool,
     ) -> Result<usize> {
-        let tx = self.conn.unchecked_transaction()?;
-        let written = self.apply_template_rows(template_id, date, replace)?;
+        let tx = self.write_transaction()?;
+        let written = self.apply_template_rows(template_id, date, replace, false)?;
         tx.commit()?;
         Ok(written)
     }
@@ -1454,6 +1657,7 @@ impl Database {
         template_id: i64,
         date: NaiveDate,
         replace: bool,
+        automatic: bool,
     ) -> Result<usize> {
         let count: Option<i64> = self.conn.query_row(
             "SELECT (SELECT count(*) FROM day_template_entries WHERE template_id = ?1 AND deleted_at IS NULL)
@@ -1465,6 +1669,16 @@ impl Database {
             !replace || expected > 0,
             "Cannot replace a day with an empty template"
         );
+        // Recheck under the same write lock as the replacement. A synced
+        // template may have changed since the user opened the picker.
+        if replace {
+            anyhow::ensure!(
+                self.list_day_templates()?
+                    .iter()
+                    .any(|t| t.id == template_id && t.kind == "day"),
+                "Only a day template can replace existing entries. Add this meal instead."
+            );
+        }
         let date_str = date.format("%Y-%m-%d").to_string();
         let now = Utc::now().to_rfc3339();
 
@@ -1493,13 +1707,20 @@ impl Database {
         // A slot the user had previously removed comes back when the
         // template puts food in it again.
         self.conn.execute(
-            "UPDATE daily_meals SET deleted_at = NULL, updated_at = ?2
+            "UPDATE daily_meals SET deleted_at = NULL, updated_at = ?2, meal_time = NULL
              WHERE date = ?1 AND deleted_at IS NOT NULL
                AND meal_name IN (SELECT DISTINCT meal FROM day_template_entries
                                   WHERE template_id = ?3 AND deleted_at IS NULL)",
             params![date_str, now, template_id],
         )?;
 
+        // Identical automatic stamps must also agree on the record's time.
+        // applied_at below still records when the client actually stamped it.
+        let created = if automatic {
+            format!("{date_str}T00:00:00Z")
+        } else {
+            now.clone()
+        };
         let written = self.conn.execute(
             "INSERT INTO diary_entries
                  (date, meal, food_id, serving_qty, serving_unit,
@@ -1508,25 +1729,29 @@ impl Database {
                     gram_weight, ?2, sort_order
              FROM day_template_entries
              WHERE template_id = ?3 AND deleted_at IS NULL
-             ORDER BY sort_order",
-            params![date_str, now, template_id],
+             ORDER BY sort_order, id",
+            params![date_str, created, template_id],
         )?;
 
         anyhow::ensure!(
             written as i64 == expected,
             "Incomplete template. Day unchanged."
         );
-        self.conn.execute(
-            "INSERT OR REPLACE INTO day_template_applications
-                 (date, template_id, applied_at) VALUES (?1, ?2, ?3)",
-            params![date_str, template_id, now],
-        )?;
+        // Two devices with this mark on a day got the same entries by
+        // themselves, and sync relies on that. Entries added by hand differ.
+        if automatic {
+            self.conn.execute(
+                "INSERT OR REPLACE INTO day_template_applications
+                     (date, template_id, applied_at) VALUES (?1, ?2, ?3)",
+                params![date_str, template_id, now],
+            )?;
+        }
 
         Ok(written)
     }
 
     pub fn delete_day_template(&self, template_id: i64) -> Result<()> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.write_transaction()?;
         let now = Utc::now().to_rfc3339();
         self.conn.execute(
             "UPDATE day_templates SET deleted_at = ?1, updated_at = ?1, is_default = 0
@@ -1546,18 +1771,21 @@ impl Database {
     /// setting with `None`. The partial unique index guarantees at most
     /// one default, so the clear has to happen before the set.
     pub fn set_default_day_template(&self, template_id: Option<i64>) -> Result<()> {
+        let tx = self.write_transaction()?;
         let now = Utc::now().to_rfc3339();
-        self.conn.execute(
+        tx.execute(
             "UPDATE day_templates SET is_default = 0, updated_at = ?1 WHERE is_default = 1",
             params![now],
         )?;
         if let Some(id) = template_id {
-            self.conn.execute(
+            let set = tx.execute(
                 "UPDATE day_templates SET is_default = 1, updated_at = ?1
                  WHERE id = ?2 AND deleted_at IS NULL",
                 params![now, id],
             )?;
+            anyhow::ensure!(set == 1, "Template no longer exists");
         }
+        tx.commit()?;
         Ok(())
     }
 
@@ -1579,22 +1807,62 @@ impl Database {
         if date != Local::now().date_naive() {
             return Ok(None);
         }
-        let Some(template_id) = self.default_day_template()? else {
-            return Ok(None);
-        };
-        // Keep the two checks, meal creation and application marker in one
-        // transaction so another local writer cannot interleave a second stamp.
-        let tx = self.conn.unchecked_transaction()?;
-        let used: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM day_template_applications WHERE date = ?1)
-                 OR EXISTS(SELECT 1 FROM diary_entries WHERE date = ?1)",
-            [date.to_string()],
-            |row| row.get(0),
-        )?;
-        if used {
+        self.apply_default_for_client_day(date)
+    }
+
+    pub(crate) fn apply_default_for_client_day(&self, date: NaiveDate) -> Result<Option<usize>> {
+        // A browser and a UTC web host may see different calendar dates.
+        if (date - Local::now().date_naive()).num_days().abs() > 1 {
             return Ok(None);
         }
-        let count = self.apply_template_rows(template_id, date, false)?;
+        let template_to_apply = || -> Result<Option<i64>> {
+            let Some(template) = self.default_day_template()? else {
+                return Ok(None);
+            };
+            let used: bool = self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM day_template_applications WHERE date = ?1)
+                     OR EXISTS(SELECT 1 FROM diary_entries WHERE date = ?1)",
+                [date.to_string()],
+                |row| row.get(0),
+            )?;
+            Ok((!used).then_some(template))
+        };
+        // Usually there is nothing to do. Find that out without waiting for
+        // another program's write.
+        if template_to_apply()?.is_none() {
+            return Ok(None);
+        }
+        // Keep the two checks, meal creation and application marker in one
+        // transaction so another local writer cannot interleave a second stamp.
+        let tx = self.write_transaction()?;
+        let Some(template_id) = template_to_apply()? else {
+            return Ok(None);
+        };
+        let count = self.apply_template_rows(template_id, date, false, true)?;
+        // This date was completely unused above. Align the newly inserted
+        // IDs by the same (sort_order, id) order used to serialize a template.
+        // Equal foods and tied meal positions still get distinct identities.
+        let template: String = tx.query_row(
+            "SELECT wire FROM sync_entities WHERE kind='template' AND local_id=?1",
+            [template_id],
+            |r| r.get(0),
+        )?;
+        let ids = tx
+            .prepare("SELECT id FROM diary_entries WHERE date=?1 ORDER BY sort_order,id")?
+            .query_map([date.to_string()], |r| r.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        anyhow::ensure!(
+            ids.len() == count,
+            "Day changed during automatic application"
+        );
+        let date = date.to_string();
+        for (index, id) in ids.into_iter().enumerate() {
+            let changed = tx.execute(
+                "UPDATE sync_entities SET wire=?1 WHERE kind='entry' AND local_id=?2",
+                params![automatic_entry_key(&template, &date, index), id],
+            )?;
+            anyhow::ensure!(changed == 1, "Missing automatic entry identity");
+        }
         tx.commit()?;
         Ok(Some(count))
     }
@@ -1608,41 +1876,149 @@ impl Database {
 
     /// Rank foods by frequency, breaking ties by the most recent live entry.
     /// Entry ids follow insertion order even when the meal date is backdated.
-    pub fn food_history(&self) -> std::collections::HashMap<i64, (u32, i64)> {
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT food_id, COUNT(*), MAX(id) FROM diary_entries
-                 WHERE deleted_at IS NULL GROUP BY food_id",
-            )
-            .unwrap();
-        stmt.query_map([], |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?))))
-            .unwrap()
-            .filter_map(|r| r.ok())
-            .collect()
+    pub fn food_history(&self) -> Result<std::collections::HashMap<i64, (u32, i64)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT food_id, COUNT(*), MAX(id) FROM diary_entries
+             WHERE deleted_at IS NULL GROUP BY food_id",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?))))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Get the most frequently logged foods, ordered by frequency then recency.
-    pub fn frequent_foods(&self, limit: usize) -> Vec<(i64, String, Option<String>)> {
+    pub fn frequent_foods(&self, limit: usize) -> Result<Vec<(i64, String, Option<String>)>> {
+        // Counting comes first, so each food is looked up once and not once
+        // for every time it was logged.
         let mut stmt = self.conn.prepare(
-            "SELECT de.food_id, f.description, f.brand, COUNT(*) as cnt, MAX(de.created_at) as last_used
-             FROM diary_entries de
-             JOIN foods f ON f.id = de.food_id
-             WHERE de.deleted_at IS NULL AND f.deleted_at IS NULL
-             GROUP BY de.food_id
-             ORDER BY cnt DESC, last_used DESC
+            "SELECT f.id, f.description, f.brand
+             FROM (SELECT food_id, COUNT(*) AS cnt, MAX(created_at) AS last_used
+                   FROM diary_entries WHERE deleted_at IS NULL GROUP BY food_id) logged
+             CROSS JOIN foods f ON f.id = logged.food_id
+             WHERE f.deleted_at IS NULL
+             ORDER BY logged.cnt DESC, logged.last_used DESC
              LIMIT ?1",
-        ).unwrap();
-        stmt.query_map(params![limit as i64], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Option<String>>(2)?,
-            ))
-        })
-        .unwrap()
-        .filter_map(|r| r.ok())
-        .collect()
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Foods from newest log to oldest, each with the exact serving of its
+    /// latest entry. The order matches [`Self::last_serving_for_food`], so a
+    /// repeat and the serving picker always agree on the last portion.
+    ///
+    /// Only ids are sorted, and reading stops once the list is full. Ranking
+    /// whole rows made the list noticeably slow after years of entries.
+    pub fn recent_foods(&self, limit: usize) -> Result<Vec<RecentFood>> {
+        let mut newest = self.conn.prepare(
+            "SELECT id, food_id FROM diary_entries WHERE deleted_at IS NULL
+             ORDER BY created_at DESC, id DESC",
+        )?;
+        let mut entry = self.conn.prepare(&format!(
+            "SELECT de.food_id, f.description, {SERVING_QTY}, {SERVING_UNIT}, de.gram_weight,
+                    (SELECT amount FROM food_nutrients
+                     WHERE food_id = de.food_id AND nutrient_id = ?2) * de.gram_weight / 100.0
+             FROM diary_entries de JOIN foods f ON f.id = de.food_id
+             WHERE de.id = ?1 AND f.deleted_at IS NULL",
+        ))?;
+        let mut seen = std::collections::HashSet::new();
+        let mut foods = Vec::new();
+        let mut rows = newest.query([])?;
+        while foods.len() < limit {
+            let Some(row) = rows.next()? else { break };
+            let (id, food): (i64, i64) = (row.get(0)?, row.get(1)?);
+            if !seen.insert(food) {
+                continue;
+            }
+            let latest = entry.query_row(params![id, ENERGY_KCAL], |row| {
+                Ok(RecentFood {
+                    food_id: row.get(0)?,
+                    name: row.get(1)?,
+                    quantity: row.get(2)?,
+                    unit: row.get(3)?,
+                    grams: row.get(4)?,
+                    calories: row.get(5)?,
+                })
+            });
+            // A deleted food keeps its history but leaves this list.
+            foods.extend(latest.optional()?);
+        }
+        Ok(foods)
+    }
+
+    /// Log calories without choosing a food. The entry is an ordinary serving
+    /// of one reusable custom food that weighs 1 g per kcal, so editing,
+    /// exports and every synced client already understand it. Protein, carbs
+    /// and the other nutrients stay unknown rather than zero.
+    ///
+    /// Returns the entry and whether this call had to create the food.
+    pub fn add_quick_calories(
+        &self,
+        date: NaiveDate,
+        meal: &str,
+        kcal: f64,
+    ) -> Result<(i64, bool)> {
+        let tx = self.write_transaction()?;
+        let saved = self.add_quick_calories_in_transaction(date, meal, kcal)?;
+        tx.commit()?;
+        Ok(saved)
+    }
+
+    /// The desktop dispatcher already holds the writer lock. Keep the
+    /// lookup, any first-time food creation and the entry in that write.
+    pub(crate) fn add_quick_calories_in_transaction(
+        &self,
+        date: NaiveDate,
+        meal: &str,
+        kcal: f64,
+    ) -> Result<(i64, bool)> {
+        debug_assert!(!self.conn.is_autocommit());
+        anyhow::ensure!(
+            (1.0..=MAX_QUICK_KCAL).contains(&kcal),
+            "Enter 1 to {MAX_QUICK_KCAL} kcal"
+        );
+        // Check the meal first so a rejected entry can't leave a new food behind.
+        self.check_entry_meal(meal, || Ok(date))?;
+        let found = self
+            .conn
+            .query_row(
+                "SELECT f.id FROM foods f
+                 WHERE f.description = ?1 AND f.is_custom = 1 AND f.is_recipe = 0
+                   AND f.deleted_at IS NULL
+                   AND EXISTS (SELECT 1 FROM food_portions
+                               WHERE food_id = f.id AND unit = 'kcal' AND gram_weight = 1)
+                   AND EXISTS (SELECT 1 FROM food_nutrients
+                               WHERE food_id = f.id AND nutrient_id = ?2 AND amount = 100)
+                   AND NOT EXISTS (SELECT 1 FROM food_nutrients
+                                   WHERE food_id = f.id AND nutrient_id <> ?2)
+                 ORDER BY f.id DESC LIMIT 1",
+                params![QUICK_CALORIES, ENERGY_KCAL],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let food = match found {
+            Some(id) => id,
+            None => {
+                let energy = [Some(100.0), None, None, None, None, None, None];
+                let id =
+                    self.insert_labelled_rows(QUICK_CALORIES, energy, Some(("kcal", 1.0)), None)?;
+                // Independent first uses should produce one identical food on sync.
+                // If an edited or retired copy owns this key, keep the replacement's
+                // fresh identity. Never rekey a previously logged food.
+                if self.conn.execute(
+                    "UPDATE OR IGNORE sync_entities SET wire=?1 WHERE kind='food' AND local_id=?2",
+                    params![QUICK_CALORIES_KEY, id],
+                )? == 1
+                {
+                    self.conn
+                        .execute("UPDATE foods SET created_at=NULL WHERE id=?1", [id])?;
+                }
+                id
+            }
+        };
+        let entry = self.add_diary_entry(date, meal, food, kcal, Some("kcal"), kcal)?;
+        Ok((entry, found.is_none()))
     }
 
     pub fn conn(&self) -> &Connection {
@@ -1671,16 +2047,6 @@ impl Database {
         self.conn
             .query_row("SELECT total_changes()", [], |r| r.get(0))
             .unwrap_or(0)
-    }
-    pub fn all_food_ids_and_descriptions(&self) -> Result<Vec<(i64, String)>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id, description FROM foods ORDER BY description")?;
-        let rows = stmt
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-            .filter_map(|r| r.ok())
-            .collect();
-        Ok(rows)
     }
 
     /// Get a food by ID with its category name.
@@ -1713,7 +2079,9 @@ impl Database {
             "SELECT MAX(CASE WHEN nutrient_id = ?2 THEN amount END),
                     MAX(CASE WHEN nutrient_id = ?3 THEN amount END),
                     MAX(CASE WHEN nutrient_id = ?4 THEN amount END),
-                    MAX(CASE WHEN nutrient_id = ?5 THEN amount END)
+                    MAX(CASE WHEN nutrient_id = ?5 THEN amount END),
+                    EXISTS(SELECT 1 FROM food_portions
+                           WHERE food_id = ?1 AND unit = 'label serving')
              FROM food_nutrients WHERE food_id = ?1 AND nutrient_id IN (?2, ?3, ?4, ?5)",
         )?;
         Ok(query.query_row(
@@ -1724,6 +2092,7 @@ impl Database {
                     protein: row.get(1)?,
                     carbs: row.get(2)?,
                     fat: row.get(3)?,
+                    per_serving: row.get(4)?,
                 })
             },
         )?)
@@ -1760,18 +2129,15 @@ impl Database {
              WHERE fn.food_id = ?1
              ORDER BY n.display_order, n.name",
         )?;
-        let rows = stmt
-            .query_map(params![food_id], |row| {
-                Ok(NutrientValue {
-                    nutrient_id: row.get(0)?,
-                    nutrient_name: row.get(1)?,
-                    unit: row.get(2)?,
-                    amount: row.get(3)?,
-                })
-            })?
-            .filter_map(|r| r.ok())
-            .collect();
-        Ok(rows)
+        let rows = stmt.query_map(params![food_id], |row| {
+            Ok(NutrientValue {
+                nutrient_id: row.get(0)?,
+                nutrient_name: row.get(1)?,
+                unit: row.get(2)?,
+                amount: row.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Returns the source code (e.g. "branded", "sr_legacy", "fndds")
@@ -1798,17 +2164,20 @@ impl Database {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let mut stmt = self.conn.prepare(
-            "SELECT s.code, n.amount, p.gram_weight, p.description, p.unit
+        let mut stmt = self.conn.prepare(concat!(
+            "SELECT s.code, n.amount, p.gram_weight, ",
+            portion_name!(),
+            ", p.unit, b.gtin
              FROM json_each(?1) hit
              LEFT JOIN foods f ON f.id = hit.value
+             LEFT JOIN food_barcodes b ON b.food_id = hit.value
              LEFT JOIN food_sources s ON s.id = f.source_id
              LEFT JOIN food_portions p ON p.id = (
                  SELECT id FROM food_portions WHERE food_id = hit.value ORDER BY id LIMIT 1
              )
              LEFT JOIN food_nutrients n ON n.food_id = hit.value AND n.nutrient_id = ?2
-             ORDER BY hit.key",
-        )?;
+             ORDER BY hit.key"
+        ))?;
         let rows = stmt.query_map(params![serde_json::to_string(ids)?, ENERGY_KCAL], |row| {
             let source: Option<String> = row.get(0)?;
             let grams: Option<f64> = row.get(2)?;
@@ -1824,7 +2193,9 @@ impl Database {
             });
             Ok(SearchDetails {
                 source,
+                gtin: row.get(5)?,
                 calories_per_100g: row.get(1)?,
+                per_serving: unit.as_deref() == Some(crate::food::LABEL_SERVING),
                 default_portion_g: if named { grams } else { Some(100.0) },
                 default_portion_label: if named { label.or(unit) } else { None },
             })
@@ -1834,27 +2205,37 @@ impl Database {
 
     /// Get available portions for a food.
     pub fn get_food_portions(&self, food_id: i64) -> Result<Vec<FoodPortion>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, food_id, amount, unit, gram_weight, description
-             FROM food_portions WHERE food_id = ?1 ORDER BY id",
-        )?;
-        let rows = stmt
-            .query_map(params![food_id], |row| {
-                Ok(FoodPortion {
-                    id: row.get(0)?,
-                    food_id: row.get(1)?,
-                    amount: row.get(2)?,
-                    unit: row.get(3)?,
-                    gram_weight: row.get(4)?,
-                    description: row.get(5)?,
-                })
-            })?
-            .filter_map(|r| r.ok())
-            .collect();
-        Ok(rows)
+        let mut stmt = self.conn.prepare(concat!(
+            "SELECT id, food_id, amount, unit, gram_weight, ",
+            portion_name!(),
+            " FROM food_portions p WHERE food_id = ?1 ORDER BY id"
+        ))?;
+        let rows = stmt.query_map(params![food_id], |row| {
+            Ok(FoodPortion {
+                id: row.get(0)?,
+                food_id: row.get(1)?,
+                amount: row.get(2)?,
+                unit: row.get(3)?,
+                gram_weight: row.get(4)?,
+                description: row.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     // ── Diary CRUD ───────────────────────────────────────
+
+    // Meal references also create implicit slots. Permit an existing legacy
+    // heading on its date without allowing a new overlong one.
+    fn check_entry_meal(&self, name: &str, date: impl FnOnce() -> Result<NaiveDate>) -> Result<()> {
+        check_name(name)?;
+        if let Err(err) = limit(name, MAX_MEAL_CHARS, "Meal name") {
+            if !self.get_daily_meals(date()?)?.iter().any(|m| m == name) {
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
 
     /// Add a diary entry.
     pub fn add_diary_entry(
@@ -1866,22 +2247,18 @@ impl Database {
         serving_unit: Option<&str>,
         gram_weight: f64,
     ) -> Result<i64> {
+        self.check_entry_meal(meal, || Ok(date))?;
+        check_serving(serving_qty, gram_weight, serving_unit)?;
         let now = Utc::now().to_rfc3339();
         let date_str = date.format("%Y-%m-%d").to_string();
 
-        let sort_order: i32 = self
-            .conn
-            .query_row(
-                "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM diary_entries WHERE date = ?1 AND meal = ?2",
-                params![date_str, meal],
-                |row| row.get(0),
-            )
-            .unwrap_or(0);
-
+        // Allocate the position under the same writer lock as the insert.
+        // A second diary window can be appending to this meal concurrently.
         self.conn.execute(
             "INSERT INTO diary_entries (date, meal, food_id, serving_qty, serving_unit, gram_weight, created_at, sort_order)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![date_str, meal, food_id, serving_qty, serving_unit, gram_weight, now, sort_order],
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, COALESCE(MAX(sort_order), -1) + 1
+             FROM diary_entries WHERE date = ?1 AND meal = ?2",
+            params![date_str, meal, food_id, serving_qty, serving_unit, gram_weight, now],
         )?;
 
         Ok(self.conn.last_insert_rowid())
@@ -1902,11 +2279,13 @@ impl Database {
         let row = self
             .conn
             .query_row(
-                "SELECT serving_qty, serving_unit, gram_weight
-                 FROM diary_entries
-                 WHERE food_id = ?1 AND deleted_at IS NULL
-                 ORDER BY created_at DESC, id DESC
-                 LIMIT 1",
+                &format!(
+                    "SELECT {SERVING_QTY}, {SERVING_UNIT}, gram_weight
+                     FROM diary_entries de
+                     WHERE food_id = ?1 AND deleted_at IS NULL
+                     ORDER BY created_at DESC, id DESC
+                     LIMIT 1"
+                ),
                 params![food_id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
@@ -1916,46 +2295,58 @@ impl Database {
 
     /// Get all diary entries for a date with food info and macros.
     pub fn get_diary_entries(&self, date: NaiveDate) -> Result<Vec<DiaryEntry>> {
-        self.diary_rows("de.date = ?1", date.to_string())
+        self.diary_rows("de.date = ?1", params![date.to_string()])
+    }
+
+    /// The same rows for a range of dates, both included, from one read.
+    pub fn diary_entries_between(&self, from: NaiveDate, to: NaiveDate) -> Result<Vec<DiaryEntry>> {
+        self.diary_rows(
+            "de.date BETWEEN ?1 AND ?2",
+            params![from.to_string(), to.to_string()],
+        )
     }
 
     pub fn diary_entry(&self, id: i64) -> Result<DiaryEntry> {
-        self.diary_rows("de.id = ?1", id)?
+        self.diary_rows("de.id = ?1", params![id])?
             .pop()
             .ok_or_else(|| anyhow::anyhow!("Diary entry #{} not found.", id))
     }
 
     /// All dates in chronological order for a complete export.
     pub fn all_diary_entries(&self) -> Result<Vec<DiaryEntry>> {
-        self.diary_rows("?1", true)
+        self.diary_rows("1", params![])
     }
 
-    // Only internal SQL fragments go here. Bind the lookup value separately
+    // Only internal SQL fragments go here. Bind the lookup values separately
     // so SQLite can use the primary key or the index on date.
+    // Offline devices can append to the same position. Break ties by the
+    // shared identity in every reader and reorder operation, including copies.
     fn diary_rows(
         &self,
         predicate: &'static str,
-        value: impl rusqlite::ToSql,
+        values: &[&dyn rusqlite::ToSql],
     ) -> Result<Vec<DiaryEntry>> {
         let sql = format!(
             "SELECT de.id, de.date, de.meal, de.food_id,
                     COALESCE(f.description, 'Food #' || de.food_id) AS description,
-                    de.serving_qty, de.serving_unit, de.gram_weight, de.sort_order,
-                    (SELECT amount FROM food_nutrients WHERE food_id = de.food_id AND nutrient_id = ?2) as cal,
-                    (SELECT amount FROM food_nutrients WHERE food_id = de.food_id AND nutrient_id = ?3) as prot,
-                    (SELECT amount FROM food_nutrients WHERE food_id = de.food_id AND nutrient_id = ?4) as carb,
-                    (SELECT amount FROM food_nutrients WHERE food_id = de.food_id AND nutrient_id = ?5) as fat
+                    {SERVING_QTY}, {SERVING_UNIT}, de.gram_weight, de.sort_order,
+                    (SELECT amount FROM food_nutrients WHERE food_id = de.food_id AND nutrient_id = {ENERGY_KCAL}) as cal,
+                    (SELECT amount FROM food_nutrients WHERE food_id = de.food_id AND nutrient_id = {PROTEIN}) as prot,
+                    (SELECT amount FROM food_nutrients WHERE food_id = de.food_id AND nutrient_id = {CARBOHYDRATE}) as carb,
+                    (SELECT amount FROM food_nutrients WHERE food_id = de.food_id AND nutrient_id = {TOTAL_FAT}) as fat,
+                    {PER_SERVING}
              FROM diary_entries de
              LEFT JOIN foods f ON f.id = de.food_id
+             LEFT JOIN sync_entities s ON s.kind='entry' AND s.local_id=de.id
              WHERE {predicate} AND de.deleted_at IS NULL
              ORDER BY de.date,
                 COALESCE((SELECT sort_order FROM meals WHERE name = de.meal), 999),
-                de.sort_order, de.id",
+                de.sort_order, s.wire, de.id",
         );
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt
             .query_map(
-                params![value, ENERGY_KCAL, PROTEIN, CARBOHYDRATE, TOTAL_FAT],
+                values,
                 |row| {
                     let gram_weight: f64 = row.get(7)?;
                     let scale = gram_weight / 100.0;
@@ -1979,6 +2370,7 @@ impl Database {
                         serving_qty: row.get(5)?,
                         serving_unit: row.get(6)?,
                         gram_weight,
+                        per_serving: row.get(13)?,
                         calories: cal_per100.map(|amount| amount * scale),
                         protein: prot_per100.map(|amount| amount * scale),
                         carbs: carb_per100.map(|amount| amount * scale),
@@ -2002,30 +2394,47 @@ impl Database {
              WHERE id = ?1 AND date = ?2 AND deleted_at IS NULL"
         };
         let changed = self.conn.execute(sql, params![id, date.to_string()])?;
-        anyhow::ensure!(changed == 1, "Entry changed. Nothing deleted.");
+        anyhow::ensure!(
+            changed == 1,
+            ChangedElsewhere::because("Entry changed. Nothing deleted.")
+        );
         Ok(())
     }
 
-    pub fn delete_diary_entry(&self, entry_id: i64) -> Result<()> {
-        self.conn.execute(
+    /// Whether there was a live entry to delete.
+    pub fn delete_diary_entry(&self, entry_id: i64) -> Result<bool> {
+        let deleted = self.conn.execute(
             "UPDATE diary_entries
              SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-             WHERE id = ?1",
+             WHERE id = ?1 AND deleted_at IS NULL",
             params![entry_id],
         )?;
-        Ok(())
+        Ok(deleted > 0)
     }
 
+    /// Bring deleted entries back. Returns how many were still deleted.
     pub fn restore_diary_entries(&self, entry_ids: &[i64]) -> Result<usize> {
+        let tx = self.write_transaction()?;
         let mut restored = 0;
         for id in entry_ids {
-            restored += self.conn.execute(
+            restored += tx.execute(
                 "UPDATE diary_entries SET deleted_at = NULL
                   WHERE id = ?1 AND deleted_at IS NOT NULL",
                 params![id],
             )?;
         }
+        tx.commit()?;
         Ok(restored)
+    }
+
+    /// Bring a deleted activity back. Returns whether it was still deleted.
+    pub fn restore_activity(&self, id: i64) -> Result<bool> {
+        let restored = self.conn.execute(
+            "UPDATE activity_entries SET deleted_at = NULL
+              WHERE id = ?1 AND deleted_at IS NOT NULL",
+            params![id],
+        )?;
+        Ok(restored > 0)
     }
 
     /// Bring back a day's meal row that a cut soft-deleted, at its old
@@ -2034,15 +2443,15 @@ impl Database {
     pub fn restore_daily_meal(
         &self,
         date: NaiveDate,
-        meal_name: &str,
+        meal: &ClipboardMeal,
         sort_order: i32,
     ) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO daily_meals (date, meal_name, sort_order) VALUES (?1, ?2, ?3)
+            "INSERT INTO daily_meals (date, meal_name, sort_order, meal_time) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(date, meal_name) DO UPDATE
-               SET sort_order = excluded.sort_order, deleted_at = NULL
+               SET sort_order = excluded.sort_order, deleted_at = NULL, meal_time = excluded.meal_time
                WHERE daily_meals.deleted_at IS NOT NULL",
-            params![date.format("%Y-%m-%d").to_string(), meal_name, sort_order],
+            params![date.format("%Y-%m-%d").to_string(), meal.name, sort_order, meal.time],
         )?;
         Ok(())
     }
@@ -2053,9 +2462,9 @@ impl Database {
         &self,
         date: NaiveDate,
         ids: &[i64],
-        meals: &[String],
-    ) -> Result<Vec<(String, i32)>> {
-        let tx = self.conn.unchecked_transaction()?;
+        meals: &[ClipboardMeal],
+    ) -> Result<Vec<PlacedMeal>> {
+        let tx = self.write_transaction()?;
         if !meals.is_empty() {
             self.ensure_daily_meals(date)?;
         }
@@ -2067,16 +2476,16 @@ impl Database {
             let position = tx
                 .query_row(
                     "UPDATE daily_meals SET deleted_at = CURRENT_TIMESTAMP
-                 WHERE date=?1 AND meal_name=?2 AND deleted_at IS NULL
+                 WHERE date=?1 AND meal_name=?2 AND deleted_at IS NULL AND meal_time IS ?3
                    AND NOT EXISTS (SELECT 1 FROM diary_entries
                        WHERE date=?1 AND meal=?2 AND deleted_at IS NULL)
                  RETURNING sort_order",
-                    params![date.to_string(), meal],
+                    params![date.to_string(), meal.name, meal.time],
                     |row| row.get(0),
                 )
                 .map_err(|error| match error {
                     rusqlite::Error::QueryReturnedNoRows => {
-                        anyhow::anyhow!("Meal changed. Retry the cut.")
+                        ChangedElsewhere::because("Meal changed. Retry the cut.")
                     }
                     other => other.into(),
                 })?;
@@ -2090,9 +2499,9 @@ impl Database {
         &self,
         date: NaiveDate,
         ids: &[i64],
-        meals: &[(String, i32)],
+        meals: &[PlacedMeal],
     ) -> Result<()> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.write_transaction()?;
         for (meal, order) in meals {
             self.restore_daily_meal(date, meal, *order)?;
         }
@@ -2101,24 +2510,41 @@ impl Database {
         Ok(())
     }
 
-    pub fn soft_delete_meal(&mut self, date: NaiveDate, meal_name: &str) -> Result<()> {
-        let tx = self.conn.unchecked_transaction()?;
+    /// Delete a meal and every food in it. Compare [`Self::meal_revision`]
+    /// first, so a question never deletes food it didn't show. Returns what
+    /// [`Self::restore_cut`] needs to bring it back.
+    pub fn soft_delete_meal(
+        &self,
+        date: NaiveDate,
+        meal_name: &str,
+    ) -> Result<(Vec<i64>, Vec<PlacedMeal>)> {
+        let tx = self.write_transaction()?;
         self.ensure_daily_meals(date)?;
         let date_str = date.format("%Y-%m-%d").to_string();
-        tx.execute(
-            "UPDATE diary_entries
-                SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-              WHERE date = ?1 AND meal = ?2 AND deleted_at IS NULL",
-            params![date_str, meal_name],
-        )?;
-        tx.execute(
-            "UPDATE daily_meals
-                SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-              WHERE date = ?1 AND meal_name = ?2 AND deleted_at IS NULL",
-            params![date_str, meal_name],
-        )?;
+        let entries = tx
+            .prepare(
+                "UPDATE diary_entries
+                    SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                  WHERE date = ?1 AND meal = ?2 AND deleted_at IS NULL
+                  RETURNING id",
+            )?
+            .query_map(params![date_str, meal_name], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let meals = tx
+            .prepare(
+                "UPDATE daily_meals
+                    SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                  WHERE date = ?1 AND meal_name = ?2 AND deleted_at IS NULL
+                  RETURNING meal_time, sort_order",
+            )?
+            .query_map(params![date_str, meal_name], |row| {
+                let name = meal_name.to_string();
+                let time = row.get(0)?;
+                Ok((ClipboardMeal { name, time }, row.get(1)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
         tx.commit()?;
-        Ok(())
+        Ok((entries, meals))
     }
 
     /// Update serving size of a diary entry.
@@ -2142,7 +2568,7 @@ impl Database {
     }
 
     /// A single statement keeps a meal change and the new amount together.
-    pub(crate) fn set_serving_and_meal(
+    pub fn set_serving_and_meal(
         &self,
         entry_id: i64,
         serving_qty: f64,
@@ -2150,16 +2576,16 @@ impl Database {
         unit: Option<&str>,
         meal: Option<&str>,
     ) -> Result<()> {
-        anyhow::ensure!(
-            serving_qty.is_finite()
-                && serving_qty > 0.0
-                && gram_weight.is_finite()
-                && gram_weight > 0.0,
-            "Serving quantity and weight must be positive finite numbers"
-        );
+        check_serving(serving_qty, gram_weight, unit)?;
+        if let Some(name) = meal {
+            self.check_entry_meal(name, || Ok(self.diary_entry(entry_id)?.date))?;
+        }
+        // Out of its import batch, a corrected row is the user's own.
+        // Replacing or undoing that import leaves it alone. It keeps its
+        // import ID, so importing the same file again recognizes it.
         let changed = self.conn.execute(
             "UPDATE diary_entries SET serving_qty = ?1, gram_weight = ?2, serving_unit = ?3,
-                                      meal = COALESCE(?5, meal)
+                                      meal = COALESCE(?5, meal), import_batch_id = NULL
              WHERE id = ?4 AND deleted_at IS NULL",
             params![serving_qty, gram_weight, unit, entry_id, meal],
         )?;
@@ -2169,21 +2595,23 @@ impl Database {
 
     /// Swap sort_order between two diary entries (for reordering within a meal).
     pub fn swap_diary_sort_order(&self, id_a: i64, id_b: i64) -> Result<()> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.write_transaction()?;
         // Imported, moved and copied rows can share a position. Start with the
         // visible order, then assign unique positions so a swap always sticks.
         let mut ids = tx
             .prepare(
-                "SELECT id FROM diary_entries WHERE deleted_at IS NULL AND (date, meal) =
+                "SELECT id FROM diary_entries d
+             LEFT JOIN sync_entities s ON s.kind='entry' AND s.local_id=d.id
+             WHERE deleted_at IS NULL AND (date, meal) =
              (SELECT date, meal FROM diary_entries WHERE id=?1 AND deleted_at IS NULL)
-             ORDER BY sort_order, id",
+             ORDER BY sort_order, s.wire, id",
             )?
             .query_map([id_a], |r| r.get::<_, i64>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let position = |id| {
             ids.iter()
                 .position(|&item| item == id)
-                .ok_or_else(|| anyhow::anyhow!("Entry is no longer in this meal"))
+                .ok_or_else(|| ChangedElsewhere::because("Entry is no longer in this meal"))
         };
         let (a, b) = (position(id_a)?, position(id_b)?);
         ids.swap(a, b);
@@ -2197,61 +2625,22 @@ impl Database {
         Ok(())
     }
 
-    /// Insert at a visible row index. Save the original index for undo even
-    /// when earlier imports left gaps or ties in the stored sort order.
-    pub(crate) fn position_entry(
-        &self,
-        id: i64,
-        source: &str,
-        destination: &str,
-        index: usize,
-    ) -> Result<usize> {
-        anyhow::ensure!(!destination.trim().is_empty(), "Choose a meal");
-        let tx = self.conn.unchecked_transaction()?;
-        let rows = |meal: &str| -> Result<Vec<i64>> {
-            Ok(tx
-                .prepare(
-                    "SELECT id FROM diary_entries WHERE deleted_at IS NULL
-                 AND date=(SELECT date FROM diary_entries WHERE id=?1) AND meal=?2
-                 ORDER BY sort_order, id",
-                )?
-                .query_map(params![id, meal], |row| row.get(0))?
-                .collect::<rusqlite::Result<_>>()?)
-        };
-        let mut ids = rows(source)?;
-        let old = ids
-            .iter()
-            .position(|&i| i == id)
-            .ok_or_else(|| anyhow::anyhow!("Entry is no longer in this meal"))?;
-        if source == destination {
-            ids.remove(old);
-        } else {
-            ids = rows(destination)?;
-        }
-        ids.insert(index.min(ids.len()), id);
-        for (order, item) in ids.into_iter().enumerate() {
-            tx.execute(
-                "UPDATE diary_entries SET meal=?1, sort_order=?2
-                 WHERE id=?3 AND (meal<>?1 OR sort_order<>?2)",
-                params![destination, order as i64, item],
-            )?;
-        }
-        tx.commit()?;
-        Ok(old)
-    }
-
-    /// Move a diary entry to a different meal.
-    pub fn move_diary_entry(&self, entry_id: i64, new_meal: &str) -> Result<()> {
-        anyhow::ensure!(!new_meal.trim().is_empty(), "Choose a meal");
-        self.conn.execute(
-            "UPDATE diary_entries SET meal = ?1, sort_order =
+    /// Move a diary entry to the end of another meal. False when it is
+    /// already in that meal.
+    pub fn move_diary_entry(&self, entry_id: i64, new_meal: &str) -> Result<bool> {
+        let tx = self.write_transaction()?;
+        let date = self.diary_entry(entry_id)?.date;
+        self.check_entry_meal(new_meal, || Ok(date))?;
+        let moved = tx.execute(
+            "UPDATE diary_entries SET meal = ?1, import_batch_id = NULL, sort_order =
                 (SELECT COALESCE(MAX(sort_order), -1) + 1 FROM diary_entries
                  WHERE date=(SELECT date FROM diary_entries WHERE id=?2)
                    AND meal=?1 AND deleted_at IS NULL)
              WHERE id = ?2 AND meal <> ?1 AND deleted_at IS NULL",
             params![new_meal, entry_id],
         )?;
-        Ok(())
+        tx.commit()?;
+        Ok(moved > 0)
     }
 
     /// Get daily macro totals for a date.
@@ -2344,9 +2733,8 @@ impl Database {
         &self,
         date: NaiveDate,
         nutrient_id: i64,
-    ) -> Vec<(String, f64)> {
-        let date_str = date.format("%Y-%m-%d").to_string();
-        let mut stmt = match self.conn.prepare(
+    ) -> Result<Vec<(String, f64)>> {
+        let mut stmt = self.conn.prepare(
             "SELECT f.description, SUM(fn.amount * de.gram_weight / 100.0) as contrib
              FROM diary_entries de
              JOIN food_nutrients fn ON fn.food_id = de.food_id AND fn.nutrient_id = ?2
@@ -2355,18 +2743,11 @@ impl Database {
              GROUP BY de.food_id
              HAVING contrib > 0
              ORDER BY contrib DESC",
-        ) {
-            Ok(s) => s,
-            Err(_) => return Vec::new(),
-        };
-
-        let rows = stmt.query_map(params![date_str, nutrient_id], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
-        });
-        match rows {
-            Ok(mapped) => mapped.filter_map(|r| r.ok()).collect(),
-            Err(_) => Vec::new(),
-        }
+        )?;
+        let rows = stmt.query_map(params![date.to_string(), nutrient_id], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     fn trend_dates(days: u32) -> Result<(String, String)> {
@@ -2480,7 +2861,40 @@ impl Database {
         nutrients: [Option<f64>; 7],
         serving: Option<(&str, f64)>,
     ) -> Result<i64> {
-        let tx = self.conn.unchecked_transaction()?;
+        self.insert_labelled_food(description, nutrients, serving, None)
+    }
+
+    pub fn insert_labelled_food(
+        &self,
+        description: &str,
+        nutrients: [Option<f64>; 7],
+        serving: Option<(&str, f64)>,
+        barcode: Option<&str>,
+    ) -> Result<i64> {
+        let tx = self.write_transaction()?;
+        let id = self.insert_labelled_rows(description, nutrients, serving, barcode)?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    fn insert_labelled_rows(
+        &self,
+        description: &str,
+        nutrients: [Option<f64>; 7],
+        serving: Option<(&str, f64)>,
+        barcode: Option<&str>,
+    ) -> Result<i64> {
+        debug_assert!(!self.conn.is_autocommit());
+        check_name(description)?;
+        let gtin = barcode
+            .map(|code| crate::barcode::normalize_typed(code).context("Check the barcode digits."))
+            .transpose()?;
+        limit(description, MAX_FOOD_CHARS, "Food name")?;
+        if let Some((label, _)) = serving {
+            limit(label, MAX_SERVING_CHARS, "Serving label")?;
+            anyhow::ensure!(valid_text(label), "Invalid serving label");
+        }
+        let tx = self.conn();
         self.ensure_core_macro_nutrients()?;
         let id = self.next_negative_food_id();
         tx.execute(
@@ -2518,8 +2932,10 @@ impl Database {
              VALUES (?1, ?2, ?3, ?4, ?5)",
             params![id, qty, unit, grams, label],
         )?;
+        if let Some(code) = gtin {
+            crate::barcode::assign(tx, id, &code)?;
+        }
         self.fts_insert(id, description, None)?;
-        tx.commit()?;
         Ok(id)
     }
 
@@ -2534,8 +2950,15 @@ impl Database {
     }
 
     fn retire_food(&self, food_id: i64, recipe: bool) -> Result<bool> {
-        let tx = self.conn.unchecked_transaction()?;
-        let deleted = tx.execute(
+        let tx = self.write_transaction()?;
+        let deleted = self.retire_food_rows(food_id, recipe)?;
+        tx.commit()?;
+        Ok(deleted)
+    }
+
+    // The library can retire an old version in the same transaction as its replacement.
+    pub(crate) fn retire_food_rows(&self, food_id: i64, recipe: bool) -> Result<bool> {
+        let deleted = self.conn.execute(
             "UPDATE foods
              SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
              WHERE id = ?1 AND deleted_at IS NULL AND
@@ -2543,9 +2966,9 @@ impl Database {
             params![food_id, recipe],
         )? != 0;
         if deleted {
-            tx.execute("DELETE FROM foods_fts WHERE rowid = ?1", [food_id])?;
+            self.conn
+                .execute("DELETE FROM foods_fts WHERE rowid = ?1", [food_id])?;
         }
-        tx.commit()?;
         Ok(deleted)
     }
 
@@ -2569,12 +2992,61 @@ impl Database {
         serving_label: Option<&str>,
         serving_grams: Option<f64>,
     ) -> Result<i64> {
+        let tx = self.write_transaction()?;
+        let id = self.insert_recipe_rows(
+            name,
+            ingredients,
+            servings,
+            serving_label,
+            serving_grams,
+            None,
+        )?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    pub(crate) fn finished_weight(&self, id: i64) -> Result<Option<f64>> {
+        let value: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM app_settings WHERE key=?1 AND deleted_at IS NULL",
+                [format!("recipe_yield/{id}")],
+                |row| row.get(0),
+            )
+            .optional()?;
+        value
+            .map(|s| {
+                let grams = s.parse::<f64>()?;
+                anyhow::ensure!(
+                    grams.is_finite() && grams > 0.,
+                    "Invalid finished recipe weight"
+                );
+                Ok(grams)
+            })
+            .transpose()
+    }
+
+    pub(crate) fn insert_recipe_rows(
+        &self,
+        name: &str,
+        ingredients: &[(i64, f64)],
+        servings: f64,
+        serving_label: Option<&str>,
+        serving_grams: Option<f64>,
+        original: Option<i64>,
+    ) -> Result<i64> {
+        check_name(name)?;
+        limit(name, MAX_FOOD_CHARS, "Recipe name")?;
+        if let Some(label) = serving_label {
+            limit(label, MAX_SERVING_CHARS, "Serving label")?;
+            anyhow::ensure!(valid_text(label), "Invalid serving label");
+        }
         anyhow::ensure!(!ingredients.is_empty(), "A recipe needs an ingredient");
         anyhow::ensure!(
             servings.is_finite() && servings > 0.0,
             "Invalid serving count"
         );
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = &self.conn;
         self.ensure_core_macro_nutrients()?;
         let recipe_id = self.next_negative_food_id();
         tx.execute(
@@ -2604,16 +3076,49 @@ impl Database {
             per_serving_grams.is_finite() && per_serving_grams > 0.0,
             "Invalid recipe weight"
         );
-        // Only report a nutrient when all ingredients provide a value.
-        // Weighting a partial sum as a complete serving would understate it.
-        tx.execute(
-            "INSERT INTO food_nutrients (food_id, nutrient_id, amount)
-             SELECT ?1, n.nutrient_id, SUM(n.amount * (i.gram_weight / ?2))
-             FROM recipe_ingredients i JOIN food_nutrients n ON n.food_id = i.food_id
-             WHERE i.recipe_id = ?1
-             GROUP BY n.nutrient_id HAVING COUNT(*) = ?3",
-            params![recipe_id, total_grams, ingredients.len() as i64],
-        )?;
+        let fixed = original.filter(|_| serving_grams.is_some());
+        let finished = fixed
+            .map(|id| self.finished_weight(id))
+            .transpose()?
+            .flatten();
+        if let Some(weight) = finished {
+            self.set_setting(&format!("recipe_yield/{recipe_id}"), &weight.to_string())?;
+        }
+        // A portion or name edit must not recalculate a finished recipe
+        // from raw weights. Older diaries can lack the original yield.
+        let unchanged = if let Some(old) = fixed {
+            tx.query_row(
+                "SELECT COUNT(*) = ?3 AND COUNT(b.food_id) = ?3
+                 FROM recipe_ingredients a LEFT JOIN recipe_ingredients b
+                   ON b.recipe_id=?2 AND b.food_id=a.food_id AND b.gram_weight=a.gram_weight
+                 WHERE a.recipe_id=?1",
+                params![old, recipe_id, ingredients.len() as i64],
+                |row| row.get::<_, bool>(0),
+            )?
+        } else {
+            false
+        };
+        if unchanged {
+            tx.execute(
+                "INSERT INTO food_nutrients (food_id, nutrient_id, amount)
+                 SELECT ?1, nutrient_id, amount FROM food_nutrients WHERE food_id=?2",
+                params![recipe_id, fixed],
+            )?;
+        } else {
+            // A partial sum would understate the amount in a serving.
+            tx.execute(
+                "INSERT INTO food_nutrients (food_id, nutrient_id, amount)
+                 SELECT ?1, n.nutrient_id, SUM(n.amount * (i.gram_weight / ?2))
+                 FROM recipe_ingredients i JOIN food_nutrients n ON n.food_id = i.food_id
+                 WHERE i.recipe_id = ?1
+                 GROUP BY n.nutrient_id HAVING COUNT(*) = ?3",
+                params![
+                    recipe_id,
+                    finished.unwrap_or(total_grams),
+                    ingredients.len() as i64
+                ],
+            )?;
+        }
         let grams = serving_grams.unwrap_or(per_serving_grams);
         let unit = serving_label.unwrap_or("serving");
         let label = serving_label.unwrap_or("1 serving");
@@ -2627,54 +3132,63 @@ impl Database {
             params![recipe_id, unit, grams, label],
         )?;
         self.fts_insert(recipe_id, name, None)?;
-        tx.commit()?;
+        if serving_grams.is_none() {
+            self.set_setting(
+                &format!("recipe_servings/{recipe_id}"),
+                &servings.to_string(),
+            )?;
+        }
         Ok(recipe_id)
     }
 
     // ── Water Tracking ────────────────────────────────────
 
-    /// Record exactly which pours were replaced, including a partial last cup.
+    /// Add or take away water. Two programs changing it at once both count,
+    /// and the total stops at zero. Records exactly which pours were
+    /// replaced, including a partial last cup.
     pub fn change_water(&self, date: NaiveDate, delta: i32) -> Result<WaterChange> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.write_transaction()?;
         let mut change = WaterChange {
             date,
             removed: Vec::new(),
             added: None,
         };
-        let mut remaining = delta;
+        let mut remaining = i64::from(delta);
         while remaining < 0 {
-            let id: i64 = tx.query_row(
-                "SELECT id FROM water_log WHERE date=?1 AND deleted_at IS NULL ORDER BY id DESC LIMIT 1",
-                [date.to_string()], |r| r.get(0),
-            )?;
-            let amount = self
-                .undo_last_water(date)?
-                .ok_or_else(|| anyhow::anyhow!("Water changed"))?;
+            let Some((id, amount)) = self.take_last_water(date)? else {
+                break;
+            };
             change.removed.push(id);
-            remaining += amount;
+            remaining += i64::from(amount);
         }
         if remaining > 0 {
-            change.added = Some(self.log_water(date, remaining)?);
+            change.added = Some(self.log_water(date, i32::try_from(remaining)?)?);
         }
         tx.commit()?;
         Ok(change)
     }
 
     pub fn undo_water_change(&self, change: &WaterChange) -> Result<()> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.write_transaction()?;
         if let Some(id) = change.added {
             let count = tx.execute(
                 "UPDATE water_log SET deleted_at=CURRENT_TIMESTAMP WHERE id=?1 AND date=?2 AND deleted_at IS NULL",
                 params![id, change.date.to_string()],
             )?;
-            anyhow::ensure!(count == 1, "Water entry already changed");
+            anyhow::ensure!(
+                count == 1,
+                ChangedElsewhere::because("Water entry already changed")
+            );
         }
         for id in &change.removed {
             let count = tx.execute(
                 "UPDATE water_log SET deleted_at=NULL WHERE id=?1 AND date=?2 AND deleted_at IS NOT NULL",
                 params![id, change.date.to_string()],
             )?;
-            anyhow::ensure!(count == 1, "Water entry already changed");
+            anyhow::ensure!(
+                count == 1,
+                ChangedElsewhere::because("Water entry already changed")
+            );
         }
         tx.commit()?;
         Ok(())
@@ -2682,6 +3196,7 @@ impl Database {
 
     /// Log water intake (amount in ml).
     pub fn log_water(&self, date: NaiveDate, amount_ml: i32) -> Result<i64> {
+        anyhow::ensure!(amount_ml >= 0, "Invalid water amount");
         let now = Utc::now().to_rfc3339();
         let date_str = date.format("%Y-%m-%d").to_string();
         self.conn.execute(
@@ -2691,42 +3206,42 @@ impl Database {
         Ok(self.conn.last_insert_rowid())
     }
 
-    /// Get total water intake for a date (in ml).
+    /// Get total water intake for a date (in ml). For display only, as a
+    /// failed read shows zero: anything else uses [`Self::water_on`].
     pub fn daily_water(&self, date: NaiveDate) -> i32 {
-        let date_str = date.format("%Y-%m-%d").to_string();
-        self.conn
-            .query_row(
-                "SELECT COALESCE(SUM(amount_ml), 0) FROM water_log
-                 WHERE date = ?1 AND deleted_at IS NULL",
-                params![date_str],
-                |row| row.get(0),
-            )
-            .unwrap_or(0)
+        whole_ml(self.water_on(date).unwrap_or(0))
     }
 
-    /// Remove the last water entry for a date (for undo).
+    /// Total water for a date in ml. Old pours can add up past an i32.
+    pub fn water_on(&self, date: NaiveDate) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "SELECT COALESCE(SUM(amount_ml), 0) FROM water_log
+             WHERE date = ?1 AND deleted_at IS NULL",
+            [date.to_string()],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Remove the last water entry for a date, and return its amount.
     pub fn undo_last_water(&self, date: NaiveDate) -> Result<Option<i32>> {
-        let date_str = date.format("%Y-%m-%d").to_string();
-        let result = self.conn.query_row(
-            "SELECT id, amount_ml FROM water_log
-             WHERE date = ?1 AND deleted_at IS NULL
-             ORDER BY id DESC LIMIT 1",
-            params![date_str],
-            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i32>(1)?)),
-        );
-        match result {
-            Ok((id, amount)) => {
-                self.conn.execute(
-                    "UPDATE water_log
-                     SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-                     WHERE id = ?1",
-                    params![id],
-                )?;
-                Ok(Some(amount))
-            }
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-            Err(e) => Err(e.into()),
-        }
+        Ok(self.take_last_water(date)?.map(|(_, amount)| amount))
+    }
+
+    // One statement, or two programs could both take back the same pour.
+    fn take_last_water(&self, date: NaiveDate) -> Result<Option<(i64, i32)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "UPDATE water_log
+                 SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                 WHERE id = (SELECT id FROM water_log
+                             WHERE date = ?1 AND deleted_at IS NULL
+                             ORDER BY id DESC LIMIT 1)
+                 RETURNING id, amount_ml",
+                [date.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?)
     }
 
     /// Get water entries for the last N days (for trends).
@@ -2737,63 +3252,129 @@ impl Database {
              WHERE date BETWEEN ?1 AND ?2 AND deleted_at IS NULL
              GROUP BY date ORDER BY date",
         )?;
-        let rows = stmt
-            .query_map(params![start, end], |row| {
-                let date_str: String = row.get(0)?;
-                let ml: i32 = row.get(1)?;
-                Ok((
-                    date_str
-                        .parse::<NaiveDate>()
-                        .unwrap_or(Local::now().date_naive()),
-                    ml,
-                ))
-            })?
-            .filter_map(|r| r.ok())
-            .collect();
-        Ok(rows)
+        let rows = stmt.query_map(params![start, end], |row| {
+            Ok((row_date(row, 0)?, whole_ml(row.get(1)?)))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     // ── Weight Tracking ──────────────────────────────────
 
-    /// Log or update weight for a date.
+    /// Log or update weight for a date. Without a note, the one already on
+    /// a live reading stays. An empty one removes it.
     pub fn log_weight(&self, date: NaiveDate, weight: f64, note: Option<&str>) -> Result<()> {
-        let date_str = date.format("%Y-%m-%d").to_string();
+        anyhow::ensure!(weight.is_finite() && weight > 0.0, "Invalid weight");
+        self.save_reading("weight_log", "weight", date, weight, note)
+    }
+
+    // A reading saved over an imported one leaves its batch, as a corrected
+    // serving does.
+    fn save_reading(
+        &self,
+        table: &'static str,
+        column: &'static str,
+        date: NaiveDate,
+        value: f64,
+        note: Option<&str>,
+    ) -> Result<()> {
+        let note = note.map(note_text).transpose()?;
         self.conn.execute(
-            "INSERT OR REPLACE INTO weight_log (date, weight, note) VALUES (?1, ?2, ?3)",
-            params![date_str, weight, note],
+            &format!(
+                "INSERT INTO {table} (date, {column}, note) VALUES (?1, ?2, NULLIF(?3, ''))
+                 ON CONFLICT(date) DO UPDATE SET {column} = excluded.{column},
+                     note = CASE WHEN ?3 IS NULL AND deleted_at IS NULL THEN note
+                                 ELSE excluded.note END,
+                     import_batch_id = NULL, deleted_at = NULL"
+            ),
+            params![date.to_string(), value, note],
         )?;
         Ok(())
     }
 
-    /// Update only the reading, leaving any current note intact.
-    pub(crate) fn set_weight_value(&self, date: NaiveDate, kg: f64) -> Result<()> {
-        // The TUI edits only weight. Keep a CLI note on a live row, without
-        // reviving an old note when logging after a deletion.
-        self.conn.execute(
-            "INSERT INTO weight_log (date, weight) VALUES (?1, ?2)
-             ON CONFLICT(date) DO UPDATE SET weight = excluded.weight,
-                 note = CASE WHEN deleted_at IS NULL THEN note END, deleted_at = NULL",
-            params![date.to_string(), kg],
-        )?;
-        Ok(())
+    // One dated value. No row is None, and a failed read is an error.
+    fn day_value<T: rusqlite::types::FromSql>(
+        &self,
+        table: &'static str,
+        column: &'static str,
+        date: NaiveDate,
+    ) -> Result<Option<T>> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!("SELECT {column} FROM {table} WHERE date = ?1 AND deleted_at IS NULL"),
+                [date.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?)
     }
 
-    /// Soft-delete the weight entry for a date.
-    pub fn delete_weight(&self, date: NaiveDate) -> Result<()> {
-        let date_str = date.format("%Y-%m-%d").to_string();
-        self.conn.execute(
-            "UPDATE weight_log
-             SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-             WHERE date = ?1 AND deleted_at IS NULL",
-            params![date_str],
+    fn delete_day_value(&self, table: &'static str, date: NaiveDate) -> Result<bool> {
+        let deleted = self.conn.execute(
+            &format!(
+                "UPDATE {table} SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                 WHERE date = ?1 AND deleted_at IS NULL"
+            ),
+            [date.to_string()],
         )?;
-        Ok(())
+        Ok(deleted > 0)
+    }
+
+    // The last reading up to a date, or ever, with the local date it was
+    // written. The date alone would say "tomorrow" late in the evening, as
+    // `updated_at` is in UTC.
+    fn last_reading(
+        &self,
+        table: &'static str,
+        column: &'static str,
+        until: Option<NaiveDate>,
+    ) -> Result<Option<(NaiveDate, f64, NaiveDate)>> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT date, {column}, updated_at FROM {table}
+                     WHERE date <= ?1 AND deleted_at IS NULL ORDER BY date DESC LIMIT 1"
+                ),
+                [until.map_or_else(|| "9999-12-31".into(), |date| date.to_string())],
+                |row| {
+                    let date = row_date(row, 0)?;
+                    let written = row
+                        .get::<_, String>(2)?
+                        .parse::<chrono::DateTime<Utc>>()
+                        .map_or(date, |at| at.with_timezone(&Local).date_naive());
+                    Ok((date, row.get(1)?, written))
+                },
+            )
+            .optional()?)
+    }
+
+    fn readings(
+        &self,
+        table: &'static str,
+        column: &'static str,
+        days: u32,
+    ) -> Result<Vec<(NaiveDate, f64)>> {
+        let (start, end) = Self::trend_dates(days)?;
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT date, {column} FROM {table}
+             WHERE date BETWEEN ?1 AND ?2 AND deleted_at IS NULL ORDER BY date"
+        ))?;
+        let rows = stmt.query_map(params![start, end], |row| {
+            Ok((row_date(row, 0)?, row.get(1)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Soft-delete the weight entry for a date. False when there is none.
+    pub fn delete_weight(&self, date: NaiveDate) -> Result<bool> {
+        self.delete_day_value("weight_log", date)
     }
 
     /// Log sleep hours for a date (upserts). Re-logging a previously
     /// soft-deleted row clears `deleted_at`, mirroring the diary
     /// note flow.
     pub fn log_sleep(&self, date: NaiveDate, hours: f64) -> Result<()> {
+        anyhow::ensure!((0.0..=24.0).contains(&hours), "Invalid sleep duration");
         let date_str = date.format("%Y-%m-%d").to_string();
         let now = Utc::now().to_rfc3339();
         self.conn.execute(
@@ -2808,49 +3389,45 @@ impl Database {
     /// Soft-delete the sleep entry for a date. Matches the row-level
     /// soft-delete convention used elsewhere (sets `deleted_at`); a
     /// later log_sleep on the same date un-deletes via the upsert.
-    pub fn delete_sleep(&self, date: NaiveDate) -> Result<()> {
-        let date_str = date.format("%Y-%m-%d").to_string();
-        self.conn.execute(
+    pub fn delete_sleep(&self, date: NaiveDate) -> Result<bool> {
+        let deleted = self.conn.execute(
             "UPDATE sleep_log
              SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
                  updated_at = ?2
              WHERE date = ?1 AND deleted_at IS NULL",
-            params![date_str, Utc::now().to_rfc3339()],
+            params![date.to_string(), Utc::now().to_rfc3339()],
         )?;
-        Ok(())
+        Ok(deleted > 0)
     }
+
+    // The `get_` readers below are for display only: they show a failed read
+    // as nothing. An edit, a total or a command uses the `_on` reader beside
+    // it, or it would treat an unreadable value as an empty one and drop it.
 
     /// Get sleep hours for a specific date, or None if not logged.
     pub fn get_sleep(&self, date: NaiveDate) -> Option<f64> {
-        let date_str = date.format("%Y-%m-%d").to_string();
-        self.conn
-            .query_row(
-                "SELECT hours FROM sleep_log WHERE date = ?1 AND deleted_at IS NULL",
-                params![date_str],
-                |row| row.get(0),
-            )
-            .ok()
+        self.sleep_on(date).ok().flatten()
+    }
+
+    pub fn sleep_on(&self, date: NaiveDate) -> Result<Option<f64>> {
+        self.day_value("sleep_log", "hours", date)
     }
 
     /// Save a daily note (upserts). Pass empty string to delete.
     pub fn save_note(&self, date: NaiveDate, note: &str) -> Result<()> {
-        let date_str = date.format("%Y-%m-%d").to_string();
+        limit(note, MAX_NOTE_CHARS, "Note")?;
+        let note = note_text(note)?;
         if note.trim().is_empty() {
-            self.conn.execute(
-                "UPDATE daily_notes
-                 SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-                 WHERE date = ?1",
-                params![date_str],
-            )?;
+            self.delete_day_value("daily_notes", date)?;
         } else {
-            let now = Utc::now().to_rfc3339();
             // On conflict, clear deleted_at too — writing a new note to
-            // a previously-deleted row un-deletes it.
+            // a previously-deleted row un-deletes it. A rewritten note is no
+            // longer the imported one.
             self.conn.execute(
                 "INSERT INTO daily_notes (date, note, updated_at) VALUES (?1, ?2, ?3)
                  ON CONFLICT(date) DO UPDATE
-                   SET note = ?2, updated_at = ?3, deleted_at = NULL",
-                params![date_str, note, now],
+                   SET note = ?2, updated_at = ?3, deleted_at = NULL, import_batch_id = NULL",
+                params![date.to_string(), note, Utc::now().to_rfc3339()],
             )?;
         }
         Ok(())
@@ -2858,139 +3435,76 @@ impl Database {
 
     /// Get the daily note for a date, or None if none exists.
     pub fn get_note(&self, date: NaiveDate) -> Option<String> {
-        let date_str = date.format("%Y-%m-%d").to_string();
-        self.conn
-            .query_row(
-                "SELECT note FROM daily_notes WHERE date = ?1 AND deleted_at IS NULL",
-                params![date_str],
-                |row| row.get(0),
-            )
-            .ok()
+        self.note_on(date).ok().flatten()
+    }
+
+    pub fn note_on(&self, date: NaiveDate) -> Result<Option<String>> {
+        self.day_value("daily_notes", "note", date)
     }
 
     /// Get weight for a specific date, or None if not logged.
     pub fn get_weight(&self, date: NaiveDate) -> Option<f64> {
-        let date_str = date.format("%Y-%m-%d").to_string();
-        self.conn
-            .query_row(
-                "SELECT weight FROM weight_log WHERE date = ?1 AND deleted_at IS NULL",
-                params![date_str],
-                |row| row.get(0),
-            )
-            .ok()
+        self.weight_on(date).ok().flatten()
+    }
+
+    pub fn weight_on(&self, date: NaiveDate) -> Result<Option<f64>> {
+        self.day_value("weight_log", "weight", date)
     }
 
     /// Get the most recent weight entry (any date), or None if never logged.
     /// Returns (date, weight_kg).
     pub fn latest_weight(&self) -> Option<(NaiveDate, f64)> {
-        self.conn
-            .query_row(
-                "SELECT date, weight FROM weight_log
-                 WHERE deleted_at IS NULL
-                 ORDER BY date DESC LIMIT 1",
-                [],
-                |row| {
-                    let date_str: String = row.get(0)?;
-                    let weight: f64 = row.get(1)?;
-                    Ok((date_str, weight))
-                },
-            )
-            .ok()
-            .and_then(|(ds, w)| ds.parse::<NaiveDate>().ok().map(|d| (d, w)))
+        let last = self.last_reading("weight_log", "weight", None);
+        last.ok().flatten().map(|(date, kg, _)| (date, kg))
     }
 
     /// Get the most recent body-fat entry (any date), or None if never
     /// logged. Returns (date, body_fat_pct).
     pub fn latest_body_fat(&self) -> Option<(NaiveDate, f64)> {
-        self.conn
-            .query_row(
-                "SELECT date, body_fat_pct FROM body_fat_log
-                 WHERE deleted_at IS NULL
-                 ORDER BY date DESC LIMIT 1",
-                [],
-                |row| {
-                    let date_str: String = row.get(0)?;
-                    let pct: f64 = row.get(1)?;
-                    Ok((date_str, pct))
-                },
-            )
-            .ok()
-            .and_then(|(ds, w)| ds.parse::<NaiveDate>().ok().map(|d| (d, w)))
+        let last = self.last_reading("body_fat_log", "body_fat_pct", None);
+        last.ok().flatten().map(|(date, pct, _)| (date, pct))
     }
 
     // ── Body-fat Tracking ────────────────────────────────
 
-    /// Log or update a body-fat percentage for a date.
+    /// Log or update a body-fat percentage for a date. The note follows the
+    /// rules of [`Self::log_weight`].
     pub fn log_body_fat(
         &self,
         date: NaiveDate,
         body_fat_pct: f64,
         note: Option<&str>,
     ) -> Result<()> {
-        let date_str = date.format("%Y-%m-%d").to_string();
-        self.conn.execute(
-            "INSERT OR REPLACE INTO body_fat_log (date, body_fat_pct, note) VALUES (?1, ?2, ?3)",
-            params![date_str, body_fat_pct, note],
-        )?;
-        Ok(())
+        anyhow::ensure!((0.0..=100.0).contains(&body_fat_pct), "Invalid body fat");
+        self.save_reading("body_fat_log", "body_fat_pct", date, body_fat_pct, note)
     }
 
-    /// Soft-delete the body-fat entry for a date.
-    pub fn delete_body_fat(&self, date: NaiveDate) -> Result<()> {
-        let date_str = date.format("%Y-%m-%d").to_string();
-        self.conn.execute(
-            "UPDATE body_fat_log
-             SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-             WHERE date = ?1 AND deleted_at IS NULL",
-            params![date_str],
-        )?;
-        Ok(())
+    /// Soft-delete the body-fat entry for a date. False when there is none.
+    pub fn delete_body_fat(&self, date: NaiveDate) -> Result<bool> {
+        self.delete_day_value("body_fat_log", date)
     }
 
     /// Get the body-fat entry for a specific date, or `None` if absent.
     pub fn get_body_fat(&self, date: NaiveDate) -> Option<f64> {
-        let date_str = date.format("%Y-%m-%d").to_string();
-        self.conn
-            .query_row(
-                "SELECT body_fat_pct FROM body_fat_log WHERE date = ?1 AND deleted_at IS NULL",
-                params![date_str],
-                |row| row.get(0),
-            )
-            .ok()
+        self.body_fat_on(date).ok().flatten()
+    }
+
+    pub fn body_fat_on(&self, date: NaiveDate) -> Result<Option<f64>> {
+        self.day_value("body_fat_log", "body_fat_pct", date)
     }
 
     /// Most recent body-fat entry on or before `date`. Returns
-    /// (entry_date, body_fat_pct, write_date_local). The write date is
-    /// parsed from `updated_at` and converted to local time so the UI
-    /// can honestly tell whether the row was touched "today" in the
-    /// user's own timezone.
+    /// (entry_date, body_fat_pct, write_date_local). The write date lets the
+    /// UI tell whether the row was touched "today" in the user's timezone.
     pub fn latest_body_fat_on_or_before(
         &self,
         date: NaiveDate,
     ) -> Option<(NaiveDate, f64, NaiveDate)> {
-        let date_str = date.format("%Y-%m-%d").to_string();
-        self.conn
-            .query_row(
-                "SELECT date, body_fat_pct, updated_at FROM body_fat_log
-                 WHERE date <= ?1 AND deleted_at IS NULL
-                 ORDER BY date DESC LIMIT 1",
-                params![date_str],
-                |row| {
-                    let date_str: String = row.get(0)?;
-                    let pct: f64 = row.get(1)?;
-                    let updated_at: String = row.get(2)?;
-                    Ok((date_str, pct, updated_at))
-                },
-            )
-            .ok()
-            .and_then(|(ds, pct, ua)| {
-                let entry_date = ds.parse::<NaiveDate>().ok()?;
-                let written_on = ua
-                    .parse::<chrono::DateTime<chrono::Utc>>()
-                    .map(|dt| dt.with_timezone(&chrono::Local).date_naive())
-                    .unwrap_or(entry_date);
-                Some((entry_date, pct, written_on))
-            })
+        self.last_body_fat(date).ok().flatten()
+    }
+
+    pub fn last_body_fat(&self, until: NaiveDate) -> Result<Option<(NaiveDate, f64, NaiveDate)>> {
+        self.last_reading("body_fat_log", "body_fat_pct", Some(until))
     }
 
     /// Get the most recent weight entry on or before `date`. Used by the
@@ -3003,156 +3517,70 @@ impl Database {
         &self,
         date: NaiveDate,
     ) -> Option<(NaiveDate, f64, NaiveDate)> {
-        let date_str = date.format("%Y-%m-%d").to_string();
-        self.conn
-            .query_row(
-                "SELECT date, weight, updated_at FROM weight_log
-                 WHERE date <= ?1 AND deleted_at IS NULL
-                 ORDER BY date DESC LIMIT 1",
-                params![date_str],
-                |row| {
-                    let date_str: String = row.get(0)?;
-                    let weight: f64 = row.get(1)?;
-                    let updated_at: String = row.get(2)?;
-                    Ok((date_str, weight, updated_at))
-                },
-            )
-            .ok()
-            .and_then(|(ds, w, ua)| {
-                let entry_date = ds.parse::<NaiveDate>().ok()?;
-                // `updated_at` is stored as UTC ISO-8601 by the trigger.
-                // Convert to the user's local timezone before taking
-                // `date_naive` — otherwise an entry written late in the
-                // user's day could look like it was written "tomorrow"
-                // because the UTC date has rolled over.
-                let written_on = ua
-                    .parse::<chrono::DateTime<chrono::Utc>>()
-                    .map(|dt| dt.with_timezone(&chrono::Local).date_naive())
-                    .unwrap_or(entry_date);
-                Some((entry_date, w, written_on))
-            })
+        self.last_weight(date).ok().flatten()
+    }
+
+    pub fn last_weight(&self, until: NaiveDate) -> Result<Option<(NaiveDate, f64, NaiveDate)>> {
+        self.last_reading("weight_log", "weight", Some(until))
     }
 
     /// Get dates that have diary entries within a date range.
-    pub fn dates_with_entries(&self, start: NaiveDate, end: NaiveDate) -> Vec<NaiveDate> {
-        let start_str = start.format("%Y-%m-%d").to_string();
-        let end_str = end.format("%Y-%m-%d").to_string();
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT DISTINCT date FROM diary_entries
-             WHERE date >= ?1 AND date <= ?2 AND deleted_at IS NULL
+    pub fn dates_with_entries(&self, start: NaiveDate, end: NaiveDate) -> Result<Vec<NaiveDate>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT date FROM diary_entries
+             WHERE date BETWEEN ?1 AND ?2 AND deleted_at IS NULL
              ORDER BY date",
-            )
-            .unwrap();
-        stmt.query_map(params![start_str, end_str], |row| {
-            let s: String = row.get(0)?;
-            Ok(NaiveDate::parse_from_str(&s, "%Y-%m-%d").unwrap())
-        })
-        .unwrap()
-        .filter_map(|r| r.ok())
-        .collect()
+        )?;
+        let rows = stmt.query_map(params![start.to_string(), end.to_string()], |row| {
+            row_date(row, 0)
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Get weight entries for the last N days.
     pub fn weight_entries(&self, days: u32) -> Result<Vec<(NaiveDate, f64)>> {
-        let (start, end) = Self::trend_dates(days)?;
-
-        let mut stmt = self.conn.prepare(
-            "SELECT date, weight FROM weight_log
-             WHERE date BETWEEN ?1 AND ?2 AND deleted_at IS NULL
-             ORDER BY date",
-        )?;
-
-        let rows = stmt
-            .query_map(params![start, end], |row| {
-                let date_str: String = row.get(0)?;
-                let weight: f64 = row.get(1)?;
-                Ok((
-                    date_str
-                        .parse::<NaiveDate>()
-                        .unwrap_or(Local::now().date_naive()),
-                    weight,
-                ))
-            })?
-            .filter_map(|r| r.ok())
-            .collect();
-
-        Ok(rows)
+        self.readings("weight_log", "weight", days)
     }
 
     /// Get sleep entries (date, hours) for the last N days.
     pub fn sleep_entries(&self, days: u32) -> Result<Vec<(NaiveDate, f64)>> {
-        let (start, end) = Self::trend_dates(days)?;
-
-        let mut stmt = self.conn.prepare(
-            "SELECT date, hours FROM sleep_log
-             WHERE date BETWEEN ?1 AND ?2 AND deleted_at IS NULL
-             ORDER BY date",
-        )?;
-
-        let rows = stmt
-            .query_map(params![start, end], |row| {
-                let date_str: String = row.get(0)?;
-                let hours: f64 = row.get(1)?;
-                Ok((
-                    date_str
-                        .parse::<NaiveDate>()
-                        .unwrap_or(Local::now().date_naive()),
-                    hours,
-                ))
-            })?
-            .filter_map(|r| r.ok())
-            .collect();
-
-        Ok(rows)
+        self.readings("sleep_log", "hours", days)
     }
 
     /// Get body-fat entries (date, body_fat_pct) for the last N days.
     pub fn body_fat_entries(&self, days: u32) -> Result<Vec<(NaiveDate, f64)>> {
-        let cutoff = (Local::now().date_naive() - chrono::Duration::days(days as i64))
-            .format("%Y-%m-%d")
-            .to_string();
-
-        let mut stmt = self.conn.prepare(
-            "SELECT date, body_fat_pct FROM body_fat_log
-             WHERE date >= ?1 AND deleted_at IS NULL
-             ORDER BY date",
-        )?;
-
-        let rows = stmt
-            .query_map(params![cutoff], |row| {
-                let date_str: String = row.get(0)?;
-                let pct: f64 = row.get(1)?;
-                Ok((
-                    date_str
-                        .parse::<NaiveDate>()
-                        .unwrap_or(Local::now().date_naive()),
-                    pct,
-                ))
-            })?
-            .filter_map(|r| r.ok())
-            .collect();
-
-        Ok(rows)
+        self.readings("body_fat_log", "body_fat_pct", days)
     }
 
     // ── App Settings (generic KV) ────────────────────────
 
     /// Read a raw string setting. Returns `None` if the key isn't set.
     pub fn get_setting(&self, key: &str) -> Option<String> {
-        self.conn
+        self.setting(key).ok().flatten()
+    }
+
+    pub fn setting(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
             .query_row(
                 "SELECT value FROM app_settings WHERE key = ?1 AND deleted_at IS NULL",
-                params![key],
-                |row| row.get::<_, String>(0),
+                [key],
+                |row| row.get(0),
             )
-            .ok()
+            .optional()?)
     }
 
     /// Write a raw string setting. Overwrites any existing value.
     /// On conflict, clears deleted_at so soft-deleted rows are resurrected.
     pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        if key == "water_target_ml" {
+            anyhow::ensure!(
+                value
+                    .parse::<u32>()
+                    .is_ok_and(|n| (1..=1_000_000).contains(&n)),
+                "Water target must be between 1 and 1,000,000 ml"
+            );
+        }
         self.conn.execute(
             "INSERT INTO app_settings (key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE
@@ -3162,14 +3590,15 @@ impl Database {
         Ok(())
     }
 
-    pub fn delete_setting(&self, key: &str) -> Result<()> {
-        self.conn.execute(
+    /// Whether the key was set.
+    pub fn delete_setting(&self, key: &str) -> Result<bool> {
+        let deleted = self.conn.execute(
             "UPDATE app_settings
                 SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-              WHERE key = ?1",
+              WHERE key = ?1 AND deleted_at IS NULL",
             params![key],
         )?;
-        Ok(())
+        Ok(deleted > 0)
     }
 
     /// Read a bool setting. Returns `default` if missing or malformed.
@@ -3198,9 +3627,8 @@ impl Database {
             .conn
             .prepare("SELECT key, value FROM app_settings WHERE deleted_at IS NULL ORDER BY key")?;
         let rows = stmt
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-            .filter_map(|r| r.ok())
-            .collect();
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
         Ok(rows)
     }
 
@@ -3227,7 +3655,12 @@ impl Database {
                     protein_pct: row.get::<_, Option<i32>>(6)?.unwrap_or(30),
                     carbs_pct: row.get::<_, Option<i32>>(7)?.unwrap_or(40),
                     fat_pct: row.get::<_, Option<i32>>(8)?.unwrap_or(30),
-                    nutrition_mode: row.get::<_, Option<String>>(9)?.unwrap_or_else(|| "macros".to_string()),
+                    // Older desktop profiles called a percentage split
+                    // "custom". Interpret the alias without mutating the
+                    // original synced value on a read.
+                    nutrition_mode: row.get::<_, Option<String>>(9)?
+                        .filter(|mode| mode != "custom")
+                        .unwrap_or_else(|| "macros".to_string()),
                     additional_activity_kcal: row.get(10)?,
                     weight_goal_kg_per_week: row.get(11)?,
                     tef_enabled: row.get::<_, Option<i64>>(12)?.unwrap_or(0) != 0,
@@ -3243,6 +3676,21 @@ impl Database {
 
     /// Save user profile.
     pub fn save_profile(&self, profile: &UserProfile) -> Result<()> {
+        anyhow::ensure!(
+            profile
+                .calorie_target
+                .is_none_or(|n| (0..=1_000_000).contains(&n)),
+            "Calorie target must be between 0 and 1,000,000 kcal"
+        );
+        // An old value stays as it is while other fields change.
+        let saved = self.get_profile()?;
+        if let Some(age) = profile.age.filter(|_| profile.age != saved.age) {
+            numbers::AGE.check(f64::from(age))?;
+        }
+        let extra = profile.additional_activity_kcal;
+        if let Some(kcal) = extra.filter(|_| extra != saved.additional_activity_kcal) {
+            numbers::EXTRA_ACTIVITY_STORED.check(kcal)?;
+        }
         let now = Utc::now().to_rfc3339();
         self.conn.execute(
             "INSERT OR REPLACE INTO user_profile (id, age, sex, height_cm, weight_kg, activity_level, calorie_target, protein_pct, carbs_pct, fat_pct, nutrition_mode, additional_activity_kcal, weight_goal_kg_per_week, tef_enabled, updated_at)
@@ -3305,11 +3753,8 @@ impl Database {
         let mut stmt = self.conn.prepare(
             "SELECT s.code, s.name, COUNT(f.id) FROM food_sources s LEFT JOIN foods f ON f.source_id = s.id GROUP BY s.id ORDER BY s.code"
         )?;
-        let rows = stmt
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
-            .filter_map(|r| r.ok())
-            .collect();
-        Ok(rows)
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Check if a specific source has been imported.
@@ -3321,179 +3766,6 @@ impl Database {
                 |row| row.get::<_, i64>(0),
             )
             .unwrap_or(0) > 0
-    }
-
-    /// Get all foods with metadata (id, description, brand).
-    pub fn all_foods_with_metadata(&self) -> Result<Vec<(i64, String, Option<String>)>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id, description, brand FROM foods ORDER BY description")?;
-        let rows = stmt
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
-            .filter_map(|r| r.ok())
-            .collect();
-        Ok(rows)
-    }
-
-    pub fn search_foods(&self, query: &str, limit: usize) -> Vec<(i64, String, Option<String>)> {
-        const SEARCH_POOL: i64 = 500;
-        const NAME_POOL: i64 = 20;
-        // Binds: ?3 the first word, ?5 its ies plural or NULL.
-        const SEARCH_ORDER: &str = "
-            CASE WHEN f.id < 0 THEN 0
-                 WHEN s.code = 'sr_legacy' THEN 1
-                 WHEN s.code = 'fndds' THEN 2
-                 WHEN s.code = 'branded' THEN 3
-                 ELSE 4 END,
-            CASE
-              WHEN lower(substr(f.description, 1, instr(f.description || ',', ',') - 1))
-                   IN (?3, ?3 || 's', ?3 || 'es', ?5) THEN 0
-              WHEN lower(f.description) LIKE ?3 || ' %'
-                OR lower(f.description) LIKE ?3 || 's %'
-                OR lower(f.description) LIKE ?3 || 'es %'
-                OR lower(f.description) LIKE ?5 || ' %' THEN 1
-              WHEN lower(f.description) LIKE ?3 || '%' THEN 2
-              ELSE 3
-            END,
-            length(f.description)";
-        let trimmed = query.trim();
-        if trimmed.len() < 2 || limit == 0 {
-            return Vec::new();
-        }
-        let terms: Vec<String> = trimmed
-            .split(|c: char| c.is_whitespace() || matches!(c, '-' | '‐' | '‑' | '–'))
-            .map(|t| {
-                t.chars()
-                    .filter(|c| c.is_alphanumeric() || *c == '\'')
-                    .collect::<String>()
-                    .to_ascii_lowercase()
-            })
-            .filter(|t| t.chars().any(char::is_alphanumeric))
-            .collect();
-        if terms.is_empty() {
-            return Vec::new();
-        }
-        let first_word = terms[0]
-            .split('\'')
-            .find(|s| !s.is_empty())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        let ies_plural = first_word.strip_suffix('y').map(|s| format!("{s}ies"));
-        let row_to_hit = |row: &rusqlite::Row| -> rusqlite::Result<(i64, String, Option<String>)> {
-            let brand: Option<String> = row.get(2)?;
-            Ok((row.get(0)?, row.get(1)?, brand.filter(|b| !b.is_empty())))
-        };
-        // A lone short prefix is faster with LIKE. Multi-word queries
-        // need the index to match words in a different order.
-        if terms.len() > 1 || terms[0].len() >= 3 {
-            // Only the last word is still being typed. Expanding every
-            // word as a prefix made "oat milk" find oatmeal baby cereal.
-            // Bare, FTS5 reads an apostrophe, or an upper-case AND, OR or
-            // NOT, as query syntax; the query failed and fell through to
-            // the LIKE scan below, which matches only from the start.
-            // FTS5 only reads whitespace as AND between plain phrases,
-            // not next to a bracketed group, so the AND is spelled out.
-            let fts_query = terms
-                .iter()
-                .enumerate()
-                .map(|(i, term)| {
-                    let prefix = i + 1 == terms.len();
-                    let mut phrases = Vec::new();
-                    for word in crate::search::word_forms(term) {
-                        if prefix && word == *term {
-                            phrases.push(format!("\"{word}\"*"));
-                        } else if !prefix || !word.starts_with(term) {
-                            phrases.push(format!("\"{word}\""));
-                        }
-                    }
-                    format!("({})", phrases.join(" OR "))
-                })
-                .collect::<Vec<_>>()
-                .join(" AND ");
-            let name_words = crate::search::word_forms(&first_word);
-            let name_query = format!(
-                "{{description}} : ({}) AND {fts_query}",
-                name_words
-                    .iter()
-                    .map(|w| format!("^\"{w}\""))
-                    .collect::<Vec<_>>()
-                    .join(" OR ")
-            );
-            let sql = format!(
-                "WITH low AS MATERIALIZED (
-                   SELECT rowid AS id, rank AS bm25 FROM foods_fts
-                   WHERE foods_fts MATCH ?1 ORDER BY rowid LIMIT ?4
-                 ),
-                 hits AS (
-                   SELECT id, min(bm25) AS bm25 FROM (
-                     SELECT * FROM low
-                     UNION ALL
-                     SELECT * FROM (
-                       SELECT rowid AS id, rank AS bm25 FROM foods_fts
-                       WHERE foods_fts MATCH ?1 AND rowid > (SELECT max(id) FROM low)
-                       ORDER BY rank LIMIT ?4)
-                     UNION ALL
-                     SELECT * FROM (
-                       SELECT rowid AS id, 0 AS bm25 FROM foods_fts
-                       WHERE foods_fts MATCH ?6 AND rowid > (SELECT max(id) FROM low)
-                       ORDER BY rowid LIMIT {NAME_POOL}))
-                   GROUP BY id
-                 )
-                 SELECT f.id, f.description, f.brand
-                 FROM hits
-                 JOIN foods f ON f.id = hits.id
-                 LEFT JOIN food_sources s ON s.id = f.source_id
-                 WHERE f.deleted_at IS NULL
-                 ORDER BY {SEARCH_ORDER}, hits.bm25, f.id
-                 LIMIT ?2"
-            );
-            if let Ok(mut stmt) = self.conn.prepare_cached(&sql) {
-                if let Ok(rows) = stmt.query_map(
-                    params![
-                        fts_query,
-                        SEARCH_POOL * 2 + NAME_POOL,
-                        first_word,
-                        SEARCH_POOL,
-                        ies_plural,
-                        name_query
-                    ],
-                    row_to_hit,
-                ) {
-                    let mut results: Vec<_> = rows.filter_map(|r| r.ok()).collect();
-                    if !results.is_empty() {
-                        crate::search::prioritize_local(&mut results, &terms);
-                        results.truncate(limit);
-                        return results;
-                    }
-                }
-            }
-        }
-        // Fallback for short queries or if FTS fails: LIKE, ranked the
-        // same way over the SEARCH_POOL lowest-id matches (custom, SR
-        // Legacy and FNDDS foods first, as above).
-        let pattern = format!("{}%", trimmed);
-        let sql = format!(
-            "SELECT f.id, f.description, f.brand
-             FROM (SELECT id FROM foods
-                   WHERE description LIKE ?1 AND deleted_at IS NULL
-                   ORDER BY id LIMIT ?4) hits
-             JOIN foods f ON f.id = hits.id
-             LEFT JOIN food_sources s ON s.id = f.source_id
-             ORDER BY {SEARCH_ORDER}, f.id
-             LIMIT ?2"
-        );
-        if let Ok(mut stmt) = self.conn.prepare_cached(&sql) {
-            if let Ok(rows) = stmt.query_map(
-                params![pattern, limit as i64, first_word, SEARCH_POOL, ies_plural],
-                row_to_hit,
-            ) {
-                let results: Vec<_> = rows.filter_map(|r| r.ok()).collect();
-                if !results.is_empty() {
-                    return results;
-                }
-            }
-        }
-        Vec::new()
     }
 
     fn fts_insert(&self, id: i64, description: &str, brand: Option<&str>) -> Result<()> {
@@ -3511,64 +3783,80 @@ impl Database {
 
     // ── Custom Nutrient Targets ──
 
-    /// Get custom target for a nutrient, if set. Returns (rda, ul).
+    /// Get custom target for a nutrient, if set. Returns (rda, ul). For
+    /// display only: an edit of one of the two uses [`Self::custom_target`].
     pub fn get_custom_target(&self, nutrient_id: i64) -> Option<(Option<f64>, Option<f64>)> {
+        self.custom_target(nutrient_id).ok().flatten()
+    }
+
+    #[allow(
+        clippy::type_complexity,
+        reason = "(rda, ul), as in every function here"
+    )]
+    pub fn custom_target(&self, nutrient_id: i64) -> Result<Option<(Option<f64>, Option<f64>)>> {
         if nutrient_id == WATER_METRIC_ID {
-            return self
-                .get_setting("water_target_ml")?
-                .parse::<i32>()
-                .ok()
+            return Ok(self
+                .setting("water_target_ml")?
+                .and_then(|ml| ml.parse::<i32>().ok())
                 .filter(|ml| *ml > 0)
-                .map(|ml| (Some(f64::from(ml)), None));
+                .map(|ml| (Some(f64::from(ml)), None)));
         }
-        self.conn
+        Ok(self
+            .conn
             .query_row(
                 "SELECT rda, ul FROM nutrient_targets
                  WHERE nutrient_id = ?1 AND deleted_at IS NULL",
                 [nutrient_id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
-            .ok()
+            .optional()?)
     }
 
-    /// Set custom target for a nutrient.
+    /// Set custom target for a nutrient. [`Self::save_target`] says why it failed.
     pub fn set_custom_target(&self, nutrient_id: i64, rda: Option<f64>, ul: Option<f64>) -> bool {
+        self.save_target(nutrient_id, rda, ul).is_ok()
+    }
+
+    /// Save a nutrient's daily target and upper limit. Two blanks clear both.
+    pub fn save_target(&self, nutrient_id: i64, rda: Option<f64>, ul: Option<f64>) -> Result<()> {
         if rda.is_none() && ul.is_none() {
-            return self.delete_custom_target(nutrient_id);
+            self.clear_target(nutrient_id)?;
+            return Ok(());
         }
         if nutrient_id == WATER_METRIC_ID {
-            return match (rda, ul) {
-                (Some(ml), None) if ml.fract() == 0.0 && (1.0..=i32::MAX as f64).contains(&ml) => {
-                    self.set_setting("water_target_ml", &ml.to_string()).is_ok()
-                }
-                _ => false,
-            };
+            anyhow::ensure!(ul.is_none(), "Water has no upper limit");
+            let ml = rda.unwrap_or_default();
+            anyhow::ensure!(ml.fract() == 0.0, "Enter a whole number");
+            return self.set_setting("water_target_ml", &ml.to_string());
         }
         // On conflict, clear deleted_at so a previously-deleted target
         // can be re-set without resurrecting the tombstone.
-        self.conn
-            .execute(
-                "INSERT INTO nutrient_targets (nutrient_id, rda, ul) VALUES (?1, ?2, ?3)
+        self.conn.execute(
+            "INSERT INTO nutrient_targets (nutrient_id, rda, ul) VALUES (?1, ?2, ?3)
              ON CONFLICT(nutrient_id) DO UPDATE
                SET rda = ?2, ul = ?3, deleted_at = NULL",
-                rusqlite::params![nutrient_id, rda, ul],
-            )
-            .is_ok()
+            rusqlite::params![nutrient_id, rda, ul],
+        )?;
+        Ok(())
     }
 
     /// Remove custom target for a nutrient (revert to default).
     pub fn delete_custom_target(&self, nutrient_id: i64) -> bool {
+        self.clear_target(nutrient_id).is_ok()
+    }
+
+    /// The same, returning whether one was set.
+    pub fn clear_target(&self, nutrient_id: i64) -> Result<bool> {
         if nutrient_id == WATER_METRIC_ID {
-            return self.delete_setting("water_target_ml").is_ok();
+            return self.delete_setting("water_target_ml");
         }
-        self.conn
-            .execute(
-                "UPDATE nutrient_targets
+        let cleared = self.conn.execute(
+            "UPDATE nutrient_targets
              SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-             WHERE nutrient_id = ?1",
-                [nutrient_id],
-            )
-            .is_ok()
+             WHERE nutrient_id = ?1 AND deleted_at IS NULL",
+            [nutrient_id],
+        )?;
+        Ok(cleared > 0)
     }
 
     /// List every live custom target as (nutrient_id, rda, ul).
@@ -3584,7 +3872,7 @@ impl Database {
         let mut rows = Vec::new();
         // Water is stored in app_settings. Ignore legacy nutrient_targets
         // rows so a reset can never bring the old value back.
-        if let Some((rda, ul)) = self.get_custom_target(WATER_METRIC_ID) {
+        if let Some((rda, ul)) = self.custom_target(WATER_METRIC_ID)? {
             rows.push((WATER_METRIC_ID, rda, ul));
         }
         for row in stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))? {
@@ -3602,7 +3890,7 @@ impl Database {
     }
 
     fn reset_targets(&self) -> Result<()> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.write_transaction()?;
         self.delete_setting("water_target_ml")?;
         tx.execute(
             "UPDATE nutrient_targets
@@ -3636,26 +3924,22 @@ impl Database {
         activity_catalog_id: Option<i64>,
         duration_minutes: Option<i64>,
     ) -> Result<i64> {
-        let next_sort: i32 = self
-            .conn
-            .query_row(
-                "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM activity_entries WHERE date = ?1",
-                params![date.to_string()],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
+        limit(name, MAX_ACTIVITY_CHARS, "Activity name")?;
+        check_name(name)?;
+        numbers::ACTIVITY_KCAL.check(f64::from(kcal))?;
+        anyhow::ensure!(duration_minutes.is_none_or(|n| n >= 0), "Invalid duration");
         let now = Utc::now().to_rfc3339();
         self.conn.execute(
             "INSERT INTO activity_entries
                 (date, name, kcal, included, sort_order, created_at,
                  activity_catalog_id, duration_minutes)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+             SELECT ?1, ?2, ?3, ?4, COALESCE(MAX(sort_order), -1) + 1, ?5, ?6, ?7
+             FROM activity_entries WHERE date = ?1",
             params![
                 date.to_string(),
                 name,
                 kcal,
                 if included { 1 } else { 0 },
-                next_sort,
                 now,
                 activity_catalog_id,
                 duration_minutes,
@@ -3664,83 +3948,107 @@ impl Database {
         Ok(self.conn.last_insert_rowid())
     }
 
-    pub fn delete_activity(&self, id: i64) -> Result<()> {
-        self.conn.execute(
+    /// Whether there was a live activity to delete.
+    pub fn delete_activity(&self, id: i64) -> Result<bool> {
+        let deleted = self.conn.execute(
             "UPDATE activity_entries
              SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-             WHERE id = ?1",
+             WHERE id = ?1 AND deleted_at IS NULL",
             params![id],
         )?;
-        Ok(())
+        Ok(deleted > 0)
     }
 
-    /// Update name/kcal/included for an existing activity.
+    /// Update name/kcal/included for an existing activity. Fails when it has
+    /// been deleted.
     pub fn update_activity(&self, id: i64, name: &str, kcal: i32, included: bool) -> Result<()> {
-        self.conn.execute(
+        limit(name, MAX_ACTIVITY_CHARS, "Activity name")?;
+        check_name(name)?;
+        numbers::ACTIVITY_KCAL.check(f64::from(kcal))?;
+        let updated = self.conn.execute(
             "UPDATE activity_entries
-             SET name = ?1, kcal = ?2, included = ?3
-             WHERE id = ?4",
+             SET name = ?1, kcal = ?2, included = ?3, import_batch_id = NULL
+             WHERE id = ?4 AND deleted_at IS NULL",
             params![name, kcal, if included { 1 } else { 0 }, id],
         )?;
+        anyhow::ensure!(updated == 1, "Activity no longer available");
         Ok(())
     }
 
     pub fn set_activity_included(&self, id: i64, included: bool) -> Result<()> {
-        self.conn.execute(
-            "UPDATE activity_entries SET included = ?1 WHERE id = ?2",
+        let updated = self.conn.execute(
+            "UPDATE activity_entries SET included = ?1, import_batch_id = NULL
+             WHERE id = ?2 AND deleted_at IS NULL",
             params![if included { 1 } else { 0 }, id],
         )?;
+        anyhow::ensure!(updated == 1, "Activity no longer available");
         Ok(())
     }
 
-    /// All activity entries for a date, ordered by sort_order.
+    /// All activity entries for a date, ordered by sort_order. For display
+    /// only: [`Self::activities_on`] reports a failed read.
     pub fn daily_activities(&self, date: NaiveDate) -> Vec<ActivityEntry> {
-        let mut stmt = match self.conn.prepare(
-            "SELECT id, date, name, kcal, included, sort_order,
-                    activity_catalog_id, duration_minutes
-             FROM activity_entries
-             WHERE date = ?1 AND deleted_at IS NULL
-             ORDER BY sort_order, id",
-        ) {
-            Ok(s) => s,
-            Err(_) => return Vec::new(),
-        };
-        stmt.query_map(params![date.to_string()], |row| {
-            let date_str: String = row.get(1)?;
-            let date = NaiveDate::parse_from_str(&date_str, "%Y-%m-%d")
-                .map_err(|_| rusqlite::Error::InvalidQuery)?;
-            let included_int: i64 = row.get(4)?;
-            Ok(ActivityEntry {
-                id: row.get(0)?,
-                date,
-                name: row.get(2)?,
-                kcal: row.get(3)?,
-                included: included_int != 0,
-                sort_order: row.get(5)?,
-                activity_catalog_id: row.get(6).ok(),
-                duration_minutes: row.get(7).ok(),
-            })
-        })
-        .map(|iter| iter.filter_map(|r| r.ok()).collect())
-        .unwrap_or_default()
+        self.activities_on(date).unwrap_or_default()
     }
 
-    /// Sum of `kcal` for the day's *included* activity entries.
+    pub fn activities_on(&self, date: NaiveDate) -> Result<Vec<ActivityEntry>> {
+        self.activity_rows("a.date = ?1", &date.to_string())
+    }
+
+    /// One live activity, or None once it is deleted. Compare it with the
+    /// one shown before saving over it.
+    pub fn activity(&self, id: i64) -> Result<Option<ActivityEntry>> {
+        Ok(self.activity_rows("a.id = ?1", &id)?.pop())
+    }
+
+    fn activity_rows(
+        &self,
+        predicate: &'static str,
+        value: &dyn rusqlite::ToSql,
+    ) -> Result<Vec<ActivityEntry>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT id, date, name, kcal, included, sort_order,
+                    activity_catalog_id, duration_minutes
+             FROM activity_entries a
+             LEFT JOIN sync_entities s ON s.kind='activity' AND s.local_id=a.id
+             WHERE {predicate} AND deleted_at IS NULL
+             ORDER BY sort_order, s.wire, id"
+        ))?;
+        let rows = stmt.query_map([value], |row| {
+            Ok(ActivityEntry {
+                id: row.get(0)?,
+                date: row_date(row, 1)?,
+                name: row.get(2)?,
+                kcal: row.get(3)?,
+                included: row.get::<_, i64>(4)? != 0,
+                sort_order: row.get(5)?,
+                activity_catalog_id: row.get(6)?,
+                duration_minutes: row.get(7)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Sum of `kcal` for the day's *included* activity entries. For display
+    /// only: [`Self::included_kcal_on`] reports a failed read.
     pub fn daily_included_activity_kcal(&self, date: NaiveDate) -> i64 {
-        self.conn
-            .query_row(
-                "SELECT COALESCE(SUM(kcal), 0) FROM activity_entries
-                 WHERE date = ?1 AND included = 1 AND deleted_at IS NULL",
-                params![date.to_string()],
-                |r| r.get(0),
-            )
-            .unwrap_or(0)
+        self.included_kcal_on(date).unwrap_or(0)
+    }
+
+    pub fn included_kcal_on(&self, date: NaiveDate) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "SELECT COALESCE(SUM(kcal), 0) FROM activity_entries
+             WHERE date = ?1 AND included = 1 AND deleted_at IS NULL",
+            [date.to_string()],
+            |row| row.get(0),
+        )?)
     }
 }
 
 /// A saved day shape the user can stamp onto any date.
 #[derive(Debug, Clone)]
 pub struct DayTemplate {
+    pub kind: String,
     pub id: i64,
     pub name: String,
     /// Applied automatically to days that have never been templated.
@@ -3751,7 +4059,7 @@ pub struct DayTemplate {
 }
 
 /// A single logged activity (e.g., "Running 30 min — 300 kcal").
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ActivityEntry {
     pub id: i64,
     pub date: NaiveDate,
@@ -3762,13 +4070,12 @@ pub struct ActivityEntry {
     /// Set when the entry was created from the activity catalog.
     /// `None` for custom (name + kcal) entries.
     pub activity_catalog_id: Option<i64>,
-    /// Minutes the user spent on the activity. Only set when
-    /// [`activity_catalog_id`] is set; the [`kcal`] value was
-    /// computed from it.
+    /// Minutes from the activity calculator or from an imported exercise.
+    /// Imported activities keep their recorded calories.
     pub duration_minutes: Option<i64>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct UserProfile {
     pub age: Option<u32>,
     pub sex: Option<String>,
@@ -3812,6 +4119,11 @@ impl Default for UserProfile {
 }
 
 #[cfg(test)]
+pub(crate) mod file_tests;
+#[cfg(test)]
+mod shared_write_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -3848,6 +4160,164 @@ mod tests {
     }
 
     #[test]
+    fn meal_time_upgrade_preserves_existing_slots_and_is_idempotent() -> Result<()> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(
+            "CREATE TABLE daily_meals (
+                date TEXT NOT NULL, meal_name TEXT NOT NULL, sort_order INTEGER NOT NULL,
+                updated_at TEXT, deleted_at TEXT, PRIMARY KEY(date, meal_name)
+            );",
+        )?;
+        Database::create_schema(&conn)?;
+        conn.execute_batch(
+            "INSERT INTO schema_version(version) VALUES (1);
+             INSERT INTO daily_meals(date,meal_name,sort_order)
+             VALUES ('2040-03-07','Brunch',7);",
+        )?;
+        Database::initialize_with_consent(&conn, true)?;
+        let version: u32 =
+            conn.query_row("SELECT version FROM schema_version", [], |r| r.get(0))?;
+        assert_eq!(version, 2);
+        let unset = conn.execute(
+            "UPDATE daily_meals SET meal_time='09:10'
+             WHERE meal_name='Brunch' AND sort_order=7 AND meal_time IS NULL",
+            [],
+        )?;
+        assert_eq!(unset, 1);
+        Database::initialize_with_consent(&conn, false)?;
+        let time: String = conn.query_row("SELECT meal_time FROM daily_meals", [], |r| r.get(0))?;
+        assert_eq!(time, "09:10");
+        Ok(())
+    }
+
+    #[test]
+    fn meal_time_copy_fills_only_missing_times_and_backup_keeps_them() -> Result<()> {
+        let db = test_db();
+        let day = NaiveDate::from_ymd_opt(2043, 1, 7).unwrap();
+        let blank = day.succ_opt().unwrap();
+        let filled = blank.succ_opt().unwrap();
+        let set = |date: NaiveDate, time: &str| {
+            crate::desktop::dispatch(
+                &db,
+                "setDailyMealTime",
+                serde_json::json!([date, "Breakfast", time]),
+            )
+        };
+        db.add_diary_entry(day, "Breakfast", 999, 1.0, None, 50.0)?;
+        set(day, "07:30")?;
+        set(filled, "08:30")?;
+        db.copy_day_report(day, blank)?;
+        db.copy_day_report(day, filled)?;
+        let temp = TempDataDir::new();
+        let path = temp.path().join("copy");
+        db.backup(&path)?;
+        let restored = Database::open(Some(&path))?;
+        for (date, time) in [(blank, "07:30"), (filled, "08:30")] {
+            let layout = restored.daily_meal_layout(date)?;
+            assert_eq!(layout.times["Breakfast"], time);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn first_schema_upgrade_preserves_a_readable_v1_diary_once() -> Result<()> {
+        let tmp = TempDataDir::new();
+        let path = tmp.path().to_path_buf();
+        let old = Database::open(Some(&path))?;
+        let day = NaiveDate::from_ymd_opt(2041, 1, 1).unwrap();
+        old.save_note(day, "before migration")?;
+        old.conn.execute_batch(
+            "ALTER TABLE daily_meals DROP COLUMN meal_time;
+             UPDATE schema_version SET version=1 WHERE version=2;",
+        )?;
+        assert!(Database::needs_upgrade(&path)?);
+        assert!(Database::open(Some(&path)).is_err());
+        assert!(Database::needs_upgrade(&path)?);
+        for _ in 0..2 {
+            Database::upgrade_diary(&path)?;
+            assert!(!Database::needs_upgrade(&path)?);
+            let upgraded = Database::open(Some(&path))?;
+            assert!(Database::column_exists(
+                &upgraded.conn,
+                "daily_meals",
+                "meal_time"
+            ));
+            upgraded.save_note(day, "after migration")?;
+        }
+        let copies: Vec<_> = std::fs::read_dir(&path)?
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("before-v2-"))
+            .collect();
+        assert_eq!(copies.len(), 1);
+        let reader = Connection::open_with_flags(
+            copies[0].path().join(DIARY_FILENAME),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        assert!(!Database::column_exists(
+            &reader,
+            "daily_meals",
+            "meal_time"
+        ));
+        let version: i64 =
+            reader.query_row("SELECT version FROM schema_version", [], |r| r.get(0))?;
+        assert_eq!(version, 1);
+        let restored = Database { conn: reader };
+        assert_eq!(restored.get_note(day).as_deref(), Some("before migration"));
+        Ok(())
+    }
+
+    #[test]
+    fn copies_of_an_old_diary_agree_on_its_rows_when_each_is_upgraded() -> Result<()> {
+        let tmp = TempDataDir::new();
+        let day = NaiveDate::from_ymd_opt(2041, 1, 1).unwrap();
+        let first = tmp.path().join("first");
+        let old = Database::open(Some(&first))?;
+        let own = old.create_custom_food("Granola", 450.0, 10.0, 60.0, 18.0)?;
+        old.add_diary_entry(day, "Breakfast", own, 1.0, None, 60.0)?;
+        old.add_diary_entry(day, "Breakfast", own, 1.0, None, 60.0)?;
+        old.add_activity(day, "Rowing", 210, true)?;
+        old.save_day_as_template(day, "Weekday")?;
+        // As 0.6.1 leaves it: nothing knows about identities yet.
+        old.conn.execute_batch(
+            "DROP TABLE sync_entities;
+             DROP TRIGGER diary_entries_sync_identity;
+             DROP TRIGGER activity_entries_sync_identity;
+             DROP TRIGGER day_templates_sync_identity;
+             DROP TRIGGER foods_sync_identity;
+             ALTER TABLE daily_meals DROP COLUMN meal_time;
+             UPDATE schema_version SET version=1;",
+        )?;
+        drop(old);
+        let second = tmp.path().join("second");
+        std::fs::create_dir(&second)?;
+        std::fs::copy(first.join(DIARY_FILENAME), second.join(DIARY_FILENAME))?;
+        let rows =
+            |dir: &std::path::PathBuf, grams: f64| -> Result<BTreeMap<(String, i64), String>> {
+                // Each copy goes on by itself before its upgrade.
+                Connection::open(dir.join(DIARY_FILENAME))?.execute(
+                "INSERT INTO diary_entries(date,meal,food_id,serving_qty,gram_weight,created_at)
+                 VALUES ('2041-01-02','Lunch',?1,1,?2,?3)",
+                params![own, grams, Utc::now().to_rfc3339()],
+            )?;
+                Database::upgrade_diary(dir)?;
+                let db = Database::open(Some(dir))?;
+                let mut all = db
+                    .conn
+                    .prepare("SELECT kind,local_id,wire FROM sync_entities")?;
+                let all = all.query_map([], |r| Ok(((r.get(0)?, r.get(1)?), r.get(2)?)))?;
+                Ok(all.collect::<rusqlite::Result<_>>()?)
+            };
+        let (mut one, mut two) = (rows(&first, 70.0)?, rows(&second, 80.0)?);
+        let later = ("entry".to_string(), 3);
+        assert_ne!(one.remove(&later).unwrap(), two.remove(&later).unwrap());
+        assert_eq!(one, two);
+        assert_eq!(one.len(), 5, "{one:?}");
+        let different: std::collections::BTreeSet<_> = one.values().collect();
+        assert_eq!(different.len(), 5);
+        Ok(())
+    }
+
+    #[test]
     fn unknown_diary_version_is_left_intact() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
@@ -3855,7 +4325,7 @@ mod tests {
                             INSERT INTO schema_version VALUES (999);",
         )
         .unwrap();
-        assert!(Database::initialize(&conn).is_err());
+        assert!(Database::initialize_with_consent(&conn, false).is_err());
         let version: i32 = conn
             .query_row("SELECT version FROM schema_version", [], |r| r.get(0))
             .unwrap();
@@ -4126,6 +4596,50 @@ mod tests {
     }
 
     #[test]
+    fn meal_and_ambiguous_legacy_templates_cannot_replace_a_day() -> Result<()> {
+        let db = test_db();
+        let day = Local::now().date_naive();
+        seed_template_day(&db, day);
+        let meal = db.save_template(day, "Meal", Some("Dinner"))?;
+        assert!(db.apply_day_template(meal, day, true).is_err());
+        db.conn.execute(
+            "UPDATE app_settings SET deleted_at = CURRENT_TIMESTAMP WHERE key=?1",
+            [format!("template_kind/{meal}")],
+        )?;
+        assert!(db.apply_day_template(meal, day, true).is_err());
+        assert_eq!(db.get_diary_entries(day)?.len(), 3);
+        assert_eq!(db.apply_day_template(meal, day, false)?, 1);
+        assert_eq!(db.get_diary_entries(day)?.len(), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn implicit_meal_slots_enforce_limits_but_allow_existing_long_names() -> Result<()> {
+        let db = test_db();
+        let day = Local::now().date_naive();
+        let food = seed_test_food(&db);
+        let name = "🍇".repeat(MAX_MEAL_CHARS);
+        let long = format!("{name}a");
+        let add = |m: &str| db.add_diary_entry(day, m, food, 1.0, None, 100.0);
+        let id = add(&name)?;
+        assert!(add(&long).is_err());
+        assert!(db.move_diary_entry(id, &long).is_err());
+        assert!(db
+            .set_serving_and_meal(id, 2.0, 200.0, None, Some(&long))
+            .is_err());
+        assert_eq!(db.diary_entry(id)?.meal, name);
+        db.conn.execute(
+            "INSERT INTO daily_meals(date, meal_name, sort_order) VALUES (?1, ?2, 0)",
+            params![day.to_string(), long],
+        )?;
+        add(&long)?;
+        db.move_diary_entry(id, &long)?;
+        db.set_serving_and_meal(id, 2.0, 200.0, None, Some(&long))?;
+        assert_eq!(db.diary_entry(id)?.meal, long);
+        Ok(())
+    }
+
+    #[test]
     fn apply_day_template_reproduces_meals_units_and_order() {
         let db = test_db();
         let source = NaiveDate::from_ymd_opt(2026, 9, 1).unwrap();
@@ -4373,13 +4887,8 @@ mod tests {
         assert!(db.add_meal("Pre-workout").unwrap());
         assert_eq!(db.get_meals().unwrap().len(), 5);
 
-        // Rename meal
-        assert!(db.rename_meal("Snacks", "Evening Snacks").unwrap());
-        let entries = db.get_diary_entries(today).unwrap();
-        assert_eq!(entries[0].meal, "Evening Snacks");
-
         // Can't remove meal with entries
-        assert!(!db.remove_meal("Evening Snacks").unwrap());
+        assert!(!db.remove_meal("Snacks").unwrap());
         // Can remove empty meal
         assert!(db.remove_meal("Pre-workout").unwrap());
     }
@@ -4489,7 +4998,7 @@ mod tests {
             )
             .unwrap();
         for _ in 0..2 {
-            Database::initialize(&db.conn).unwrap();
+            Database::initialize_with_consent(&db.conn, false).unwrap();
             let values = |id| {
                 db.get_food_nutrients(id)
                     .unwrap()
@@ -4671,21 +5180,6 @@ mod tests {
     }
 
     #[test]
-    fn test_meal_reorder() {
-        let db = test_db();
-
-        let meals = db.get_meals().unwrap();
-        assert_eq!(meals, vec!["Breakfast", "Lunch", "Dinner", "Snacks"]);
-
-        // Move Dinner before Breakfast
-        db.reorder_meal_before("Dinner", "Breakfast").unwrap();
-
-        let meals = db.get_meals().unwrap();
-        assert_eq!(meals[0], "Dinner");
-        assert_eq!(meals[1], "Breakfast");
-    }
-
-    #[test]
     fn test_meal_add_duplicate() {
         let db = test_db();
 
@@ -4695,41 +5189,20 @@ mod tests {
     }
 
     #[test]
-    fn test_meal_rename_updates_entries() {
-        let db = test_db();
-        let food_id = seed_test_food(&db);
-        let today = Local::now().date_naive();
-
-        db.add_diary_entry(today, "Lunch", food_id, 1.0, None, 100.0)
-            .unwrap();
-
-        db.rename_meal("Lunch", "Midday Meal").unwrap();
-
-        let entries = db.get_diary_entries(today).unwrap();
-        assert_eq!(entries[0].meal, "Midday Meal");
-
-        let meals = db.get_meals().unwrap();
-        assert!(meals.contains(&"Midday Meal".to_string()));
-        assert!(!meals.contains(&"Lunch".to_string()));
-    }
-
-    #[test]
     fn test_rename_daily_meal_tombstones_old_and_creates_new() {
         let db = test_db();
         let today = Local::now().date_naive();
         let date_str = today.format("%Y-%m-%d").to_string();
-        db.add_daily_meal(today, "breakfast").unwrap();
+        assert!(db.add_daily_meal(today, "tea").unwrap());
 
-        let renamed = db
-            .rename_daily_meal(today, "breakfast", "breakfast (11:30am)")
-            .unwrap();
+        let renamed = db.rename_daily_meal(today, "tea", "tea (4pm)").unwrap();
         assert!(renamed);
 
         let old_deleted_at: Option<String> = db
             .conn
             .query_row(
                 "SELECT deleted_at FROM daily_meals WHERE date = ?1 AND meal_name = ?2",
-                params![date_str, "breakfast"],
+                params![date_str, "tea"],
                 |row| row.get(0),
             )
             .unwrap();
@@ -4739,7 +5212,7 @@ mod tests {
             .conn
             .query_row(
                 "SELECT deleted_at FROM daily_meals WHERE date = ?1 AND meal_name = ?2",
-                params![date_str, "breakfast (11:30am)"],
+                params![date_str, "tea (4pm)"],
                 |row| row.get(0),
             )
             .unwrap();
@@ -4769,19 +5242,19 @@ mod tests {
         let db = test_db();
         let today = Local::now().date_naive();
         let date_str = today.format("%Y-%m-%d").to_string();
-        db.add_daily_meal(today, "breakfast").unwrap();
-        db.add_daily_meal(today, "lunch").unwrap();
-        db.add_daily_meal(today, "dinner").unwrap();
+        for name in ["brunch", "tea", "supper"] {
+            assert!(db.add_daily_meal(today, name).unwrap());
+        }
         let pre: i32 = db
             .conn
             .query_row(
                 "SELECT sort_order FROM daily_meals WHERE date = ?1 AND meal_name = ?2",
-                params![date_str, "lunch"],
+                params![date_str, "tea"],
                 |row| row.get(0),
             )
             .unwrap();
 
-        db.rename_daily_meal(today, "lunch", "midday").unwrap();
+        db.rename_daily_meal(today, "tea", "midday").unwrap();
         let post: i32 = db
             .conn
             .query_row(
@@ -4799,26 +5272,22 @@ mod tests {
         let db = test_db();
         let food_id = seed_test_food(&db);
         let today = Local::now().date_naive();
-        db.add_daily_meal(today, "breakfast").unwrap();
-        db.add_diary_entry(today, "breakfast", food_id, 1.0, None, 100.0)
+        assert!(db.add_daily_meal(today, "tea").unwrap());
+        db.add_diary_entry(today, "tea", food_id, 1.0, None, 100.0)
             .unwrap();
 
-        db.rename_daily_meal(today, "breakfast", "breakfast (11:30am)")
-            .unwrap();
+        db.rename_daily_meal(today, "tea", "tea (4pm)").unwrap();
         let entries = db.get_diary_entries(today).unwrap();
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].meal, "breakfast (11:30am)");
+        assert_eq!(entries[0].meal, "tea (4pm)");
     }
 
     #[test]
     fn test_rename_daily_meal_refuses_live_collision() {
         let db = test_db();
         let today = Local::now().date_naive();
-        db.add_daily_meal(today, "breakfast").unwrap();
-        db.add_daily_meal(today, "lunch").unwrap();
-
         let err = db
-            .rename_daily_meal(today, "breakfast", "lunch")
+            .rename_daily_meal(today, "Breakfast", "lunch")
             .unwrap_err();
         assert!(
             err.to_string().contains("already exists"),
@@ -4834,13 +5303,13 @@ mod tests {
         let db = test_db();
         let today = Local::now().date_naive();
         let date_str = today.format("%Y-%m-%d").to_string();
-        db.add_daily_meal(today, "breakfast").unwrap();
-        db.add_daily_meal(today, "brunch").unwrap();
-        db.remove_daily_meal(today, "brunch").unwrap();
+        assert!(db.add_daily_meal(today, "tea").unwrap());
+        assert!(db.add_daily_meal(today, "brunch").unwrap());
+        assert!(db.remove_daily_meal(today, "brunch").unwrap());
 
-        // Now rename breakfast → brunch. The previously-tombstoned
-        // brunch row gets revived with breakfast's sort_order.
-        let renamed = db.rename_daily_meal(today, "breakfast", "brunch").unwrap();
+        // Now rename tea → brunch. The previously-tombstoned
+        // brunch row gets revived with tea's sort_order.
+        let renamed = db.rename_daily_meal(today, "tea", "brunch").unwrap();
         assert!(renamed);
         let brunch_deleted_at: Option<String> = db
             .conn
@@ -4854,14 +5323,38 @@ mod tests {
     }
 
     #[test]
-    fn test_rename_daily_meal_noop_on_same_name() {
+    fn a_meal_is_found_and_kept_single_whatever_the_case_or_spaces() {
         let db = test_db();
         let today = Local::now().date_naive();
-        db.add_daily_meal(today, "breakfast").unwrap();
-        let r = db
-            .rename_daily_meal(today, "breakfast", "breakfast")
-            .unwrap();
-        assert!(!r);
+        let meals = db.get_daily_meals(today).unwrap();
+        for copy in ["lunch", " Lunch ", "LUNCH"] {
+            assert!(!db.add_meal(copy).unwrap(), "{copy:?}");
+            assert!(!db.add_daily_meal(today, copy).unwrap(), "{copy:?}");
+            assert!(db.rename_daily_meal(today, "Dinner", copy).is_err());
+        }
+        // Not "no such meal".
+        assert!(db.rename_daily_meal(today, "Lunch", "Lunch").unwrap());
+        assert_eq!(db.get_daily_meals(today).unwrap(), meals);
+
+        assert!(db.add_daily_meal(today, " Tea ").unwrap());
+        assert!(db.rename_daily_meal(today, "tea", "TEA").unwrap());
+        let last = db.get_daily_meals(today).unwrap().pop();
+        assert_eq!(last.as_deref(), Some("TEA"));
+
+        let copied = db.clipboard_meals(today, &["Lunch".into()]).unwrap();
+        db.remove_daily_meal(today, "Tea").unwrap();
+        db.rename_daily_meal(today, "Lunch", "lunch").unwrap();
+        let paste = db.paste_diary(today, None, &copied, &[]).unwrap();
+        assert_eq!(paste.added_meals[0].name, "Lunch 2");
+    }
+
+    #[test]
+    fn a_typed_meal_name_never_picks_between_two_alike() {
+        let meals = ["Lunch", "lunch", "Tea"].map(String::from);
+        let found = |typed| typed_meal(&meals, typed).map(String::as_str);
+        assert_eq!(found("lunch"), Some("lunch"));
+        assert_eq!(found("LUNCH"), None);
+        assert_eq!(found("tea "), Some("Tea"));
     }
 
     #[test]
@@ -4881,7 +5374,7 @@ mod tests {
         let today = Local::now().date_naive();
 
         // No entries — empty counts
-        let counts = db.food_history();
+        let counts = db.food_history().unwrap();
         assert!(counts.is_empty());
 
         // Add 3 entries for same food
@@ -4892,7 +5385,7 @@ mod tests {
         db.add_diary_entry(today, "Dinner", food_id, 1.0, None, 100.0)
             .unwrap();
 
-        let counts = db.food_history();
+        let counts = db.food_history().unwrap();
         assert_eq!(counts[&food_id].0, 3);
     }
 
@@ -5196,15 +5689,46 @@ mod tests {
         assert_eq!(portions[0].description.as_deref(), Some("1 breast half"));
     }
 
+    /// USDA's older catalog keeps the number apart. The newer one and labels
+    /// have it in the name.
     #[test]
-    fn test_all_food_ids_and_descriptions() {
+    fn a_portion_is_named_with_its_number_once() {
         let db = test_db();
-        seed_test_food(&db);
-
-        let foods = db.all_food_ids_and_descriptions().unwrap();
-        assert_eq!(foods.len(), 1);
-        assert_eq!(foods[0].0, 1);
-        assert_eq!(foods[0].1, "Test Chicken Breast");
+        let food_id = seed_test_food(&db);
+        for (amount, unit, name, wanted) in [
+            (4.0, "undetermined", Some("oz"), Some("4 oz")),
+            (0.5, "undetermined", Some("cup"), Some("0.5 cup")),
+            (
+                0.75,
+                "undetermined",
+                Some("cup (1 NLEA serving)"),
+                Some("0.75 cup (1 NLEA serving)"),
+            ),
+            (3.0, "undetermined", Some("oz (3 oz)"), Some("3 oz (3 oz)")),
+            (6.0, "undetermined", Some("inch sub"), Some("6 inch sub")),
+            (1.0, "undetermined", Some("cup"), Some("cup")),
+            (1.0, "undetermined", Some("1 cup"), Some("1 cup")),
+            (3.0, "undetermined", Some("3 pieces"), Some("3 pieces")),
+            (0.0, "undetermined", Some("cup"), Some("cup")),
+            (2.0, "undetermined", Some(""), Some("")),
+            (40.0, "g", Some("scoop"), Some("scoop")),
+            (100.0, "g", None, None),
+        ] {
+            db.conn.execute("DELETE FROM food_portions", []).unwrap();
+            db.conn
+                .execute(
+                    "INSERT INTO food_portions (food_id, amount, unit, gram_weight, description)
+                     VALUES (?1, ?2, ?3, 113, ?4)",
+                    params![food_id, amount, unit, name],
+                )
+                .unwrap();
+            let portion = db.get_food_portions(food_id).unwrap().remove(0);
+            assert_eq!(portion.description.as_deref(), wanted, "{amount} {name:?}");
+            let found = db.search_details(&[food_id]).unwrap().remove(0);
+            if wanted.is_some_and(|name| !name.is_empty()) {
+                assert_eq!(found.default_portion_label.as_deref(), wanted);
+            }
+        }
     }
 
     #[test]
@@ -5261,7 +5785,7 @@ mod tests {
 
     #[test]
     fn test_soft_delete_meal_tombstones_entries_and_meal_row() {
-        let mut db = test_db();
+        let db = test_db();
         seed_core_nutrients(&db);
         let food_id = db
             .create_custom_food("Tomb Bar", 100.0, 10.0, 10.0, 5.0)
@@ -5416,12 +5940,12 @@ mod tests {
                 .unwrap();
         }
         // Sanity: it shows up in frequents before deletion
-        let before = db.frequent_foods(10);
+        let before = db.frequent_foods(10).unwrap();
         assert!(before.iter().any(|(fid, _, _)| *fid == id));
 
         db.delete_custom_food(id).unwrap();
 
-        let after = db.frequent_foods(10);
+        let after = db.frequent_foods(10).unwrap();
         assert!(
             !after.iter().any(|(fid, _, _)| *fid == id),
             "frequent_foods should exclude tombstoned customs"
@@ -5725,6 +6249,31 @@ mod tests {
         // Should be ordered by date
         assert_eq!(entries[0].0, yesterday);
         assert_eq!(entries[1].0, today);
+    }
+
+    #[test]
+    fn legacy_custom_mode_uses_the_saved_macro_split_without_a_write() {
+        let db = test_db();
+        let legacy = UserProfile {
+            nutrition_mode: "custom".into(),
+            protein_pct: 40,
+            carbs_pct: 30,
+            fat_pct: 30,
+            ..Default::default()
+        };
+        db.save_profile(&legacy).unwrap();
+        let current = db.get_profile().unwrap();
+        assert_eq!(current.nutrition_mode, "macros");
+        assert_eq!(current.protein_pct, 40);
+        let raw = db
+            .conn
+            .query_row(
+                "SELECT nutrition_mode FROM user_profile WHERE id=1",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap();
+        assert_eq!(raw, "custom");
     }
 
     #[test]
@@ -6573,7 +7122,7 @@ mod tests {
         let week_ago = today - chrono::Duration::days(7);
 
         // No entries
-        let dates = db.dates_with_entries(week_ago, today);
+        let dates = db.dates_with_entries(week_ago, today).unwrap();
         assert!(dates.is_empty());
 
         // Add entries on two days
@@ -6582,7 +7131,7 @@ mod tests {
         db.add_diary_entry(today, "Dinner", food_id, 1.0, None, 100.0)
             .unwrap();
 
-        let dates = db.dates_with_entries(week_ago, today);
+        let dates = db.dates_with_entries(week_ago, today).unwrap();
         assert_eq!(dates.len(), 2);
         assert!(dates.contains(&yesterday));
         assert!(dates.contains(&today));
@@ -6597,7 +7146,7 @@ mod tests {
         let today = Local::now().date_naive();
 
         // No entries
-        let freqs = db.frequent_foods(10);
+        let freqs = db.frequent_foods(10).unwrap();
         assert!(freqs.is_empty());
 
         // Add entries
@@ -6606,10 +7155,196 @@ mod tests {
         db.add_diary_entry(today, "Lunch", food_id, 1.0, None, 100.0)
             .unwrap();
 
-        let freqs = db.frequent_foods(10);
+        let freqs = db.frequent_foods(10).unwrap();
         assert_eq!(freqs.len(), 1);
         assert_eq!(freqs[0].0, food_id);
         assert_eq!(freqs[0].1, "Test Chicken Breast");
+    }
+
+    // Looking each food up once gives the list that looking it up for every
+    // entry gave.
+    #[test]
+    fn frequent_foods_are_ordered_by_count_then_by_the_last_time() {
+        let db = test_db();
+        let day = Local::now().date_naive();
+        let foods: Vec<i64> = (0..12)
+            .map(|n| {
+                let name = format!("Food {n}");
+                db.create_custom_food(&name, 90., 1., 1., 1.).unwrap()
+            })
+            .collect();
+        for n in 0..600 {
+            let food = foods[n * n % 11 % foods.len()];
+            db.add_diary_entry(day, "Lunch", food, 1.0, None, 100.0)
+                .unwrap();
+        }
+        // Imported entries share the start of their day, so times can tie.
+        db.conn
+            .execute_batch("UPDATE diary_entries SET created_at = '2026-01-01' WHERE id % 3")
+            .unwrap();
+        db.delete_custom_food(foods[4]).unwrap();
+        let slow: Vec<i64> = db
+            .conn
+            .prepare(
+                "SELECT de.food_id FROM diary_entries de JOIN foods f ON f.id = de.food_id
+                 WHERE de.deleted_at IS NULL AND f.deleted_at IS NULL
+                 GROUP BY de.food_id ORDER BY COUNT(*) DESC, MAX(de.created_at) DESC",
+            )
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(slow.len() > 3 && !slow.contains(&foods[4]));
+        let quick = db.frequent_foods(20).unwrap();
+        assert_eq!(quick.iter().map(|food| food.0).collect::<Vec<_>>(), slow);
+    }
+
+    #[test]
+    fn a_food_that_cannot_be_read_is_an_error_not_a_shorter_list() {
+        let db = test_db();
+        let food = seed_test_food(&db);
+        let day = Local::now().date_naive();
+        db.add_diary_entry(day, "Lunch", food, 1.0, None, 200.0)
+            .unwrap();
+        assert_eq!(db.frequent_foods(10).unwrap().len(), 1);
+        assert_eq!(db.nutrient_breakdown_by_food(day, 1003).unwrap().len(), 1);
+        db.conn
+            .execute_batch("UPDATE foods SET description = CAST(x'ff' AS TEXT)")
+            .unwrap();
+        assert!(db.frequent_foods(10).is_err());
+        assert!(db.nutrient_breakdown_by_food(day, 1003).is_err());
+        db.conn
+            .execute_batch("ALTER TABLE diary_entries RENAME TO lost")
+            .unwrap();
+        assert!(db.food_history().is_err());
+    }
+
+    #[test]
+    fn recent_foods_follow_the_latest_live_entry_and_its_exact_serving() {
+        let db = test_db();
+        let day = Local::now().date_naive();
+        let food = |name: &str| db.create_custom_food(name, 200., 1., 1., 1.).unwrap();
+        let (oats, milk, gone) = (food("Oats"), food("Milk"), food("Gone"));
+        let log = |id, qty, unit, grams, at: &str| {
+            let entry = db
+                .add_diary_entry(day, "Lunch", id, qty, unit, grams)
+                .unwrap();
+            db.conn
+                .execute(
+                    "UPDATE diary_entries SET created_at=?1 WHERE id=?2",
+                    params![at, entry],
+                )
+                .unwrap();
+            entry
+        };
+        log(oats, 1., None, 100., "2026-01-01T08:00:00+00:00");
+        log(oats, 1.5, Some("cup"), 60., "2026-01-03T08:00:00+00:00");
+        // A later row that was logged earlier, as after a sync, is not newer.
+        log(oats, 9., Some("bowl"), 900., "2026-01-02T08:00:00+00:00");
+        log(milk, 1., Some("glass"), 250., "2026-01-02T09:00:00+00:00");
+        let undone = log(milk, 4., Some("glass"), 1000., "2026-01-04T08:00:00+00:00");
+        db.delete_diary_entry(undone).unwrap();
+        log(gone, 1., None, 100., "2026-01-05T08:00:00+00:00");
+        db.delete_custom_food(gone).unwrap();
+
+        let recent = db.recent_foods(9).unwrap();
+        assert_eq!(
+            recent,
+            [
+                RecentFood {
+                    food_id: oats,
+                    name: "Oats".into(),
+                    quantity: 1.5,
+                    unit: Some("cup".into()),
+                    grams: 60.,
+                    calories: Some(120.),
+                },
+                RecentFood {
+                    food_id: milk,
+                    name: "Milk".into(),
+                    quantity: 1.,
+                    unit: Some("glass".into()),
+                    grams: 250.,
+                    calories: Some(500.),
+                },
+            ]
+        );
+        for r in &recent {
+            assert_eq!(
+                db.last_serving_for_food(r.food_id).unwrap(),
+                Some((r.quantity, r.unit.clone(), r.grams))
+            );
+        }
+        assert_eq!(db.recent_foods(1).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn quick_calories_reuse_one_food_and_leave_other_nutrients_unknown() {
+        let db = test_db();
+        let day = Local::now().date_naive();
+        let (first, created) = db.add_quick_calories(day, "Lunch", 450.).unwrap();
+        assert!(created);
+        let entry = db.diary_entry(first).unwrap();
+        assert_eq!(entry.food_name, QUICK_CALORIES);
+        assert_eq!(entry.calories, Some(450.));
+        assert_eq!((entry.protein, entry.carbs, entry.fat), (None, None, None));
+        assert_eq!(
+            (entry.serving_qty, entry.serving_unit.as_deref()),
+            (450., Some("kcal"))
+        );
+
+        let (second, created) = db.add_quick_calories(day, "Dinner", 87.5).unwrap();
+        assert!(!created);
+        let entry = db.diary_entry(second).unwrap();
+        assert_eq!(entry.calories, Some(87.5));
+        let food = entry.food_id;
+        assert_eq!(db.diary_entry(first).unwrap().food_id, food);
+
+        // The picker can edit it as a count of kcal.
+        let portions = db.get_food_portions(food).unwrap();
+        assert_eq!(portions.len(), 1);
+        assert_eq!(
+            (portions[0].unit.as_str(), portions[0].gram_weight),
+            ("kcal", 1.)
+        );
+
+        // Never reuse a food whose calories no longer mean one kcal per gram.
+        db.conn
+            .execute(
+                "UPDATE food_nutrients SET amount=100.4 WHERE food_id=?1",
+                [food],
+            )
+            .unwrap();
+        let (third, created) = db.add_quick_calories(day, "Dinner", 300.).unwrap();
+        assert!(created);
+        assert_eq!(db.diary_entry(third).unwrap().calories, Some(300.));
+        // A retired one stays with its entries and is replaced on next use.
+        let latest = db.diary_entry(third).unwrap().food_id;
+        db.delete_custom_food(latest).unwrap();
+        assert!(db.add_quick_calories(day, "Dinner", 10.).unwrap().1);
+        assert_eq!(db.diary_entry(third).unwrap().calories, Some(300.));
+    }
+
+    #[test]
+    fn rejected_quick_calories_leave_no_food_behind() {
+        let db = test_db();
+        let day = Local::now().date_naive();
+        for kcal in [0., 0.5, -5., 100_000., f64::NAN, f64::INFINITY] {
+            assert!(db.add_quick_calories(day, "Lunch", kcal).is_err(), "{kcal}");
+        }
+        assert!(db.add_quick_calories(day, " ", 100.).is_err());
+        assert!(db
+            .add_quick_calories(day, &"x".repeat(MAX_MEAL_CHARS + 1), 100.)
+            .is_err());
+        let foods: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM foods WHERE is_custom=1", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(foods, 0);
+        assert!(db.get_diary_entries(day).unwrap().is_empty());
     }
 
     // ── Nutrient Breakdown ──
@@ -6621,14 +7356,14 @@ mod tests {
         let today = Local::now().date_naive();
 
         // No entries
-        let breakdown = db.nutrient_breakdown_by_food(today, 1003);
+        let breakdown = db.nutrient_breakdown_by_food(today, 1003).unwrap();
         assert!(breakdown.is_empty());
 
         // 200g of test food → 62g protein
         db.add_diary_entry(today, "Lunch", food_id, 1.0, None, 200.0)
             .unwrap();
 
-        let breakdown = db.nutrient_breakdown_by_food(today, 1003);
+        let breakdown = db.nutrient_breakdown_by_food(today, 1003).unwrap();
         assert_eq!(breakdown.len(), 1);
         assert_eq!(breakdown[0].0, "Test Chicken Breast");
         assert!((breakdown[0].1 - 62.0).abs() < 0.1);
@@ -7162,6 +7897,34 @@ mod tests {
     }
 
     #[test]
+    fn second_client_waits_for_the_sync_transaction() {
+        let tmp = TempDataDir::new();
+        let dir = tmp.path().to_path_buf();
+        let mut first = Database::open(Some(&dir)).unwrap();
+        let second = Database::open(Some(&dir)).unwrap();
+        let date = NaiveDate::from_ymd_opt(2041, 1, 1).unwrap();
+        first.add_daily_meal(date, "Before").unwrap();
+        let tx = first
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        let (ready, started) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            ready.send(()).unwrap();
+            assert!(second.rename_daily_meal(date, "Before", "After").unwrap());
+            second.save_note(date, "saved")
+        });
+        started.recv().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5200));
+        tx.commit().unwrap();
+        writer.join().unwrap().unwrap();
+        assert_eq!(
+            first.get_note(NaiveDate::from_ymd_opt(2041, 1, 1).unwrap()),
+            Some("saved".to_owned())
+        );
+    }
+
+    #[test]
     fn two_database_instances_can_write_interleaved_from_separate_threads() {
         let tmp = TempDataDir::new();
         let dir = tmp.path().to_path_buf();
@@ -7169,36 +7932,26 @@ mod tests {
         let a = Database::open(Some(&dir)).unwrap();
         let b = Database::open(Some(&dir)).unwrap();
 
-        let h_a = std::thread::spawn(move || {
-            for i in 0..20 {
-                let meal = format!("A-{}", i);
-                a.conn
-                    .execute(
-                        "INSERT INTO diary_entries
-                         (date, meal, food_id, gram_weight, created_at, updated_at)
-                         VALUES ('2026-05-02', ?1, 9, 100,
-                                 '2026-05-02T00:00:00Z',
-                                 '2026-05-02T00:00:00Z')",
-                        rusqlite::params![meal],
-                    )
-                    .expect("A insert");
-            }
-        });
-        let h_b = std::thread::spawn(move || {
-            for i in 0..20 {
-                let meal = format!("B-{}", i);
-                b.conn
-                    .execute(
-                        "INSERT INTO diary_entries
-                         (date, meal, food_id, gram_weight, created_at, updated_at)
-                         VALUES ('2026-05-02', ?1, 9, 100,
-                                 '2026-05-02T00:00:00Z',
-                                 '2026-05-02T00:00:00Z')",
-                        rusqlite::params![meal],
-                    )
-                    .expect("B insert");
-            }
-        });
+        // Both writers race for each position. Without a rendezvous a
+        // busy disk can let one writer reacquire the lock for every commit
+        // while the other spends its entire timeout waiting for the first.
+        // A dropped channel also releases the peer if one writer fails.
+        use std::sync::mpsc::{channel, Receiver, Sender};
+        let (a_ready, from_a) = channel();
+        let (b_ready, from_b) = channel();
+        let start = |db: Database, prefix: char, ready: Sender<usize>, peer: Receiver<usize>| {
+            std::thread::spawn(move || {
+                let date = NaiveDate::from_ymd_opt(2026, 5, 2).unwrap();
+                for i in 0..20 {
+                    ready.send(i).unwrap();
+                    assert_eq!(peer.recv().unwrap(), i);
+                    db.add_diary_entry(date, &format!("{prefix}-{i}"), 9, 1., None, 100.)
+                        .expect("concurrent insert");
+                }
+            })
+        };
+        let h_a = start(a, 'A', a_ready, from_b);
+        let h_b = start(b, 'B', b_ready, from_a);
         h_a.join().expect("A thread");
         h_b.join().expect("B thread");
 

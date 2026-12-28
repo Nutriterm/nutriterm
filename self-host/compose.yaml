@@ -1,0 +1,20 @@
+# A fixed name keeps the same volumes when this folder moves or is renamed.
+name: nutriterm
+services:
+  sync:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "${NUTRITERM_LISTEN:-127.0.0.1}:${NUTRITERM_PORT:-8174}:8174"
+    environment:
+      NUTRITERM_SYNC_BACKUPS: "${NUTRITERM_SYNC_BACKUPS:-1}"
+    volumes:
+      - diary:/data
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    labels:
+      com.centurylinklabs.watchtower.enable: "false"
+volumes:
+  diary:

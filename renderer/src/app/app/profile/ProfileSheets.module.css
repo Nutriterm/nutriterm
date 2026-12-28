@@ -1,0 +1,98 @@
+/* Only a phone has these. */
+.edit { display: grid; place-items: center; width: 44px; height: 44px; margin-right: -8px; }
+.edit:hover { color: var(--accent); }
+.status { margin: -4px 4px 10px; }
+.status button { min-height: 44px; }
+
+.grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); overflow: hidden; }
+.grid button, .rows button { display: grid; text-align: left; overflow-wrap: anywhere; }
+.grid button {
+  grid-template: auto auto 1fr / 1fr auto;
+  gap: 4px;
+  min-height: 98px;
+  padding: 14px 15px;
+}
+.grid button:nth-child(even) { border-left: 1px solid var(--border); }
+.grid button:nth-child(n+3) { border-top: 1px solid var(--border); }
+.grid button > svg:last-child { grid-area: 1 / 2; }
+.grid button > :is(b, small) { grid-column: 1 / -1; }
+.grid b { margin-top: 5px; }
+.rows button {
+  grid-template-columns: 28px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 2px 8px;
+  width: 100%;
+  min-height: 60px;
+  padding: 9px 15px;
+}
+.rows button + button { border-top: 1px solid var(--border); }
+.rows button > svg { grid-row: 1 / 3; }
+.rows button > svg:last-child { grid-column: 3; }
+.rows button > :is(b, small) { grid-column: 2; }
+.grid :is(b, small), .rows :is(b, small) { font-size: 15px; font-weight: 600; line-height: 1.35; }
+.grid small, .rows small { font-size: 13px; font-weight: 400; color: var(--text-dim); }
+.grid button > svg:last-child, .rows button > svg:last-child, .link > svg:last-child { color: var(--text-dim); }
+.grid button:hover, .rows button:hover, .measures button:hover, .link:hover {
+  background: color-mix(in srgb, var(--foreground) 4%, transparent);
+}
+.grid button > svg:first-child, .rows button > svg:first-child { display: block; }
+.grid [data-part="activity"] > svg:first-child, .rows [data-part="activity"] > svg:first-child { color: var(--chart-3); }
+
+.period { position: relative; display: flex; align-items: center; color: var(--accent); }
+.period.period select {
+  appearance: none;
+  min-height: 44px;
+  padding: 0 21px 0 10px;
+  border: 0;
+  background: none;
+  font-size: 13px;
+  font-weight: 600;
+  text-align: right;
+  text-align-last: right;
+  color: inherit;
+}
+.period option { color: var(--foreground); background: var(--surface); }
+.period svg { position: absolute; right: 0; pointer-events: none; }
+
+.measures { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.measures button {
+  display: grid;
+  gap: 5px;
+  align-content: start;
+  padding: 14px 11px 12px;
+  text-align: left;
+}
+.measures button + button { border-left: 1px solid var(--border); }
+.measures span { font-size: 14px; font-weight: 600; line-height: 1.3; }
+.measures strong { font: 700 clamp(14px, 4.4vw, 17px)/1.35 var(--mono-font); letter-spacing: -.03em; white-space: nowrap; }
+.measures small { margin-left: 3px; font: 400 12px var(--body-font); letter-spacing: 0; color: var(--text-dim); }
+.measures svg { width: 100%; height: 34px; margin-top: 5px; overflow: visible; }
+
+.targets > div { margin: 17px 15px 0; height: 5px; }
+.targets dl { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); padding: 15px 0 17px; }
+.targets dl > div { padding-inline: 15px 5px; }
+.targets dl > div + div { border-left: 1px solid var(--border); }
+.targets dt { font-size: 13px; font-weight: 600; color: var(--protein); }
+.targets dl > :nth-child(2) dt { color: var(--carbs); }
+.targets dl > :nth-child(3) dt { color: var(--fat); }
+.targets dd { font-size: 15px; font-weight: 600; line-height: 1.6; }
+.targets dd small { font-size: 13px; font-weight: 400; color: var(--text-dim); white-space: nowrap; }
+
+.link {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-height: 56px;
+  padding: 8px 15px;
+  border-top: 1px solid var(--border);
+  font-size: 15px;
+  font-weight: 500;
+}
+.link > svg { flex: none; color: var(--accent); }
+.link > b { font-weight: 500; color: var(--accent); }
+.link > span { margin-left: auto; font-size: 13px; font-weight: 400; color: var(--text-dim); }
+
+/* The card's fields in a sheet that already carries its name. */
+.sheet { gap: 0; }
+.sheet > [data-card] { padding: 0; border: 0; border-radius: 0; background: none; box-shadow: none; }
+.sheet > [data-card] > h2 { display: none; }

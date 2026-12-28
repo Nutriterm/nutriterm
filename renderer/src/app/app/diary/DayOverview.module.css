@@ -1,0 +1,334 @@
+.overview {
+  --track: color-mix(in srgb, var(--foreground) 10%, transparent);
+  --sky: var(--chart-3);
+  --split: clamp(10px, 4cqi, 24px);
+  --v-gap: 14px;
+  font-variant-numeric: tabular-nums;
+}
+:global([data-theme="sakura-glass"]) .overview { --sky: var(--chart-5); }
+:global([data-density="compact"]) .overview { --v-gap: 9px; }
+:global([data-density="relaxed"]) .overview { --v-gap: 18px; }
+
+.hero, .journal, .card { display: contents; }
+
+.energy {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  --ring: var(--accent);
+  --ring-end: color-mix(in srgb, var(--ring) 66%, var(--foreground));
+}
+.energy.over { --ring: var(--danger); }
+.summary { display: grid; min-width: 0; gap: 5px; overflow-wrap: anywhere; }
+.eyebrow {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  font: 700 12px/1.4 var(--mono-font);
+  text-transform: uppercase;
+  letter-spacing: .08em;
+  color: var(--accent);
+}
+.eyebrow svg:last-child { opacity: .75; }
+.energy:hover .eyebrow svg:last-child { transform: translateX(2px); }
+.total {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+  font-family: var(--mono-font);
+}
+.total strong {
+  font-size: clamp(30px, 8.5cqi, 44px);
+  line-height: 1.12;
+  letter-spacing: -.075em;
+  text-shadow: var(--glow);
+}
+.total small { color: var(--text-dim); font-size: clamp(12px, 3.2cqi, 15px); }
+.remaining, .hint { color: var(--good); font-weight: 600; line-height: 1.4; }
+.over .remaining { color: var(--danger); }
+.hint { color: var(--text-dim); font-size: 13px; }
+.dial, .noDial {
+  flex: none;
+  width: clamp(78px, 21cqi, 108px);
+  color: var(--ring);
+}
+.dial text { font-family: var(--mono-font); font-weight: 700; letter-spacing: -.04em; }
+.noDial { display: grid; place-items: center; opacity: .75; }
+
+.macros, .stats {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  column-gap: var(--split);
+  margin-block: var(--v-gap);
+}
+.macros button, .stats > div {
+  display: flex;
+  flex-direction: column;
+  align-items: start;
+  gap: 3px;
+  min-width: 0;
+  border-radius: 4px;
+}
+.macros button { justify-content: space-between; text-align: left; }
+.macros button > span:first-child, .stats > div > span:first-child {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--text-dim);
+  font-weight: 550;
+}
+.macros button:hover > span:first-child { color: var(--accent); }
+.amount {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 5px;
+  font: 700 17px/1.25 var(--mono-font);
+  align-items: baseline;
+  letter-spacing: -.04em;
+  overflow-wrap: anywhere;
+}
+.amount small { font: 400 12px/1.4 var(--mono-font); color: var(--text-dim); }
+.protein { --ink: var(--chart-2); }
+.carbs { --ink: var(--sky); }
+.fat { --ink: var(--chart-4); }
+.track {
+  position: relative;
+  display: block;
+  width: 100%;
+  height: 5px;
+  overflow: hidden;
+  border-radius: var(--meter-radius);
+  background: var(--track);
+}
+.macros .track { margin-top: 4px; }
+.track > :first-child {
+  display: block;
+  background: var(--ink);
+  height: 100%;
+  border-radius: inherit;
+}
+.track > [data-over="true"] { background: var(--danger); }
+
+/* Keep the full width for click, drag and arrow adjustments. The white
+   mark is the target. The draggable scale continues past the target. */
+.water {
+  --ink: var(--sky);
+  display: grid;
+  grid-template-columns: 1fr auto auto;
+  align-items: center;
+  gap: 0 8px;
+  padding: 8px 0;
+  border-block: 1px solid var(--border);
+}
+.counter:not([hidden]) { display: contents; }
+.hydration {
+  grid-area: 1 / 1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font: 500 13px/1.4 var(--mono-font);
+  color: var(--text-dim);
+}
+.hydration strong {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--foreground);
+  font: 600 14px/1.4 var(--body-font);
+  margin-right: auto;
+}
+.hydration strong svg, .percent { color: var(--ink); }
+.hydration input { max-width: 6ch; }
+.fold, .step {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+}
+.fold[aria-expanded="true"] { transform: rotate(90deg); }
+.step {
+  font: 400 20px/1 var(--mono-font);
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--ink) 8%, transparent);
+  color: var(--ink);
+  grid-row: 1;
+}
+.fold:hover, .step:hover:enabled { background: var(--surface-light); color: var(--foreground); }
+.step:disabled { opacity: .5; }
+.slider {
+  padding: 7px 0 4px;
+  cursor: pointer;
+  touch-action: pan-y;
+  user-select: none;
+  grid-area: 2 / 1 / 3 / -1;
+}
+
+.journal .stats { margin-block: 10px; }
+.stats > div > div > input, .stats > div > button {
+  font: 600 15px/1.4 var(--mono-font);
+  letter-spacing: -.03em;
+}
+.stats > div > div > input { max-width: 100%; min-width: 0; width: 6ch; }
+.stats > div > div { max-width: 100%; }
+.stats > div > div > span { font-size: 12px; }
+.stats > div:first-child svg { color: var(--chart-4); }
+.stats > div:nth-child(2) svg { color: var(--chart-2); }
+.stats > div:last-child svg { color: var(--chart-3); }
+.note {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  color: var(--text-dim);
+  overflow-wrap: anywhere;
+}
+.note svg { flex: none; margin-top: 1px; color: var(--accent); }
+.note > :last-child { min-width: 0; flex: 1; }
+.note > button { line-height: 18px; font-size: 13px; white-space: pre-wrap; }
+
+@container (min-width: 744px) {
+  :global(.desktop-shell) .overview {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-items: center;
+    gap: 12px 26px;
+    --split: 14px;
+  }
+  :global(.desktop-shell) .overview .energy { min-width: 0; }
+  :global(.desktop-shell) .overview .dial { width: 86px; }
+  :global(.desktop-shell) .overview .total strong { font-size: 36px; }
+  :global(.desktop-shell) .overview .macros,
+  :global(.desktop-shell) .overview .stats { margin: 0; }
+  :global(.desktop-shell) .overview .water { border-bottom: none; padding-bottom: 0; }
+  :global(.desktop-shell) .overview .stats { border-top: 1px solid var(--border); padding-top: 10px; align-self: stretch; }
+  :global(.desktop-shell) .overview .note { grid-column: 1 / -1; }
+}
+@container (max-width: 410px) {
+  .amount { font-size: 15px; gap: 3px; }
+  .amount small { font-size: 11px; }
+  .hydration { flex-wrap: wrap; font-size: 12px; gap: 5px; }
+  .hydration strong { font-size: 13px; }
+  .stats > div > button { font-size: 13px; }
+  .water { gap: 0 4px; }
+}
+@container (max-width: 352px) {
+  .hydration > strong { width: 100%; }
+  .hydration { gap: 1px 4px; }
+  .stats > div > span:first-child { font-size: 12px; gap: 3px; }
+  .stats > div > span:first-child svg { width: 12px; }
+  .amount small { letter-spacing: -.06em; }
+}
+
+/* On a phone the journal is a card of its own, after the meals. */
+@media (max-width: 760px) {
+  .overview { display: contents; --pad: 17px; }
+  .hero, .journal { display: block; }
+  .journal { order: 1; }
+  .hero, .card {
+    display: block;
+    overflow: hidden;
+    border: 1px solid var(--border);
+    border-radius: min(21px, calc(var(--card-radius) * 1.17));
+    background: var(--panel);
+    box-shadow: var(--tile-shadow);
+  }
+  :global([data-theme="sakura-glass"]) .hero {
+    background: linear-gradient(145deg, color-mix(in srgb, var(--accent) 10%, transparent), transparent 80%), var(--panel);
+    border-color: color-mix(in srgb, var(--accent) 24%, var(--border));
+  }
+  .energy { padding: 17px var(--pad) 0; }
+  .total strong { font-size: 39px; font-weight: 700; }
+  .total small { font: 13px var(--body-font); }
+  .dial, .noDial { width: 88px; }
+  .macros { margin: 0; padding: 23px var(--pad) 17px; column-gap: 18px; }
+  .macros button { gap: 5px; }
+  .macros button > span:first-child { color: var(--foreground); font-weight: 600; }
+  .macros .track { margin-top: 0; }
+  .amount { gap: 0 4px; font-family: var(--body-font); letter-spacing: -.02em; }
+  .amount small { font-family: inherit; letter-spacing: normal; }
+
+  /* The amount over its meter, and a button on either side of a glass. */
+  .water {
+    grid-template-columns: minmax(0, 1fr) 44px 44px;
+    gap: 0 6px;
+    padding: 9px calc(var(--pad) - 4px) 9px var(--pad);
+    border-bottom: 0;
+  }
+  .hydration {
+    position: relative;
+    flex-wrap: nowrap;
+    gap: 5px;
+    margin-right: 6px;
+    font: 400 13px/1.4 var(--body-font);
+    white-space: nowrap;
+  }
+  .hydration > span:first-of-type > span:first-child { font-size: 14px; font-weight: 600; }
+  .percent { display: none; }
+  .hydration > strong { width: auto; padding-right: 17px; }
+  .fold {
+    position: absolute;
+    inset: -12px auto -4px -8px;
+    width: 104px;
+    height: auto;
+    justify-items: end;
+    padding: 8px 6px 0 0;
+    border-radius: var(--control-radius);
+    color: var(--text-dim);
+  }
+  .fold[aria-expanded="true"] { transform: none; }
+  .fold[aria-expanded="true"] svg { rotate: 90deg; }
+  .fold:hover { background: none; }
+  .slider { grid-area: 2 / 1; margin-right: 6px; padding: 9px 0 10px; }
+  .step {
+    grid-row: 1 / 3;
+    width: 44px;
+    height: 44px;
+    border: 0;
+    background: none;
+    position: relative;
+    font-size: 22px;
+  }
+  .step::before {
+    content: "";
+    position: absolute;
+    inset: 5px;
+    border: 1px solid color-mix(in srgb, currentColor 24%, transparent);
+    border-radius: 50%;
+    background: color-mix(in srgb, var(--ink) 7%, transparent);
+  }
+  .step:hover:enabled { background: none; }
+  .water:has(.counter[hidden]) { padding-block: 16px; }
+
+  .journal .stats { margin: 0; padding: 14px 0; column-gap: 0; }
+  .stats > div { align-items: center; padding-inline: 5px; text-align: center; }
+  .stats > div + div { border-left: 1px solid var(--border); border-radius: 0; }
+  .stats > div > span:first-child { font-size: 12px; font-weight: 400; text-transform: capitalize; }
+  .stats > div > div { justify-content: center; }
+  .stats > div > div > input { width: 5ch; text-align: right; }
+  .stats > div > button, .stats > div > div > input { min-height: 30px; font-size: 16px; font-weight: 500; }
+  .activity, .note {
+    align-items: center;
+    gap: 11px;
+    min-height: 52px;
+    padding: 8px 15px;
+    border-top: 1px solid var(--border);
+  }
+  .activity { display: flex; font-weight: 500; }
+  .activity svg:first-child { color: var(--good); }
+  .activity span { margin-left: auto; color: var(--good); font-size: 13px; }
+  .activity svg:last-child { color: var(--text-dim); }
+  .note > button { align-self: stretch; font-size: 14px; }
+}
+@media (max-width: 364px) {
+  .overview { --pad: 12px; }
+  .total strong { font-size: 32px; }
+  .dial, .noDial { width: 72px; }
+  .macros { column-gap: 10px; }
+  .hydration { flex-wrap: wrap; margin-right: 2px; font-size: 12px; }
+}

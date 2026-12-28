@@ -1,0 +1,143 @@
+.measurements { container: measures / inline-size; display: flex; flex-direction: column; }
+.heading, .dates, .picker { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; }
+.heading { justify-content: space-between; margin-bottom: 10px; }
+
+.dates {
+  padding-top: 7px;
+  border-top: 1px solid var(--border);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-dim);
+}
+.dates output { font-variant-numeric: tabular-nums; }
+.dates output[data-selecting=true] { color: var(--accent); }
+.dates button {
+  display: grid;
+  place-items: center;
+  min-height: 30px;
+  min-width: 30px;
+  padding-inline: 5px;
+  border-radius: var(--control-radius);
+  color: inherit;
+}
+.dates button[aria-label$=window] { font: 20px/1 var(--body-font); }
+.dates button:enabled:hover { background: var(--surface-light); color: var(--accent); }
+.dates button:disabled { opacity: .42; }
+.dates a { margin-left: auto; }
+
+.picker { margin-top: 10px; gap: 8px; color: var(--text-dim); font-size: 12px; }
+.picker > div { flex: 0 1 138px; }
+.picker label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+.picker > div { position: relative; }
+
+.traces {
+  flex: 1;
+  display: grid;
+  gap: 14px;
+  margin-top: 14px;
+}
+.traces .trace {
+  display: flex;
+  flex-direction: column;
+  align-items: start;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+}
+.traces .trace + .trace { padding-top: 14px; border-top: 1px solid var(--border); }
+.trace h3 { font: 600 13px/1.4 var(--body-font); }
+.trace p { font-size: 12px; line-height: 1.5; color: var(--text-dim); }
+.reading {
+  margin-block: 3px 8px;
+  font: 500 clamp(16px, 2.2cqi, 21px)/1.35 var(--mono-font);
+  letter-spacing: -.04em;
+}
+a.reading:hover { color: var(--accent); text-decoration: underline; text-underline-offset: 4px; }
+
+.graph {
+  align-self: stretch;
+  height: clamp(136px, 16cqi, 250px);
+  margin-bottom: 6px;
+  position: relative;
+  touch-action: pan-y;
+  user-select: none;
+  cursor: crosshair;
+}
+/* The same three lines the graph would have. */
+.blank {
+  cursor: auto;
+  display: grid;
+  place-items: center;
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-dim);
+  background:
+    repeating-linear-gradient(90deg, var(--border) 0 3px, transparent 3px 6px) 0 12% / 100% 1px no-repeat,
+    repeating-linear-gradient(90deg, var(--border) 0 3px, transparent 3px 6px) 0 50% / 100% 1px no-repeat,
+    repeating-linear-gradient(90deg, var(--border) 0 3px, transparent 3px 6px) 0 88% / 100% 1px no-repeat;
+}
+.plot, .selection, .empty { position: absolute; pointer-events: none; }
+.selection {
+  top: 0;
+  bottom: 0;
+  background: color-mix(in srgb, currentColor 16%, transparent);
+  border-inline: 1px solid currentColor;
+}
+.empty {
+  inset: 8px 8px 26px 30px;
+  display: grid;
+  place-items: center;
+  color: var(--text-dim);
+  text-align: center;
+  font-size: 12px;
+}
+
+@container measures (min-width: 480px) {
+  .traces { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0; }
+  .traces .trace + .trace {
+    padding: 0 0 0 12px;
+    border-top: 0;
+    border-left: 1px solid var(--border);
+  }
+  .traces .trace:not(:last-child) { padding-right: 10px; }
+}
+@media (pointer: coarse) {
+  .dates button { min-height: 44px; min-width: 44px; }
+  .dates a { min-height: 44px; }
+}
+@media (max-width: 760px) {
+  .dates { padding: 3px 5px; border-top: 0; font-size: 13px; }
+  .dates output { flex: 1 1 calc(100% - 108px); text-align: center; color: var(--foreground); }
+  .dates button { min-width: 44px; min-height: 44px; }
+  .dates output ~ [aria-label$="window"] + button { margin-left: auto; }
+
+  .traces { grid-template-columns: minmax(0, 1fr); gap: 0; margin: 0; }
+  .traces .trace, .traces .trace:is(:not(:last-child), * + *) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 0 10px;
+    padding: 9px 15px 12px;
+    border-top: 1px solid var(--border);
+    border-left: 0;
+  }
+  .traces h3 { display: flex; align-items: center; gap: 9px; font-size: 16px; }
+  .traces .reading { display: grid; align-content: center; min-height: 44px; margin: 0; font-size: 18px; font-weight: 700; }
+  .graph, .trace p { grid-column: 1 / -1; }
+  .graph { height: 128px; }
+
+  .picker { margin: 0; gap: 12px; font-size: 13px; }
+  .picker > span { display: none; }
+  .picker > div { flex: 1 1 152px; }
+  .picker > :global(.fixed) { position: fixed; } /* The calendar's sheet. */
+  .picker label { position: static; width: auto; height: auto; clip-path: none; font-weight: 600; color: var(--foreground); }
+  .picker > p { order: 1; flex-basis: 100%; }
+  .picker > button { order: 2; }
+}

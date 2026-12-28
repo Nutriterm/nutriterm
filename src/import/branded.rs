@@ -12,7 +12,7 @@ const BRANDED_ZIP_URL: &str =
 
 /// Download the USDA Branded Foods CSV zip and import.
 pub fn download_and_import(conn: &Connection) -> Result<()> {
-    eprintln!("Downloading USDA Branded Foods database (~427 MB)...");
+    eprintln!("Downloading USDA Branded Foods database (~441 MB)...");
     eprintln!("This is a large download and may take several minutes.");
 
     let response = ureq::get(BRANDED_ZIP_URL).call()?;
@@ -105,6 +105,7 @@ fn import_data(
     measure_unit_csv: &str,
 ) -> Result<()> {
     let tx = begin_import(conn)?;
+    crate::barcode::install(&tx)?;
 
     // Register source
     let now = chrono::Local::now().to_rfc3339();
@@ -132,12 +133,14 @@ fn import_data(
 
     // 3. Parse brand info first (FDC ID -> brand name, serving info)
     eprint!("  Parsing brand info...");
-    let (brand_map, serving_map) = parse_branded_food(branded_csv)?;
+    let mut gtins = HashMap::new();
+    let (brand_map, serving_map) = parse_branded_food(branded_csv, &mut gtins)?;
     eprintln!(" {} brands", brand_map.len());
 
     // 4. Foods with ID remapping (to avoid collisions with SR Legacy)
     eprint!("  Importing foods...");
-    let (food_count, id_remap) = import_foods_remapped(&tx, food_csv, source_id, &brand_map)?;
+    let (food_count, id_remap) =
+        import_foods_remapped(&tx, food_csv, source_id, &brand_map, &gtins)?;
     eprintln!(" {}", food_count);
 
     // 5. Food nutrients using remapped IDs
@@ -224,6 +227,7 @@ fn import_categories(conn: &Connection, csv_data: &str) -> Result<usize> {
 )]
 fn parse_branded_food(
     csv_data: &str,
+    gtins: &mut HashMap<i64, String>,
 ) -> Result<(HashMap<i64, String>, HashMap<i64, (f64, String, String)>)> {
     let mut brands: HashMap<i64, String> = HashMap::new();
     let mut servings: HashMap<i64, (f64, String, String)> = HashMap::new();
@@ -238,6 +242,7 @@ fn parse_branded_food(
     // Find column indices by name since column order may vary
     let fdc_id_idx = headers.iter().position(|h| h == "fdc_id");
     let brand_owner_idx = headers.iter().position(|h| h == "brand_owner");
+    let gtin_idx = headers.iter().position(|h| h == "gtin_upc");
     let brand_name_idx = headers.iter().position(|h| h == "brand_name");
     let serving_size_idx = headers.iter().position(|h| h == "serving_size");
     let serving_unit_idx = headers.iter().position(|h| h == "serving_size_unit");
@@ -254,6 +259,12 @@ fn parse_branded_food(
             None => continue,
         };
 
+        if let Some(code) = gtin_idx
+            .and_then(|i| record.get(i))
+            .and_then(crate::barcode::normalize)
+        {
+            gtins.insert(fdc_id, code);
+        }
         // Brand: prefer brand_name, fall back to brand_owner
         let brand = brand_name_idx
             .and_then(|i| record.get(i))
@@ -288,6 +299,24 @@ fn parse_branded_food(
     Ok((brands, servings))
 }
 
+#[test]
+fn barcode_column_is_not_mistaken_for_the_usda_identifier() -> Result<()> {
+    let mut codes = HashMap::new();
+    let (brands, _) = parse_branded_food(
+        "fdc_id,gtin_upc,brand_name\n13,036000291452,Sweets\n14,12345678,Sweets\n",
+        &mut codes,
+    )?;
+    assert_eq!(codes.len(), 1);
+    assert_eq!(codes[&13], "00036000291452");
+    assert_eq!(brands[&14], "Sweets");
+    Ok(())
+}
+
+/// Runs for every label in the file. The plus sign keeps SQLite off the index
+/// on `is_custom`, which matches the whole catalog.
+pub(super) const INSTALLED: &str = "SELECT id FROM foods WHERE source_id=?1 AND source_food_id=?2
+     AND deleted_at IS NULL AND +is_custom=0 LIMIT 1";
+
 /// Import foods WITHOUT specifying the `id` column, letting SQLite auto-assign
 /// new row IDs. Returns the count and a remap from original FDC ID -> new DB ID.
 fn import_foods_remapped(
@@ -295,6 +324,7 @@ fn import_foods_remapped(
     csv_data: &str,
     source_id: i64,
     brand_map: &HashMap<i64, String>,
+    gtins: &HashMap<i64, String>,
 ) -> Result<(usize, HashMap<i64, i64>)> {
     let mut stmt = conn.prepare(
         "INSERT INTO foods (description, category_id, brand, is_custom, is_recipe, source_id, source_food_id)
@@ -311,8 +341,20 @@ fn import_foods_remapped(
         ids.into_iter().collect()
     };
 
-    // Dedup index: skip foods that already exist with same name+brand
-    let mut dedup = build_dedup_index(conn);
+    // With a code, match the catalog ID instead of the name. Two package
+    // labels with the same name can have completely different nutrition.
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_food_origin
+                         ON foods(source_id,source_food_id)",
+    )?;
+    let mut lookup = conn.prepare(INSTALLED)?;
+    let mut dedup = build_dedup_index(conn)?;
+    let newest = newest_labels(csv_data, gtins)?;
+    eprintln!(
+        "  {} unique barcodes, {} prior label revisions skipped",
+        newest.len(),
+        gtins.len().saturating_sub(newest.len())
+    );
 
     let mut remap: HashMap<i64, i64> = HashMap::new();
     let mut count = 0;
@@ -337,8 +379,24 @@ fn import_foods_remapped(
             description.to_lowercase(),
             brand.unwrap_or("").to_lowercase(),
         );
-        if let Some(&existing_id) = dedup.get(&key) {
-            remap.insert(fdc_id, existing_id);
+        if let Some(code) = gtins.get(&fdc_id) {
+            use rusqlite::OptionalExtension;
+            if !newest.contains(&fdc_id) {
+                continue;
+            }
+            if let Some(id) = lookup
+                .query_row(params![source_id, fdc_id.to_string()], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .optional()?
+            {
+                crate::barcode::assign(conn, id, code)?;
+                skipped += 1;
+                continue;
+            }
+        } else if dedup.contains_key(&key) {
+            // Do not attach a skipped row's portions or nutrients to a
+            // different product merely because its name matched.
             skipped += 1;
             continue;
         }
@@ -351,6 +409,9 @@ fn import_foods_remapped(
             fdc_id.to_string()
         ])?;
         let new_id = conn.last_insert_rowid();
+        if let Some(code) = gtins.get(&fdc_id) {
+            crate::barcode::assign(conn, new_id, code)?;
+        }
         remap.insert(fdc_id, new_id);
         dedup.insert(key, new_id);
         count += 1;
@@ -367,6 +428,51 @@ fn import_foods_remapped(
         eprint!(" ({} dupes skipped)", skipped);
     }
     Ok((count, remap))
+}
+
+// The Branded archive contains historical versions of the same label.
+// Use the newest publication date, then FDC ID, independent of file order.
+fn newest_labels(
+    food_csv: &str,
+    codes: &HashMap<i64, String>,
+) -> Result<std::collections::HashSet<i64>> {
+    if codes.is_empty() {
+        return Ok(Default::default());
+    }
+    let mut csv = csv::Reader::from_reader(food_csv.as_bytes());
+    let date = csv.headers()?.iter().position(|k| k == "publication_date");
+    let mut winners = HashMap::new();
+    for record in csv.records() {
+        let row = record?;
+        let Some(id) = row.get(0).and_then(|s| s.parse::<i64>().ok()) else {
+            continue;
+        };
+        let Some(code) = codes.get(&id) else { continue };
+        let published = date.and_then(|i| row.get(i)).unwrap_or("");
+        let stamp = published
+            .replace('-', "")
+            .parse::<u32>()
+            .unwrap_or_default();
+        let entry = winners.entry(code).or_insert((stamp, id));
+        *entry = (*entry).max((stamp, id));
+    }
+    Ok(winners.into_values().map(|(_, id)| id).collect())
+}
+
+#[test]
+fn barcode_uses_newest_label_then_highest_id() -> Result<()> {
+    let codes = HashMap::from([
+        (22, "00036000291452".into()),
+        (21, "00036000291452".into()),
+        (30, "00036000291452".into()),
+        (5, "04006381333931".into()),
+    ]);
+    let keep = newest_labels(
+        "fdc_id,publication_date\n22,2024-05-08\n30,2022-02-04\n21,2024-05-08\n5,2022-01-04\n",
+        &codes,
+    )?;
+    assert_eq!(keep, std::collections::HashSet::from([22, 5]));
+    Ok(())
 }
 
 /// Import food_nutrient records using the ID remap so that `food_id` references

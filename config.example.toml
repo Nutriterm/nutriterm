@@ -1,3 +1,4 @@
+# Modified for Nutriterm 1.0 from v0.6.1 on 2026-12-20.
 # Nutriterm configuration
 # On Linux, place this file at ~/.config/nutriterm/config.toml.
 # On macOS, use ~/Library/Application Support/nutriterm/config.toml.
@@ -7,16 +8,25 @@
 # data_dir = "/path/to/nutriterm"
 
 [display]
+# Terminal startup view: diary, nutrients, trends or profile.
+# default_view = "diary"
+# Terminal dates: iso (2026-12-31), us (12/31/2026), eu (31/12/2026),
+# dd.mm.yyyy, dd-mm-yyyy or long (December 31, 2026).
+# date_format = "iso"
 # Unit system: "metric" or "imperial"
 # units = "metric"
 
 [theme]
-# Use your terminal's palette, including its default background and transparency.
-# Other presets: catppuccin (default), warm-coffee, lofi-night, rose-pine, nord, gruvbox.
+# Catppuccin is the default. It keeps your terminal background and transparency.
+# Use "terminal" to follow your terminal's palette, too.
+# Other presets include sakura, warm-coffee, lofi-night, rose-pine, nord and gruvbox.
 # Omit preset to save your selection in Options. A preset here pins the startup
 # theme across diaries. Try another for one session with --theme NAME.
 # preset = "terminal"
 
+# For Sakura with a dark, transparent terminal, set preset = "sakura" and
+# background = "default".
+#
 # Override individual colors on any preset. Use "default" for the terminal's
 # foreground or background, "#rrggbb" for RGB, or "ansi:0" through "ansi:255".
 # ANSI names are black, red, green, yellow, blue, magenta, cyan and white.

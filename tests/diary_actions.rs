@@ -1,3 +1,4 @@
+// Modified for Nutriterm 1.0 from v0.6.1 on 2026-12-20.
 //! Verify what a key sequence actually persists, including stale selections.
 use chrono::NaiveDate;
 use crossterm::event::{
@@ -83,8 +84,11 @@ fn moved_rows_can_be_reordered_even_with_legacy_ties() {
     a.db.conn()
         .execute("UPDATE diary_entries SET sort_order=0 WHERE id=?1", [y])
         .unwrap();
+    // Concurrent rows at one position appear in sync identity order.
+    let mut expected = names(&a.db, day());
+    expected.reverse();
     a.db.swap_diary_sort_order(x, y).unwrap();
-    assert_eq!(names(&a.db, day()), ["Bread", "Rice"]);
+    assert_eq!(names(&a.db, day()), expected);
     assert!(!a.db.remove_daily_meal(day(), "Lunch").unwrap());
     a.db.delete_diary_entry(x).unwrap();
     a.db.delete_diary_entry(y).unwrap();
@@ -120,16 +124,31 @@ fn failed_multi_cut_and_undo_are_atomic() {
          BEGIN SELECT RAISE(ABORT, 'undo failed'); END;"
         ))
         .unwrap();
-    first(&mut a);
-    a.selection_anchor = Some(a.diary_cursor);
-    a.diary_cursor += 1;
-    a.handle_key(cut);
-    assert!(names(&a.db, day()).is_empty());
+    let cut_both = |a: &mut App| {
+        first(a);
+        a.selection_anchor = Some(a.diary_cursor);
+        a.diary_cursor += 1;
+        a.handle_key(cut);
+        assert!(names(&a.db, day()).is_empty());
+    };
+    cut_both(&mut a);
     undo(&mut a);
     assert!(names(&a.db, day()).is_empty());
     a.db.conn()
         .execute_batch("DROP TRIGGER fail_restore;")
         .unwrap();
+    a.db.restore_diary_entries(&[x, y]).unwrap();
+    a.refresh_diary();
+
+    // A diary that can't be written for now keeps the step for later.
+    cut_both(&mut a);
+    let writable = |a: &App, on: bool| {
+        a.db.conn().pragma_update(None, "query_only", !on).unwrap();
+    };
+    writable(&a, false);
+    undo(&mut a);
+    assert!(names(&a.db, day()).is_empty());
+    writable(&a, true);
     undo(&mut a);
     let ids: Vec<_> =
         a.db.get_diary_entries(day())
@@ -333,12 +352,16 @@ fn move_and_undo_restore_visible_order_even_when_positions_collide() {
     a.db.conn()
         .execute("UPDATE diary_entries SET sort_order=1 WHERE id=?1", [id])
         .unwrap();
+    let original = names(&a.db, day());
+    assert_eq!(original[0], "Toast");
+    let mut moved = original.clone();
+    moved.rotate_right(1);
     a.refresh_diary();
     first(&mut a);
     keys(&mut a, &[Down, Down, Char('m'), Up, Up, Enter]);
-    assert_eq!(names(&a.db, day()), ["Coffee", "Toast", "Fruit"]);
+    assert_eq!(names(&a.db, day()), moved);
     undo(&mut a);
-    assert_eq!(names(&a.db, day()), ["Toast", "Fruit", "Coffee"]);
+    assert_eq!(names(&a.db, day()), original);
 }
 
 #[test]

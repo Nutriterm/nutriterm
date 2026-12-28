@@ -1,0 +1,154 @@
+.launch, .settings {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 34px;
+  border-radius: var(--control-radius);
+  padding: 6px 10px;
+  color: var(--text-dim);
+}
+.launch { order: 1; margin-top: auto; }
+.launch:hover, .settings:hover { background: var(--surface-light); color: var(--foreground); }
+.settings {
+  width: 100%;
+  padding: 16px;
+  font-size: 14px;
+  color: var(--foreground);
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+.settings span:last-child { color: var(--accent); margin-left: auto; font-size: 13px; }
+
+.sheet {
+  inset: auto;
+  position: fixed;
+  margin: 0;
+  --sheet-width: min(432px, calc(100% - 24px));
+  width: var(--sheet-width);
+  /* Clamp before the resize observer runs so the sheet never clips. */
+  left: clamp(12px, var(--anchor-x, 12px), calc(100% - var(--sheet-width) - 12px));
+  max-width: none;
+  max-height: min(var(--available-height, 100dvh), calc(100dvh - 24px));
+  padding: 0;
+  border-radius: var(--card-radius);
+  border: 1px solid var(--border-field);
+  background: var(--surface);
+  color: var(--foreground);
+  font-family: var(--body-font);
+  line-height: 1.4;
+  box-shadow: 0 18px 65px #0006;
+}
+.sheet[open] { display: flex; flex-direction: column; }
+@media (prefers-reduced-motion: no-preference) {
+  .sheet[open] { animation: pop .14s cubic-bezier(.2,.7,.18,1); }
+}
+@keyframes pop { from { opacity: .5; transform: scale(.966); } }
+.sheet::backdrop { background: rgb(0 0 0 / .20); }
+.head, .actions { display: flex; align-items: center; gap: 8px; padding: 12px 16px; }
+.head { border-bottom: 1px solid var(--border); justify-content: space-between; }
+.head h2 { font: var(--title-weight) var(--dialog-size)/1.2 var(--title-font); color: var(--label); }
+.head button:hover { color: var(--foreground); background: var(--surface-light); }
+.head button { border-radius: var(--control-radius); width: 32px; height: 32px; font: 22px/1 sans-serif; color: var(--text-dim); }
+.scroll { min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 12px 16px; }
+.sheet legend { display: block; color: var(--text-dim); font: 500 11px/1.5 var(--mono-font); margin: 0 0 5px; text-transform: uppercase; letter-spacing: .07em; }
+.gallery { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 6px; }
+.option {
+  position: relative;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  padding: 4px;
+  border-radius: var(--control-radius);
+  border: 1px solid var(--border);
+  line-height: 1.3;
+  font-size: 11px;
+  gap: 5px;
+  text-align: center;
+  color: var(--text-dim);
+}
+.option > span:last-child { margin-block: auto; padding-block: 2px; font-family: var(--sans); }
+.option input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+.option:has(input:checked) { color: var(--accent); border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+.option:focus-within { outline: 2px solid var(--foreground); outline-offset: 1px; }
+.swatch {
+  position: relative;
+  overflow: hidden;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  place-items: center start;
+  padding: 5px 8px;
+  background: var(--canvas), var(--background);
+  border-radius: var(--control-radius);
+  color: var(--label);
+}
+.swatch::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background-image: var(--pattern);
+  background-size: var(--pattern-size);
+  opacity: var(--texture-opacity);
+}
+.swatch b { grid-row: 1 / 4; font: var(--title-weight) 23px/1.2 var(--title-font); }
+.swatch i { display: block; height: 3px; width: 100%; background: var(--chart-1); border-radius: var(--meter-radius); }
+.swatch i:nth-child(3) { width: 65%; background: var(--chart-2); }
+.swatch i:last-child { width: 85%; background: var(--chart-3); }
+.group { margin-top: 12px; }
+.group > div { display: flex; flex-wrap: wrap; gap: 4px; }
+.group button, .actions button {
+  padding: 6px 8px;
+  font-size: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--control-radius);
+  color: var(--text-dim);
+}
+.group button { flex: auto; }
+.group, .preset { min-width: 0; }
+.option:hover .swatch { box-shadow: inset 0 0 0 1px var(--border); }
+.group button[aria-pressed="true"], .actions button:last-child {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+.group button i { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 5px; }
+.group button:hover, .actions button:hover, .option:hover { color: var(--foreground); border-color: var(--text-dim); }
+.help { font-size: 12px; color: var(--text-dim); margin-top: 14px; }
+.saving, .error {
+  position: fixed;
+  z-index: 60;
+  top: max(12px, env(safe-area-inset-top));
+  left: 50%;
+  transform: translateX(-50%);
+  width: max-content;
+  max-width: calc(100% - 24px);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 14px;
+  font-size: 13px;
+  background: var(--surface);
+  color: var(--foreground);
+  border: 1px solid var(--border-field);
+  border-radius: var(--card-radius);
+  box-shadow: 0 4px 24px #0002;
+}
+.saving { pointer-events: none; animation: reveal .12s .35s backwards; }
+@keyframes reveal { from { opacity: 0; } }
+.error button { padding: 6px; color: var(--accent); text-decoration: underline; }
+.actions { border-top: 1px solid var(--border); }
+.actions button { padding: 8px 12px; }
+.actions button:first-child { margin-right: auto; }
+.actions button:last-child { font-weight: 600; }
+@media (max-width: 760px) {
+  .launch { order: 0; margin: 0; padding: 4px; min-width: 28px; justify-content: center; }
+  .launch span { display: none; }
+  .sheet { max-height: min(var(--available-height, 100dvh), calc(100dvh - 86px - env(safe-area-inset-top))); }
+  .actions { padding-bottom: calc(12px + env(safe-area-inset-bottom)); }
+  .group button { min-height: 36px; }
+}
+@media (max-width: 405px) {
+  .head, .actions, .scroll { padding-inline: 10px; }
+  .gallery { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .actions button { padding: 8px; }
+}

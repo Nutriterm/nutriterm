@@ -88,6 +88,7 @@ fn parse_food_recipe(
             food_external_id: external_id,
             qty: 1.0,
             gram_weight: 100.0,
+            logged_at: None,
         });
         meal_dates.insert((date, meal));
     }
@@ -212,6 +213,7 @@ fn parse_biometric(rows: Rows) -> (Vec<ParsedWeight>, Vec<ParsedBodyFat>) {
                     external_id: date.clone(),
                     date,
                     weight_kg: kg,
+                    unlabelled: None,
                 });
             }
             "Body Fat" => {
@@ -251,6 +253,7 @@ fn parse_exercise(rows: Rows) -> Vec<ParsedActivity> {
             name,
             kcal,
             duration_min: minutes,
+            logged_at: None,
         });
     }
     out
@@ -279,6 +282,11 @@ fn parse_notes(rows: Rows) -> Vec<ParsedNote> {
 pub fn parse(files: HashMap<String, String>) -> ParsedImport {
     let mut out = ParsedImport::empty(ImportSource::Cronometer);
     let mut rows = records::read(&mut out, files, |name| {
+        match name {
+            "servings.csv" => return Some("cronometer:food_recipe"),
+            "dailysummary.csv" => return Some("computed_locally"),
+            _ => {}
+        }
         [
             ("food_recipe_export", "cronometer:food_recipe"),
             ("food_export", "cronometer:food_export"),

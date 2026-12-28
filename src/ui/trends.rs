@@ -1,3 +1,4 @@
+// Modified for Nutriterm 1.0 from v0.6.1 on 2026-12-20.
 //! Six time-aligned traces and a detailed view of one metric.
 mod plot;
 
@@ -8,7 +9,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 
-use crate::app::{App, InputMode};
+use crate::app::App;
 use crate::nutrition;
 use crate::theme::Theme;
 pub(crate) use plot::Fill;
@@ -92,15 +93,13 @@ impl Series {
         let id = app.chart_metrics[slot];
         let days = app.trend_days + HISTORY as u32;
         let raw = app.cached_trend(id, days, || match id {
-            METRIC_WEIGHT => app.db.weight_entries(days).unwrap_or_default(),
+            METRIC_WEIGHT => app.drawn(app.db.weight_entries(days)),
             METRIC_WATER => app
-                .db
-                .daily_water_trend(days)
-                .unwrap_or_default()
+                .drawn(app.db.daily_water_trend(days))
                 .into_iter()
                 .map(|(d, v)| (d, f64::from(v)))
                 .collect(),
-            _ => app.db.daily_nutrient_trend(id, days).unwrap_or_default(),
+            _ => app.drawn(app.db.daily_nutrient_trend(id, days)),
         });
         let mut samples = vec![None; app.chart_days() + HISTORY];
         for (date, v) in raw {
@@ -191,7 +190,15 @@ fn target_history(
             id,
             nutrition::PROTEIN | nutrition::CARBOHYDRATE | nutrition::TOTAL_FAT
         );
-    if app.chart_focus || (id != nutrition::ENERGY_KCAL && !split) {
+    let by_budget = id == nutrition::ENERGY_KCAL
+        || split
+        || (id == nutrition::SATURATED_FAT
+            && app
+                .cached_targets()
+                .goal(id, profile, None)
+                .and_then(|target| target.rda)
+                .is_none());
+    if app.chart_focus || !by_budget {
         return Vec::new();
     }
     let budgets = app.cached_trend(DAILY_BUDGET, app.trend_days, || {
@@ -285,7 +292,7 @@ fn metric_reference_lines(
     let mut lines = Vec::new();
     if let Some(v) = goal.rda {
         let label = match metric_id {
-            METRIC_WATER | nutrition::ENERGY_KCAL => "Target",
+            METRIC_WATER | nutrition::ENERGY_KCAL | nutrition::SATURATED_FAT => "Target",
             nutrition::PROTEIN | nutrition::TOTAL_FAT | nutrition::CARBOHYDRATE => {
                 if profile.nutrition_mode == "recommended" {
                     "RDA"
@@ -493,7 +500,7 @@ pub fn render(f: &mut Frame, app: &App, area: Rect) {
     let selected = app.chart_days() - 1 - (app.chart_day - app.chart_scroll);
     let start = Local::now().date_naive()
         - chrono::Duration::days((app.chart_scroll + app.chart_days() - 1) as i64);
-    let profile = app.db.get_profile().unwrap_or_default();
+    let profile = app.drawn(app.db.get_profile());
     // Focus has a single-day reference. Traces reads its captions and
     // plotted targets from the same cached series, independent of hover.
     let budget = if app.chart_focus {
@@ -556,9 +563,6 @@ pub fn render(f: &mut Frame, app: &App, area: Rect) {
     }
     if app.chart_dropdown.is_some() {
         render_dropdown(f, app, area);
-    }
-    if app.input_mode == InputMode::WeightInput {
-        render_weight_input(f, app, area);
     }
 }
 
@@ -664,7 +668,7 @@ fn chart(f: &mut Frame, app: &App, area: Rect, s: &Series, start: NaiveDate, sel
     let date = start + chrono::Duration::days(selected as i64);
     let mut amount = s.display(values[selected]);
     if mode == Cursor::Solo {
-        amount = format!("{} · {amount}", date.format("%b %-d"));
+        amount = format!("{} · {amount}", app.short_date(date));
     }
     pair(f, area, name(app, s), Span::styled(amount, emph));
     let captions = if !s.daily_targets.is_empty() {
@@ -734,7 +738,7 @@ fn chart(f: &mut Frame, app: &App, area: Rect, s: &Series, start: NaiveDate, sel
     for k in 0..labels {
         let j = plot::x(k, labels, values.len());
         let date = start + chrono::Duration::days(j as i64);
-        let label = date.format("%b %e").to_string();
+        let label = app.short_date(date);
         let x = plot.x + plot::x(j, values.len(), plot.width as usize) as u16;
         let x = x.saturating_sub(3).clamp(plot.x, plot.right() - 6);
         f.buffer_mut().set_string(x, plot.bottom(), label, dim);
@@ -755,7 +759,7 @@ fn chart(f: &mut Frame, app: &App, area: Rect, s: &Series, start: NaiveDate, sel
         f.buffer_mut().set_string(
             plot.x,
             plot.y + plot.height / 2,
-            "No data in this range",
+            app.read_error().unwrap_or("No data in this range"),
             dim,
         );
         return;
@@ -870,7 +874,7 @@ fn chart(f: &mut Frame, app: &App, area: Rect, s: &Series, start: NaiveDate, sel
         } else if s.slot == app.chart_slot && app.trace_overlay && app.chart_dropdown.is_none() {
             let label = format!(
                 " {} · {} ",
-                date.format("%b %-d"),
+                app.short_date(date),
                 s.display(values[selected])
             );
             point_label(f, app, plot, (cursor, y), &label, s.color, target.as_ref());
@@ -896,7 +900,7 @@ fn table(f: &mut Frame, app: &App, area: Rect, layout: Layout, series: &[Series]
             Style::new().fg(app.theme.border),
         );
         let day = Local::now().date_naive() - chrono::Duration::days(app.chart_day as i64);
-        let label = day.format("%b %e").to_string().to_uppercase();
+        let label = app.short_date(day).to_uppercase();
         for (cx, label) in [
             (first.x, "METRIC"),
             (x, "TREND"),
@@ -1018,87 +1022,6 @@ fn render_dropdown(f: &mut Frame, app: &App, charts_area: Rect) {
     }
 
     f.render_widget(Paragraph::new(lines), inner);
-}
-
-fn render_weight_input(f: &mut Frame, app: &App, area: Rect) {
-    let unit_label = if app.weight_unit_kg { "kg" } else { "lbs" };
-    let title = format!(" Log Weight ({}) ", unit_label);
-    let width = 40u16.min(area.width);
-    let x = (area.width.saturating_sub(width)) / 2;
-    let y = area.height / 2;
-    let input_area = Rect::new(x, y, width, 3);
-
-    let block = Block::default()
-        .title(Span::styled(
-            title,
-            Style::default()
-                .fg(app.theme.accent)
-                .add_modifier(Modifier::BOLD),
-        ))
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(app.theme.accent));
-
-    let inner = block.inner(input_area);
-    super::clear(f, app, input_area);
-    f.render_widget(block, input_area);
-
-    let input_style = if app.weight_unit_focus {
-        Style::default().fg(app.theme.fg)
-    } else {
-        Style::default()
-            .fg(app.theme.fg)
-            .add_modifier(Modifier::BOLD)
-    };
-    let cursor_char = if app.weight_unit_focus { "" } else { "_" };
-
-    let btn_style = if app.weight_unit_focus {
-        app.theme.selected().add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(app.theme.fg_dim)
-    };
-
-    let line = Line::from(vec![
-        Span::styled(
-            format!("> {}{}", app.input_buffer, cursor_char),
-            input_style,
-        ),
-        Span::raw("  "),
-        Span::styled(format!(" {} ▾ ", unit_label), btn_style),
-    ]);
-    f.render_widget(Paragraph::new(line), inner);
-
-    // Unit dropdown overlay
-    if app.weight_unit_open {
-        let opts = ["kg", "lbs"];
-        let dd_x = inner.x + 2 + app.input_buffer.len() as u16 + 4;
-        let dd_y = inner.y + 1;
-        let dd_w = 7u16;
-        let dd_h = 4u16; // 2 options + 2 borders
-        let dd_area = Rect::new(dd_x, dd_y, dd_w, dd_h);
-        super::clear(f, app, dd_area);
-
-        let dd_block = Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(app.theme.accent));
-        let dd_inner = dd_block.inner(dd_area);
-        f.render_widget(dd_block, dd_area);
-
-        let mut dd_lines = Vec::new();
-        for (i, opt) in opts.iter().enumerate() {
-            if i == app.weight_unit_cursor {
-                dd_lines.push(Line::from(Span::styled(
-                    format!("{:<width$}", opt, width = dd_inner.width as usize),
-                    app.theme.selected().add_modifier(Modifier::BOLD),
-                )));
-            } else {
-                dd_lines.push(Line::from(Span::styled(
-                    format!("{:<width$}", opt, width = dd_inner.width as usize),
-                    Style::default().fg(app.theme.fg),
-                )));
-            }
-        }
-        f.render_widget(Paragraph::new(dd_lines), dd_inner);
-    }
 }
 
 #[cfg(test)]
@@ -1235,7 +1158,13 @@ mod tests {
             let buf = term.backend().buffer();
             let panel = layout.panel(area, 0);
             let plot = plot_area(panel);
-            let ink = app.theme.meal_dinner;
+            // A fallback color is only needed when the accent resembles the goal.
+            let ink = if similar(app.theme.accent, app.theme.warning) {
+                app.theme.meal_dinner
+            } else {
+                app.theme.accent
+            };
+            assert_ne!(ink, app.theme.warning);
             assert_eq!(buf[(panel.right() - 1, panel.y)].fg, ink);
             assert_eq!(buf[(panel.right() - 1, panel.y + 1)].fg, app.theme.warning);
             assert!((plot.y..plot.bottom()).any(|y| {

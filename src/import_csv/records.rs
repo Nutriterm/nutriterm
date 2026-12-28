@@ -1,3 +1,4 @@
+// Modified for Nutriterm 1.0 from v0.6.1 on 2026-12-20.
 //! Decode each file once. Header validation and value lookup must use
 //! the same trimmed names. Preserve file and physical line for errors.
 use super::{headers, ImportSource, ParsedImport, SkippedFile, Warning};
@@ -40,6 +41,11 @@ fn date(value: &str, loseit: bool) -> Option<String> {
     None
 }
 
+/// How Lose It! writes an amount it doesn't know.
+fn unknown(value: &str) -> bool {
+    value.eq_ignore_ascii_case("n/a")
+}
+
 fn validate_row(
     row: &mut Row,
     spec: &str,
@@ -70,6 +76,9 @@ fn validate_row(
         }
     }
     for (key, raw) in row.iter_mut() {
+        if !crate::db::valid_text(raw) {
+            return Err(format!("Unsupported control character in {key}"));
+        }
         if raw.is_empty()
             || !(numeric.contains(key.as_str())
                 || matches!(
@@ -86,6 +95,10 @@ fn validate_row(
         {
             continue;
         }
+        if loseit && numeric.contains(key.as_str()) && unknown(raw) {
+            raw.clear();
+            continue;
+        }
         if loseit && raw.contains(',') {
             let (whole, fraction) = raw.split_once('.').unwrap_or((raw, ""));
             let mut groups = whole.trim_start_matches(['-', '+']).split(',');
@@ -99,8 +112,29 @@ fn validate_row(
             }
             *raw = raw.replace(',', "");
         }
-        if !raw.parse::<f64>().is_ok_and(f64::is_finite) {
+        let Some(value) = raw.parse::<f64>().ok().filter(|n| n.is_finite()) else {
             return Err(format!("Invalid number in {key}"));
+        };
+        // Lose It and Cronometer may encode exercise as negative energy.
+        // Their parsers take the absolute value. Food amounts are unsigned.
+        if numeric.contains(key.as_str()) && !spec.contains(":exercise") && value < 0.0 {
+            return Err(format!("Negative nutrient amount in {key}"));
+        }
+        if (key == "Weight" && value <= 0.0)
+            || (key == "Exercise Calories" && value < 0.0)
+            || (matches!(key.as_str(), "Exercise Calories" | "Calories Burned")
+                || (spec == "loseit:exercise_logs" && key == "Calories"))
+                && !crate::numbers::ACTIVITY_KCAL.contains(value.abs().round())
+        {
+            return Err(format!("Out-of-range value in {key}"));
+        }
+    }
+    if spec == "cronometer:biometric" {
+        let amount = row["Amount"].parse::<f64>().map_err(|_| "Invalid amount")?;
+        match row["Metric"].as_str() {
+            "Weight" if amount <= 0.0 => return Err("Invalid weight".into()),
+            "Body Fat" if !(0.0..=100.0).contains(&amount) => return Err("Invalid body fat".into()),
+            _ => {}
         }
     }
     if spec == "loseit:food_logs"
@@ -130,6 +164,7 @@ pub(super) fn read(
         ImportSource::Cronometer => super::nutrients::cronometer_column_to_nid(),
         ImportSource::Mfp => super::nutrients::mfp_column_to_nid(),
         ImportSource::Loseit => super::loseit::loseit_column_to_nid(),
+        _ => unreachable!("Header-based exports use mapped::parse"),
     };
     let numeric: HashSet<_> = nutrients.into_keys().collect();
     for (name, csv) in BTreeMap::from_iter(files) {
@@ -170,6 +205,14 @@ pub(super) fn read(
             continue;
         }
         if result.source == ImportSource::Cronometer {
+            if spec == "cronometer:food_recipe"
+                && !names.iter().any(|n| numeric.contains(n.as_str()))
+            {
+                result.warnings.push(error(
+                    1,
+                    "No nutrient columns. This file can only restore names and portions.".into(),
+                ));
+            }
             let vitamin_d: Vec<_> = names
                 .iter()
                 .filter(|n| n.starts_with("Vitamin D ("))
@@ -187,6 +230,14 @@ pub(super) fn read(
             let record = match record {
                 Err(e) => {
                     let line = e.position().map_or(0, |p| p.line() as usize);
+                    // Lose It! leaves a value out, and nothing says which.
+                    if spec == "loseit:recipes"
+                        && matches!(e.kind(), csv::ErrorKind::UnequalLengths { .. })
+                    {
+                        let message = "Skipped recipe with missing values".into();
+                        result.warnings.push(error(line, message));
+                        continue;
+                    }
                     result.errors.push(error(line, e.to_string()));
                     continue;
                 }
@@ -222,6 +273,15 @@ pub(super) fn read(
                 result
                     .warnings
                     .push(error(line, "Skipped measurement without weight".into()));
+                continue;
+            }
+            // An activity or a weight is nothing without its amount.
+            if (spec == "loseit:exercise_logs" && unknown(&row["Calories"]))
+                || (spec == "loseit:weights" && unknown(&row["Weight"]))
+            {
+                result
+                    .warnings
+                    .push(error(line, "Skipped row without an amount".into()));
                 continue;
             }
             if let Err(message) = validate_row(&mut row, spec, &required, &numeric) {

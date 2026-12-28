@@ -1,3 +1,4 @@
+// Modified for Nutriterm 1.0 from v0.6.1 on 2026-12-22.
 use ratatui::style::{Color, Modifier, Style};
 
 use crate::config::ThemeConfig;
@@ -11,7 +12,20 @@ pub const PRESET_NAMES: &[&str] = &[
     "nord",
     "gruvbox",
     "terminal",
+    "sakura",
 ];
+
+// Only consult the advertised capabilities. No terminal queries or palette changes.
+fn available_colors() -> u16 {
+    let term = std::env::var("TERM").unwrap_or_default();
+    if term == "dumb" || crossterm::style::Colored::ansi_color_disabled() {
+        return 0;
+    }
+    if term.ends_with("-direct") || term == "xterm-kitty" {
+        return u16::MAX;
+    }
+    crossterm::style::available_color_count()
+}
 
 pub struct Theme {
     pub bg: Color,
@@ -56,6 +70,7 @@ impl Theme {
             "nord" => Self::nord(),
             "gruvbox" => Self::gruvbox(),
             "terminal" => Self::terminal(),
+            "sakura" => Self::sakura(available_colors() == 256),
             _ => Self::catppuccin(),
         }
     }
@@ -90,7 +105,9 @@ impl Theme {
                 *slot = color;
             }
         }
-        self.on_accent = config.on_accent.as_deref().and_then(parse_color);
+        if let Some(ink) = config.on_accent.as_deref().and_then(parse_color) {
+            self.on_accent = Some(ink);
+        }
     }
 
     pub(crate) fn base(&self) -> Style {
@@ -108,6 +125,31 @@ impl Theme {
             return self.base().fg(self.accent).add_modifier(Modifier::REVERSED);
         }
         Style::new().fg(Color::Black).bg(self.accent)
+    }
+
+    /// Notes and other quiet words of a popup. The dim color alone is too faint
+    /// to read a sentence in.
+    pub(crate) fn muted(&self) -> Color {
+        match (self.fg, self.fg_dim) {
+            (Color::Rgb(r, g, b), Color::Rgb(x, y, z)) => mix([r, g, b], [x, y, z], 60),
+            _ => self.fg_dim,
+        }
+    }
+
+    /// The bar behind the chosen row of a popup. ANSI colors have no shade that
+    /// is sure to suit both light and dark terminals, so they get none.
+    pub(crate) fn row(&self) -> Style {
+        let bg = match (self.fg, self.bg) {
+            (Color::Rgb(r, g, b), Color::Rgb(x, y, z)) => mix([r, g, b], [x, y, z], 16),
+            // Light text is made for a dark terminal.
+            (Color::Rgb(r, g, b), Color::Reset) => {
+                let light = u16::from(r) + u16::from(g) + u16::from(b) > 382;
+                mix([r, g, b], if light { [0; 3] } else { [255; 3] }, 25)
+            }
+            (_, Color::Indexed(grey @ 232..=249)) => Color::Indexed(grey + 3),
+            _ => return Style::new(),
+        };
+        Style::new().bg(bg)
     }
 
     #[cfg(test)]
@@ -139,6 +181,42 @@ impl Theme {
     }
 
     // ── Presets ───────────────────────────────────────────
+
+    // Nutriterm's Blossom palette, adapted from OldJobobo's Sakura Mochi
+    // (MIT, see CREDITS.md). Use the fixed xterm cube and greys for 256-color
+    // terminals. Slots 0–15 depend on the user's terminal theme.
+    fn sakura(indexed: bool) -> Self {
+        let color = |r, g, b, slot| {
+            if indexed {
+                Color::Indexed(slot)
+            } else {
+                Color::Rgb(r, g, b)
+            }
+        };
+        let bg = color(0x0b, 0x0d, 0x11, 233);
+        let accent = color(0xff, 0x6a, 0xa7, 205);
+        let good = color(0x86, 0xbf, 0x86, 108);
+        Self {
+            bg,
+            fg: color(0xff, 0xd0, 0xdc, 224),
+            fg_dim: color(0x8b, 0xb0, 0xa4, 109),
+            accent,
+            on_accent: Some(bg),
+            good,
+            warning: color(0xd7, 0xbe, 0x96, 180),
+            danger: color(0xf2, 0x38, 0x88, 204),
+            over_limit: color(0xf4, 0xa9, 0x98, 216),
+            border: color(0x5a, 0xa1, 0x5d, 71),
+            grid: color(0x67, 0x82, 0x70, 65),
+            highlight: color(0x8b, 0xdb, 0xe2, 116),
+            meal_breakfast: color(0xe6, 0xd3, 0xb4, 187),
+            meal_lunch: good,
+            meal_dinner: accent,
+            meal_snacks: color(0xcc, 0xa9, 0xf0, 183),
+            preset_index: 7,
+            preset_name: "sakura",
+        }
+    }
 
     fn terminal() -> Self {
         Self {
@@ -308,6 +386,14 @@ impl Default for Theme {
     }
 }
 
+/// `part` percent of one color, the rest of the other.
+fn mix(one: [u8; 3], other: [u8; 3], part: u16) -> Color {
+    let [r, g, b] = [0, 1, 2]
+        .map(|i| (u16::from(one[i]) * part + u16::from(other[i]) * (100 - part)) / 100)
+        .map(|n| n as u8);
+    Color::Rgb(r, g, b)
+}
+
 fn parse_color(value: &str) -> Option<Color> {
     let value = value.trim().to_ascii_lowercase();
     if value == "default" {
@@ -347,10 +433,127 @@ mod tests {
     use crate::config::ThemeConfig;
 
     #[test]
-    fn test_default_theme_is_catppuccin() {
-        let theme = Theme::default();
+    fn fresh_diary_uses_catppuccin_and_keeps_the_terminal_background() {
+        let theme = Theme::from_config(&ThemeConfig::default());
         assert_eq!(theme.preset_name, "catppuccin");
         assert_eq!(theme.preset_index, 3);
+        assert_eq!(theme.bg, Color::Reset);
+        assert_eq!(theme.accent, Color::Rgb(249, 226, 175));
+    }
+
+    #[test]
+    fn quiet_words_can_be_read_in_every_theme() {
+        assert_eq!(Theme::catppuccin().muted(), Color::Rgb(166, 173, 200));
+        for name in PRESET_NAMES {
+            let theme = Theme::from_preset(name);
+            let Color::Rgb(r, g, b) = theme.muted() else {
+                assert_eq!(theme.muted(), theme.fg_dim, "{name}");
+                continue;
+            };
+            // At least 4.5:1 on a dark gray.
+            let light = [r, g, b].map(|c| (f64::from(c) / 255.0).powf(2.2));
+            let light = 0.2126 * light[0] + 0.7152 * light[1] + 0.0722 * light[2];
+            assert!(light + 0.05 > 4.5 * (0.0137 + 0.05), "{name}: {light}");
+        }
+    }
+
+    #[test]
+    fn sakura_matches_the_diary_example_and_supplies_its_own_background() {
+        let theme = Theme::sakura(false);
+        assert_eq!(theme.preset_name, "sakura");
+        assert_eq!(theme.preset_index, 7);
+        for (color, hex) in [
+            (theme.bg, "#0b0d11"),
+            (theme.fg, "#ffd0dc"),
+            (theme.fg_dim, "#8bb0a4"),
+            (theme.border, "#5aa15d"),
+            (theme.grid, "#678270"),
+            (theme.accent, "#ff6aa7"),
+            (theme.highlight, "#8bdbe2"),
+            (theme.good, "#86bf86"),
+            (theme.warning, "#d7be96"),
+            (theme.danger, "#f23888"),
+            (theme.over_limit, "#f4a998"),
+            (theme.meal_breakfast, "#e6d3b4"),
+            (theme.meal_lunch, "#86bf86"),
+            (theme.meal_dinner, "#ff6aa7"),
+            (theme.meal_snacks, "#cca9f0"),
+        ] {
+            assert_eq!(Some(color), parse_hex(hex));
+        }
+        assert_eq!(theme.selected().fg, Some(theme.bg));
+        assert_eq!(theme.selected().bg, Some(theme.accent));
+    }
+
+    #[test]
+    fn sakura_supports_256_color_terminals() {
+        let t = Theme::sakura(true);
+        assert_eq!(t.preset_name, "sakura");
+        assert_eq!(t.bg, Color::Indexed(233));
+        assert_eq!(t.selected().fg, Some(t.bg));
+        for color in [
+            t.fg,
+            t.fg_dim,
+            t.border,
+            t.grid,
+            t.accent,
+            t.highlight,
+            t.good,
+            t.warning,
+            t.danger,
+            t.over_limit,
+            t.meal_breakfast,
+            t.meal_lunch,
+            t.meal_dinner,
+            t.meal_snacks,
+        ] {
+            assert!(matches!(color, Color::Indexed(16..)));
+            assert_ne!(color, t.bg);
+        }
+    }
+
+    #[test]
+    fn existing_diaries_and_color_only_configs_keep_their_base() {
+        let mut config = ThemeConfig::default();
+        for (index, name) in [
+            "warm-coffee",
+            "lofi-night",
+            "rose-pine",
+            "catppuccin",
+            "nord",
+            "gruvbox",
+            "terminal",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let theme = Theme::resolve(&config, Some(index));
+            assert_eq!(theme.preset_name, *name);
+        }
+        config.accent = Some("ansi:99".into());
+        let legacy = Theme::from_config(&config);
+        assert_eq!(legacy.preset_name, "catppuccin");
+        assert_eq!(legacy.bg, Color::Reset);
+        assert_eq!(legacy.accent, Color::Indexed(99));
+        let saved = Theme::resolve(&config, Some(7));
+        assert_eq!(saved.preset_name, "sakura");
+        assert_eq!(saved.accent, legacy.accent);
+    }
+
+    #[test]
+    fn pinned_sakura_allows_terminal_background_and_selection_override() {
+        let mut config = ThemeConfig {
+            preset: Some("sakura".into()),
+            background: Some("default".into()),
+            ..Default::default()
+        };
+        let theme = Theme::resolve(&config, Some(3));
+        assert_eq!(theme.preset_name, "sakura");
+        assert_eq!(theme.bg, Color::Reset);
+        assert_eq!(theme.selected().fg, Some(Theme::from_preset("sakura").bg));
+        config.on_accent = Some("ansi:2".into());
+        let theme = Theme::from_config(&config);
+        assert_eq!(theme.selected().fg, Some(Color::Indexed(2)));
     }
 
     #[test]

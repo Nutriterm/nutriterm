@@ -1,18 +1,19 @@
 # Third-Party Notices
+<!-- Modified for Nutriterm 1.0 from v0.6.1 on 2026-12-20. -->
 
-This file lists the open source software bundled with or used to build nutriterm and the licenses under which it is distributed. It is provided to satisfy the attribution requirements of the Apache License 2.0 and the licenses of the individual components.
+This list covers the Rust dependencies selected for this build. Each component keeps its own license.
 
-Nutriterm itself is licensed under the [Apache License 2.0](LICENSE). The inclusion of a dependency in this list does not imply that the dependency endorses nutriterm or that nutriterm is affiliated with the dependency's authors.
+The application is licensed under [GNU AGPLv3 only](LICENSE). The inclusion of a dependency in this list does not imply that the dependency endorses nutriterm or that nutriterm is affiliated with the dependency's authors.
 
-**Total third-party crates: 282**
+**Total third-party crates: 284**
 
 ## License summary
 
 | Count | License expression |
 | ---: | --- |
-| 151 | `MIT OR Apache-2.0` |
+| 152 | `MIT OR Apache-2.0` |
 | 60 | `MIT` |
-| 17 | `MIT/Apache-2.0` |
+| 18 | `MIT/Apache-2.0` |
 | 15 | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` |
 | 8 | `Apache-2.0 OR MIT` |
 | 3 | `Zlib` |
@@ -110,6 +111,7 @@ Nutriterm itself is licensed under the [Apache License 2.0](LICENSE). The inclus
 | `fast-srgb8` | 1.0.0 | `MIT OR Apache-2.0 OR CC0-1.0` | [link](https://github.com/thomcc/fast-srgb8) |
 | `fastrand` | 2.4.1 | `Apache-2.0 OR MIT` | [link](https://github.com/smol-rs/fastrand) |
 | `filedescriptor` | 0.8.3 | `MIT` | [link](https://github.com/wezterm/wezterm) |
+| `filetime` | 0.2.30 | `MIT/Apache-2.0` | [link](https://github.com/alexcrichton/filetime) |
 | `find-msvc-tools` | 0.1.9 | `MIT OR Apache-2.0` | [link](https://github.com/rust-lang/cc-rs) |
 | `finl_unicode` | 1.4.0 | `(MIT OR Apache-2.0) AND Unicode-DFS-2016` | [link](https://github.com/dahosek/finl_unicode) |
 | `fixedbitset` | 0.4.2 | `MIT/Apache-2.0` | [link](https://github.com/petgraph/fixedbitset) |
@@ -243,6 +245,7 @@ Nutriterm itself is licensed under the [Apache License 2.0](LICENSE). The inclus
 | `syn` | 1.0.109 | `MIT OR Apache-2.0` | [link](https://github.com/dtolnay/syn) |
 | `syn` | 2.0.117 | `MIT OR Apache-2.0` | [link](https://github.com/dtolnay/syn) |
 | `syn` | 3.0.5 | `MIT OR Apache-2.0` | [link](https://github.com/dtolnay/syn) |
+| `tar` | 0.4.47 | `MIT OR Apache-2.0` | [link](https://github.com/composefs/tar-rs) |
 | `tempfile` | 3.27.0 | `MIT OR Apache-2.0` | [link](https://github.com/Stebalien/tempfile) |
 | `termina` | 0.3.3 | `MIT OR MPL-2.0` | [link](https://github.com/helix-editor/termina) |
 | `terminfo` | 0.9.0 | `WTFPL` | [link](https://github.com/meh/rust-terminfo) |
@@ -267,8 +270,8 @@ Nutriterm itself is licensed under the [Apache License 2.0](LICENSE). The inclus
 | `unicode-width` | 0.2.2 | `MIT OR Apache-2.0` | [link](https://github.com/unicode-rs/unicode-width) |
 | `unicode-xid` | 0.2.6 | `MIT OR Apache-2.0` | [link](https://github.com/unicode-rs/unicode-xid) |
 | `untrusted` | 0.9.0 | `ISC` | [link](https://github.com/briansmith/untrusted) |
-| `ureq` | 3.4.1 | `MIT OR Apache-2.0` | [link](https://github.com/algesten/ureq) |
-| `ureq-proto` | 0.6.3 | `MIT OR Apache-2.0` | [link](https://github.com/algesten/ureq-proto) |
+| `ureq` | 3.5.0 | `MIT OR Apache-2.0` | [link](https://github.com/algesten/ureq) |
+| `ureq-proto` | 0.6.5 | `MIT OR Apache-2.0` | [link](https://github.com/algesten/ureq-proto) |
 | `utf8-zero` | 0.8.1 | `MIT OR Apache-2.0` | [link](https://github.com/algesten/utf8-zero) |
 | `utf8parse` | 0.2.2 | `Apache-2.0 OR MIT` | [link](https://github.com/alacritty/vte) |
 | `uuid` | 1.26.1 | `Apache-2.0 OR MIT` | [link](https://github.com/uuid-rs/uuid) |

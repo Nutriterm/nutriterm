@@ -1,0 +1,589 @@
+.board {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.75rem;
+  min-width: 0;
+}
+
+.card {
+  --meal-p: var(--chart-2, #f9e2af);
+  --meal-c: var(--chart-3, #89b4fa);
+  --meal-f: var(--chart-4, #f38ba8);
+  --meal-tint: var(--accent);
+  --grip: 1.375rem;
+  --numbers: clamp(12.5rem, 40cqi, 15.75rem);
+  min-width: 0;
+  padding: 0.5rem 0.875rem 0.375rem 0.5rem;
+  border: 1px solid var(--border);
+  border-radius: var(--card-radius);
+  background: var(--panel);
+  box-shadow: var(--tile-shadow);
+  font-variant-numeric: tabular-nums;
+}
+
+.card[data-over="true"] { border-color: var(--accent); }
+.overlay {
+  border-color: var(--accent);
+  background: var(--surface);
+  box-shadow: 0 10px 24px #0007;
+  cursor: grabbing;
+}
+
+.header {
+  display: flex;
+  align-items: center;
+  min-height: 2rem;
+}
+
+.grip {
+  grid-column: 1;
+  grid-row: 1 / 3;
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: var(--grip);
+  min-height: 2rem;
+  cursor: grab;
+  touch-action: none;
+  color: var(--text-faint);
+}
+
+.grip:active { cursor: grabbing; }
+.grip:hover, .grip:focus-visible { color: var(--accent); }
+.header .grip {
+  width: 32px;
+  height: 32px;
+  margin-right: 10px;
+  border-radius: var(--control-radius);
+  color: var(--meal-tint);
+  background: color-mix(in srgb, var(--meal-tint) 11%, transparent);
+}
+.header .grip:is(:hover, :focus-visible, :active) > :first-child,
+.header .grip:not(:hover, :focus-visible, :active) > :last-child { display: none; }
+.header > button:last-child {
+  flex: none;
+  width: 30px;
+  height: 30px;
+  font: 400 19px/1 var(--mono-font);
+  color: var(--meal-tint);
+  background: color-mix(in srgb, var(--meal-tint) 7%, transparent);
+  border: 1px solid color-mix(in srgb, var(--meal-tint) 28%, transparent);
+  border-radius: 50%;
+  margin-left: auto;
+}
+.header > button:last-child:hover { background: var(--surface-light); border-color: var(--meal-tint); }
+.header .calories + button { margin-left: 12px; }
+
+.title {
+  min-width: 0;
+  margin-right: 0.375rem;
+}
+
+.title > button,
+.title > span,
+.title input { max-width: 100%; }
+
+.header .title > button {
+  display: block;
+  /* The editor's negative text inset made even short names ellipsize
+     against the width of the heading they sized. */
+  margin-inline: 0;
+  padding-inline: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: var(--title-weight) var(--meal-size)/1.25 var(--title-font);
+  text-shadow: var(--glow);
+  color: var(--label);
+  text-transform: none;
+  letter-spacing: var(--title-spacing);
+}
+
+.header .title > button:hover { color: var(--accent); }
+.title > span { flex-wrap: wrap; }
+
+.calories {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0.3125rem;
+  margin-left: auto;
+  padding-left: 0.375rem;
+  font-size: 0.6875rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-dim);
+  white-space: nowrap;
+}
+
+.calories b { color: var(--foreground); font: var(--title-weight) var(--kcal-size)/1 var(--title-font); }
+
+.bar {
+  display: flex;
+  gap: 2px;
+  height: 5px;
+  margin: 0.3125rem 0;
+  border-radius: var(--meter-radius);
+  overflow: hidden;
+}
+
+.bar i {
+  flex: 1 1 0;
+  min-width: 2px;
+  background: currentColor;
+}
+
+.legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.125rem 1rem;
+  color: var(--text-dim);
+  font-size: 0.6875rem;
+}
+
+.legend > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3125rem;
+  white-space: nowrap;
+}
+
+.legend b { color: var(--foreground); font-weight: 600; }
+.legend i { width: 7px; height: 7px; border-radius: 2px; background: currentColor; }
+.protein { color: var(--meal-p); }
+.carbs { color: var(--meal-c); }
+.fat { color: var(--meal-f); }
+.zero { color: var(--text-dim); }
+
+.entries {
+  margin-top: 0.375rem;
+  padding-top: 0.125rem;
+  border-top: 1px solid var(--border);
+}
+
+.empty { padding-left: var(--grip); }
+
+.entry {
+  display: grid;
+  grid-template-columns: var(--grip) minmax(0, 1fr) var(--numbers);
+  grid-template-rows: var(--entry-line) 1.25rem;
+  align-items: center;
+  border-radius: 0.3125rem;
+}
+
+:global([data-theme="paper"]) .entry + .entry { box-shadow: inset 0 1px color-mix(in srgb, var(--border) 60%, transparent); }
+:global([data-theme="iris"]) .bar { gap: 4px; }
+:global([data-theme="iris"]) .bar i { border-radius: var(--meter-radius); }
+:global([data-theme="sakura-glass"]) .card {
+  --meal-c: var(--chart-5);
+  padding: 12px 16px 6px;
+}
+:global([data-theme="sakura-glass"]) .card[data-meal="breakfast"] { --meal-tint: var(--chart-3); }
+:global([data-theme="sakura-glass"]) .card[data-meal="lunch"] { --meal-tint: var(--chart-2); }
+:global([data-theme="sakura-glass"]) .card[data-meal="snacks"] { --meal-tint: var(--chart-4); }
+:global([data-theme="sakura-glass"]) .title > button { color: var(--meal-tint); }
+:global([data-theme="sakura-glass"]) .title > button:hover { color: var(--foreground); }
+:global([data-theme="sakura-glass"]) .calories { text-transform: none; font: 12px var(--mono-font); letter-spacing: 0; }
+:global([data-theme="sakura-glass"]) .calories b { font: 700 16px var(--mono-font); }
+:global([data-theme="sakura-glass"]) .bar { margin: 12px 0 6px; height: 3px; }
+:global([data-theme="sakura-glass"]) .legend { gap: 2px 14px; font-size: 11.5px; }
+:global([data-theme="sakura-glass"]) .legend i { border-radius: 50%; }
+:global([data-theme="sakura-glass"]) .entries { margin-top: 9px; }
+:global([data-theme="sakura-glass"]) .entry + .entry:not([data-insert="true"]) {
+  box-shadow: inset 0 1px color-mix(in srgb, var(--border) 58%, transparent);
+}
+:global([data-theme="sakura-glass"]) .entry .grip { opacity: .55; }
+:global([data-theme="sakura-glass"]) .entry:is(:hover, :focus-within) .grip { opacity: 1; }
+:global([data-theme="sakura-glass"]) .values,
+:global([data-theme="sakura-glass"]) .amount { font-family: var(--mono-font); }
+:global([data-theme="citrus"]) .bar { height: 7px; gap: 4px; }
+:global([data-theme="citrus"]) .bar i { border-radius: var(--meter-radius); }
+:global([data-theme="ember"]) .bar { height: 3px; }
+:global([data-theme="ember"]) .legend i {
+  border-radius: 0;
+  width: 3px;
+  height: 10px;
+}
+.entry[data-insert="true"] { box-shadow: inset 0 2px var(--accent); }
+.entry:hover, .entry:focus-within { background: var(--surface-light); }
+
+/* The row editor spans both lines. The separate amount control shares
+   its second line without nesting a control inside another button. */
+.details {
+  grid-column: 2 / -1;
+  grid-row: 1 / 3;
+  align-self: stretch;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) var(--numbers);
+  grid-template-rows: var(--entry-line) 1.25rem;
+  align-items: center;
+  text-align: left;
+}
+
+.name, .amount, .amountEditor > span {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.name { align-self: end; font-size: var(--body-size); }
+.name span { font-size: 0.75rem; color: var(--text-dim); }
+.details:hover .name, .amount:hover { color: var(--accent); }
+
+.values {
+  grid-column: 2;
+  grid-row: 1 / 3;
+  display: grid;
+  grid-template-columns: 1.65fr repeat(3, 1fr);
+  text-align: right;
+  font-size: 0.8125rem;
+  white-space: nowrap;
+}
+
+.values small { font-size: 0.625rem; margin-left: 0.125rem; }
+.energy { font-weight: 600; }
+.energy small { font-weight: 400; color: var(--text-dim); }
+
+.amount,
+.amountEditor {
+  position: relative;
+  grid-column: 2;
+  grid-row: 2;
+  align-self: start;
+  justify-self: start;
+  max-width: 100%;
+  font-size: 0.75rem;
+  line-height: 1.25rem;
+  color: var(--text-dim);
+}
+
+.amount { text-align: left; }
+.amountEditor { display: flex; align-items: center; gap: 0.375rem; }
+.amountEditor input {
+  width: 5.5rem;
+  min-width: 0;
+  padding-inline: 0.25rem;
+  color: var(--foreground);
+  border: 1px solid var(--border-field);
+  border-radius: 0.25rem;
+  background: var(--background);
+}
+
+.error { grid-column: 2 / -1; color: var(--danger); font-size: 0.75rem; }
+
+/* Use the meal column's width, not the whole window. A named serving
+   (e.g. two slices plus the gram weight) still gets its own line. */
+@container (min-width: 28rem) {
+  .entry:has(> [data-grams="true"]) {
+    --amount: clamp(4.25rem, 14cqi, 6.75rem);
+    grid-template-columns: var(--grip) minmax(0, 1fr) var(--amount) var(--numbers);
+    grid-template-rows: minmax(2.25rem, auto);
+  }
+  .entry:has(> [data-grams="true"]) .grip { grid-row: 1; }
+  .details[data-grams="true"] {
+    grid-row: 1;
+    grid-template-columns: minmax(0, 1fr) var(--amount) var(--numbers);
+    grid-template-rows: auto;
+  }
+  .details[data-grams="true"] .name {
+    align-self: center;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    padding-block: 0.25rem;
+  }
+  .details[data-grams="true"] .values { grid-area: 1 / 3; }
+  .details[data-grams="true"] ~ :is(.amount, .amountEditor) {
+    grid-area: 1 / 3;
+    align-self: center;
+    justify-self: stretch;
+    text-align: right;
+    line-height: 2rem;
+  }
+  .details[data-grams="true"] ~ .amountEditor { justify-content: end; line-height: 1.5rem; }
+  .details[data-grams="true"] ~ .amountEditor input { text-align: right; }
+}
+
+/* Keep the drag affordance visible alongside the meal icon on desktop. */
+@container (min-width: 470px) {
+  :global(.desktop-shell) .header .grip {
+    width: 56px;
+    grid-template-columns: 16px 32px;
+    column-gap: 8px;
+    background: none;
+    margin-right: 8px;
+  }
+  :global(.desktop-shell) .header .grip > :last-child {
+    display: block;
+    grid-area: 1 / 1;
+    color: var(--text-dim);
+    opacity: .65;
+  }
+  :global(.desktop-shell) .header .grip > :first-child {
+    display: block;
+    grid-area: 1 / 2;
+    padding: 6px;
+    box-sizing: content-box;
+    background: color-mix(in srgb, var(--meal-tint) 11%, transparent);
+    border-radius: var(--control-radius);
+  }
+  :global(.desktop-shell) .header .grip:is(:hover, :focus-visible, :active) > :last-child {
+    color: var(--meal-tint);
+    opacity: 1;
+  }
+}
+
+/* One bar and three even columns. A narrow card has each name above its
+   numbers, and the bar below them. */
+:global(.desktop-shell) .board .card > [role="group"] {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 9px;
+  margin-top: 11px;
+}
+:global(.desktop-shell) .board .bar { order: 1; margin: 0; }
+:global(.desktop-shell[data-theme="sakura-glass"]) .board .bar { height: 4px; }
+:global(.desktop-shell) .board .legend {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: clamp(10px, 4cqi, 44px);
+  font-size: 12px;
+  line-height: 19px;
+  font-variant-numeric: tabular-nums;
+}
+:global(.desktop-shell) .board .legend > span {
+  position: relative;
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 2px 5px;
+}
+:global(.desktop-shell) .board .legend > span + span::before {
+  content: "";
+  position: absolute;
+  top: calc(50% - 15px);
+  left: max(-22px, -2cqi);
+  height: 30px;
+  border-left: 1px solid var(--border);
+}
+:global(.desktop-shell) .board .legend i { grid-area: 1 / 1; }
+:global(.desktop-shell) .board .legend span > span { grid-area: 1 / 1 / 2 / 3; padding-left: 13px; font-weight: 500; }
+:global(.desktop-shell) .board .legend b { font-size: 13px; }
+:global(.desktop-shell) .board .legend small { color: var(--text-faint); font-size: 11px; text-align: right; }
+@container (min-width: 536px) {
+  :global(.desktop-shell) .board .bar { order: 0; }
+  :global(.desktop-shell) .board .legend { font-size: 13px; }
+  :global(.desktop-shell) .board .legend > span { grid-template-columns: auto 1fr auto auto; column-gap: 5px; }
+  :global(.desktop-shell) .board .legend > span + span::before { top: calc(50% - 8px); height: 16px; }
+  :global(.desktop-shell) .board .legend :is(i, span > span) { grid-area: auto; padding: 0; }
+  :global(.desktop-shell:not([data-theme="ember"])) .board .legend i { width: 8px; height: 8px; }
+  :global(.desktop-shell) .board .legend b { font-size: 14px; }
+  :global(.desktop-shell) .board .legend small { font-size: 12px; }
+}
+@container (min-width: 580px) {
+  :global(.desktop-shell) .board .legend > span { column-gap: 8px; }
+}
+@container (min-width: 620px) {
+  :global(.desktop-shell) .board .card > [role="group"] { gap: 10px; margin-top: 13px; }
+  :global(.desktop-shell) .board .legend { font-size: 14px; }
+  :global(.desktop-shell) .board .legend > span { column-gap: 10px; }
+  :global(.desktop-shell) .board .legend b { font-size: 15px; }
+  :global(.desktop-shell) .board .legend small { font-size: 13px; }
+}
+
+/* Room around each food and its numbers, once they share a line. */
+@container (min-width: 448px) {
+  :global(.desktop-shell) .board { gap: 14px; }
+  :global(.desktop-shell) .board > .card { padding: 12px 16px 7px 11px; }
+  :global(.desktop-shell) .board .entries { margin-top: 8px; }
+  :global(.desktop-shell) .board .entry:has(> [data-grams="true"]) { grid-template-rows: minmax(35px, auto); }
+  :global(.desktop-shell) .board .name { line-height: 1.4; }
+  :global(.desktop-shell) .board :is(.amount, .values) { font-size: 13px; }
+  :global(.desktop-shell) .board .details[data-grams="true"] ~ .amount { padding-right: 2px; }
+  :global(.desktop-shell) .board .values small { margin-left: 3px; }
+  :global(.desktop-shell[data-theme="sakura-glass"]) .header .title > button { letter-spacing: -.024em; }
+  :global(.desktop-shell[data-theme="sakura-glass"]) .header .calories { gap: 6px; }
+  :global(.desktop-shell[data-theme="sakura-glass"]) .header .calories b { font-size: 17px; }
+}
+@container (min-width: 560px) {
+  :global(.desktop-shell) .board { gap: 16px; }
+  :global(.desktop-shell) .board > .card { padding: 14px 18px 9px 13px; }
+  :global(.desktop-shell) .board .entries { margin-top: 10px; }
+  :global(.desktop-shell) .board .entry:has(> [data-grams="true"]) { grid-template-rows: minmax(38px, auto); }
+  :global(.desktop-shell[data-density="relaxed"]) .board .entry:has(> [data-grams="true"]) { grid-template-rows: minmax(44px, auto); }
+  :global(.desktop-shell) .board .entry .name { padding-left: 4px; }
+  :global(.desktop-shell[data-theme="sakura-glass"]) .board .entry + .entry:not([data-insert="true"]) { box-shadow: inset 0 1px #fff2fc12; }
+}
+
+/* One ordered list at every width, with gram amounts and macros aligned. */
+.header > [data-row-check] + .grip, .entry > [data-row-check] + .grip { display: none; }
+.entry > [data-row-check] { grid-column: 1; grid-row: 1 / -1; }
+.header > [data-row-check] { margin-right: 8px; }
+@container (min-width: 744px) {
+  :global(.desktop-shell) .board > .card { --numbers: clamp(275px, 36cqi, 330px); }
+  :global(.desktop-shell[data-density="compact"]) .board .entry:has(> [data-grams="true"]) {
+    grid-template-rows: minmax(1.75rem, auto);
+  }
+  :global(.desktop-shell:not([data-density="relaxed"])) .board .entry:has(> [data-grams="true"]) :is(.grip,.amount) {
+    min-height: 1.75rem;
+    line-height: 1.75rem;
+  }
+  :global(.desktop-shell:not([data-density="relaxed"])) .board .details[data-grams="true"] .name { padding-block: 2px; }
+}
+
+/* A third line keeps all the values readable on a narrow phone. */
+@container (max-width: 26rem) {
+  .card { padding-inline: 0.25rem 0.625rem; }
+  :global([data-theme="sakura-glass"]) .card { padding-inline: 10px; }
+  .header .grip { width: 28px; margin-right: 6px; }
+  .header .calories + button { margin-left: 6px; }
+  .header .title { margin-right: 0; }
+  .header .title > button { font-size: 15px; }
+  .header .calories { padding-left: 0; }
+  .legend { gap: 0.125rem 0.625rem; font-size: 0.6875rem; }
+  .entry, .details { grid-template-rows: var(--entry-line) 1.5rem 1.5rem; }
+  .entry { grid-template-columns: var(--grip) minmax(0, 1fr); }
+  .details { grid-template-columns: minmax(0, 1fr); grid-row: 1 / 4; }
+  .values {
+    grid-column: 1;
+    grid-row: 3;
+    align-self: start;
+    text-align: left;
+    max-width: var(--numbers);
+  }
+  .grip { grid-row: 1 / 4; }
+  .calories { font-size: 0.625rem; }
+  .calories b { font-size: min(var(--kcal-size), 23px); }
+  .amountEditor input { font-size: 1rem; }
+}
+
+/* On a phone the meals share one card, and each folds away. */
+@media (max-width: 760px) {
+  .board {
+    gap: 0;
+    overflow: clip;
+    border: 1px solid var(--border);
+    border-radius: var(--phone-radius);
+    background: var(--panel);
+    box-shadow: var(--tile-shadow);
+  }
+  .board > .card {
+    padding: 0 14px;
+    border: 0;
+    border-radius: 0;
+    background: none;
+    box-shadow: none;
+  }
+  .board > .card + .card { border-top: 1px solid var(--border); }
+  .board > .card[data-over="true"] { background: var(--surface-light); }
+
+  .header { position: relative; gap: 4px; min-height: 55px; }
+  .header .grip { width: 28px; height: 28px; margin-right: 5px; }
+  .header .grip svg { width: 18px; height: 18px; }
+  .card[data-folded] .header .grip { background: none; }
+  .header > :is(.grip, [data-row-check]) { position: relative; z-index: 1; }
+  .fold { flex: 1; min-width: 0; }
+  .fold button {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    width: 100%;
+    min-height: 44px;
+    font: 600 16px/1.25 var(--title-font);
+    letter-spacing: var(--title-spacing);
+    text-align: left;
+    color: var(--label);
+  }
+  :global([data-theme="sakura-glass"]) .card:not([data-folded]) .fold button { color: var(--meal-tint); }
+  .card[data-folded] .fold button { color: var(--foreground); font-weight: 500; }
+  .fold button::after { content: ""; position: absolute; inset: 0; } /* The whole line folds. */
+  .fold span { overflow-wrap: anywhere; }
+  .fold time { font: 400 12px var(--mono-font); letter-spacing: 0; color: var(--text-dim); }
+  .fold svg { flex: none; color: var(--text-dim); }
+  .fold button[aria-expanded="true"] svg { rotate: 180deg; }
+  .fold + .title:not(:has(input)),
+  .title + span,
+  .title + span + button:not(:last-child) { position: absolute; visibility: hidden; }
+  .header .calories { align-items: baseline; padding: 0; font-size: 12px; text-transform: none; letter-spacing: 0; }
+  .header .calories b { font-size: min(var(--kcal-size), 16px); }
+  .header > button:last-child, .header > button:has(+ div:last-child) {
+    position: relative;
+    z-index: 1;
+    width: 33px;
+    height: 33px;
+    margin-left: 8px;
+  }
+  .header > button:last-child::before { content: ""; position: absolute; inset: -6px; }
+
+  :global(.desktop-shell) .board .card > [role="group"] { gap: 10px; margin: 0 0 12px; }
+  :global(.desktop-shell) .board .bar { order: 0; }
+  :global(.desktop-shell) .board .legend { gap: 24px; line-height: 1.45; }
+  :global(.desktop-shell) .board .legend > span { gap: 0 5px; }
+  :global(.desktop-shell) .board .legend > span + span::before { left: -13px; }
+  :global(.desktop-shell) .board .legend i { display: none; }
+  :global(.desktop-shell) .board .legend span > span { grid-area: 1 / 1 / 2 / 3; padding: 0; font-weight: 600; }
+  .legend > :nth-child(1) > span { color: var(--meal-p); }
+  .legend > :nth-child(2) > span { color: var(--meal-c); }
+  .legend > :nth-child(3) > span { color: var(--meal-f); }
+  :global(.desktop-shell) .board .legend b { font-size: 14px; }
+  :global(.desktop-shell) .board .legend small { font-size: 12.5px; text-align: left; color: var(--text-dim); }
+
+  .board .entries { margin: 0; padding: 0 0 5px; }
+  .board .entries .entry {
+    grid-template-columns: [name] minmax(0, 1fr) [amount] auto [kcal] minmax(38px, auto) [go] 8px [end];
+    grid-template-rows: minmax(var(--phone-row), auto);
+    column-gap: 9px;
+    border-radius: 0;
+  }
+  .board .entries .entry + .entry { border-top: 1px solid var(--border); }
+  .board .entries .entry + .entry:not([data-insert="true"]) { box-shadow: none; }
+  .entry .grip { display: none; }
+  .entry:has(> [data-row-check]) {
+    grid-template-columns: [check] 24px [name] minmax(0, 1fr) [amount] auto [kcal] minmax(38px, auto) [go] 8px [end];
+  }
+  .board .entries .details {
+    grid-column: name / end;
+    grid-row: 1;
+    grid-template-columns: subgrid;
+    grid-template-rows: auto;
+  }
+  .details::after {
+    content: "";
+    grid-column: go;
+    justify-self: end;
+    width: 6px;
+    height: 6px;
+    margin-right: 2px;
+    border: solid var(--text-dim);
+    border-width: 1.5px 1.5px 0 0;
+    rotate: 45deg;
+  }
+  .entry .name { align-self: center; padding-block: 8px; font-size: 15px; line-height: 1.35; white-space: normal; overflow-wrap: anywhere; }
+  .details .values { grid-column: kcal; grid-row: 1; display: block; font: 500 14px var(--mono-font); }
+  .details .values > :not(.energy), .details .values small { display: none; }
+  .entry > .amount {
+    grid-column: amount;
+    grid-row: 1;
+    align-self: stretch;
+    max-width: 36vw;
+    font: 400 14px/1.35 var(--body-font);
+    text-align: right;
+    white-space: normal;
+  }
+  .entry > .amountEditor { grid-column: amount / end; grid-row: 1; align-self: center; font-size: 14px; }
+  .amountEditor input { height: 36px; font-size: 16px; }
+  .entry:has(> .amountEditor) .details :is(.values, .amount), .entry:has(> .amountEditor) .details::after { visibility: hidden; }
+  .entry > .error { grid-column: 1 / -1; padding-bottom: 6px; }
+  .empty { padding: 0; }
+  .empty > button { min-height: 44px; font-size: 14px; }
+
+  /* What a food holds, and its place in the meal, over its editor. */
+  .sheet { display: flex; align-items: center; margin-top: -8px; padding: 0 9px 6px 17px; }
+  .sheet .values { display: flex; flex: 1; align-self: center; gap: 12px; max-width: none; font-size: 14px; }
+  .sheet button { display: grid; place-items: center; width: 44px; height: 44px; color: var(--text-dim); }
+  .sheet button:hover { color: var(--accent); }
+  .sheet [data-step="-1"] svg { rotate: 180deg; }
+}
+/* The time goes under the name, so neither is cut. */
+@media (max-width: 359px) {
+  .fold button { display: grid; grid-template-columns: auto 1fr; gap: 0 7px; }
+  .fold time { grid-row: 2; }
+}

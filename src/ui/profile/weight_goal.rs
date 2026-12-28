@@ -306,7 +306,7 @@ pub(super) fn append(
     } else {
         Ok(saved_kg.unwrap_or_default())
     };
-    let value = draft.ok().map(|kg| kg * app.goal_factor());
+    let value = draft.as_ref().ok().map(|kg| kg * app.goal_factor());
     let active = value.and_then(|v| {
         weight_goal_presets(app)
             .iter()
@@ -361,7 +361,7 @@ pub(super) fn append(
         (row, Some(arrows))
     };
     let (hint, hint_style) = match draft {
-        Err(msg) => (msg.to_owned(), Style::default().fg(app.theme.warning)),
+        Err(msg) => (msg, Style::default().fg(app.theme.warning)),
         Ok(_) if app.write_failed && editing => (
             "Save failed. Retry or press Esc".to_owned(),
             Style::default().fg(app.theme.warning),

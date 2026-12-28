@@ -1,0 +1,27 @@
+.time {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 7px;
+  margin-inline: 4px;
+  border-radius: var(--control-radius);
+  font-size: 12px;
+  line-height: 1.2;
+  color: var(--text-dim);
+}
+
+.time time {
+  color: var(--foreground);
+  font-family: var(--mono-font);
+}
+
+.time:is(:hover, :focus-visible) {
+  color: var(--meal-tint);
+  background: color-mix(in srgb, var(--meal-tint) 10%, transparent);
+}
+
+@container (max-width: 26rem) {
+  .time { margin: 0; padding-inline: 5px; }
+  .time span, .time:has(time) svg { display: none; }
+}

@@ -269,32 +269,6 @@ fn test_meal_management_workflow() {
     db.add_diary_entry(today, "Pre-Workout", 3, 120.0, Some("g"), 120.0)
         .unwrap();
 
-    // Rename "Pre-Workout" to "Post-Workout"
-    let renamed = db.rename_meal("Pre-Workout", "Post-Workout").unwrap();
-    assert!(renamed);
-
-    // Verify diary entry meal name was updated
-    let entries = db.get_diary_entries(today).unwrap();
-    assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].meal, "Post-Workout");
-
-    // Verify meals list updated
-    let meals = db.get_meals().unwrap();
-    assert!(meals.contains(&"Post-Workout".to_string()));
-    assert!(!meals.contains(&"Pre-Workout".to_string()));
-
-    // Reorder: move "Post-Workout" before "Lunch"
-    db.reorder_meal_before("Post-Workout", "Lunch").unwrap();
-    let meals = db.get_meals().unwrap();
-    let pw_idx = meals.iter().position(|m| m == "Post-Workout").unwrap();
-    let lunch_idx = meals.iter().position(|m| m == "Lunch").unwrap();
-    assert!(
-        pw_idx < lunch_idx,
-        "Post-Workout ({}) should be before Lunch ({})",
-        pw_idx,
-        lunch_idx
-    );
-
     // Remove an empty meal (Dinner has no entries)
     let removed = db.remove_meal("Dinner").unwrap();
     assert!(removed);
@@ -302,7 +276,7 @@ fn test_meal_management_workflow() {
     assert!(!meals.contains(&"Dinner".to_string()));
 
     // Cannot remove a meal that has diary entries
-    let remove_fail = db.remove_meal("Post-Workout").unwrap();
+    let remove_fail = db.remove_meal("Pre-Workout").unwrap();
     assert!(!remove_fail);
 }
 
@@ -770,7 +744,7 @@ fn test_food_log_counts() {
     let today = date(2026, 3, 27);
 
     // Initially no log counts
-    let counts = db.food_history();
+    let counts = db.food_history().unwrap();
     assert!(counts.is_empty());
 
     // Log some entries
@@ -781,7 +755,7 @@ fn test_food_log_counts() {
     db.add_diary_entry(today, "Dinner", 2, 150.0, Some("g"), 150.0)
         .unwrap();
 
-    let counts = db.food_history();
+    let counts = db.food_history().unwrap();
     assert_eq!(counts[&1].0, 2);
     assert_eq!(counts[&2].0, 1);
     assert!(counts[&2].1 > counts[&1].1);
@@ -842,7 +816,7 @@ fn test_multiple_entries_same_meal() {
 fn test_frequent_foods_empty() {
     let db = setup_test_db();
 
-    let frequent = db.frequent_foods(10);
+    let frequent = db.frequent_foods(10).unwrap();
     assert!(frequent.is_empty());
 }
 
@@ -863,7 +837,7 @@ fn test_frequent_foods_ordering() {
             .unwrap();
     }
 
-    let frequent = db.frequent_foods(10);
+    let frequent = db.frequent_foods(10).unwrap();
     assert_eq!(frequent.len(), 3);
 
     // Chicken first (logged 3x)
@@ -891,7 +865,7 @@ fn test_frequent_foods_limit() {
         .unwrap();
 
     // Limit to 2
-    let frequent = db.frequent_foods(2);
+    let frequent = db.frequent_foods(2).unwrap();
     assert_eq!(frequent.len(), 2);
 }
 
@@ -910,7 +884,7 @@ fn test_frequent_foods_across_days() {
     db.add_diary_entry(day1, "Dinner", 2, 150.0, Some("g"), 150.0)
         .unwrap();
 
-    let frequent = db.frequent_foods(10);
+    let frequent = db.frequent_foods(10).unwrap();
     assert_eq!(frequent.len(), 2);
     assert_eq!(frequent[0].0, 1); // chicken (2 logs)
     assert_eq!(frequent[1].0, 2); // rice (1 log)
@@ -934,7 +908,7 @@ fn test_nutrient_breakdown_by_food() {
     // Breakdown for calories (nutrient 1008):
     //   Chicken: 165 kcal/100g * 200g = 330 kcal
     //   Rice:    130 kcal/100g * 150g = 195 kcal
-    let breakdown = db.nutrient_breakdown_by_food(today, 1008);
+    let breakdown = db.nutrient_breakdown_by_food(today, 1008).unwrap();
     assert_eq!(breakdown.len(), 2);
     // Sorted descending by contribution
     assert_eq!(breakdown[0].0, "Chicken breast, raw");
@@ -948,7 +922,7 @@ fn test_nutrient_breakdown_empty_day() {
     let db = setup_test_db();
     let today = date(2026, 3, 27);
 
-    let breakdown = db.nutrient_breakdown_by_food(today, 1008);
+    let breakdown = db.nutrient_breakdown_by_food(today, 1008).unwrap();
     assert!(breakdown.is_empty());
 }
 
@@ -962,7 +936,7 @@ fn test_nutrient_breakdown_zero_nutrient() {
         .unwrap();
 
     // Carbs (1005): chicken has 0, so HAVING contrib > 0 should filter it out
-    let breakdown = db.nutrient_breakdown_by_food(today, 1005);
+    let breakdown = db.nutrient_breakdown_by_food(today, 1005).unwrap();
     assert!(breakdown.is_empty());
 }
 
@@ -1719,14 +1693,14 @@ fn test_dates_with_entries_range() {
     db.add_diary_entry(d5, "Lunch", 3, 1.0, None, 100.0)
         .unwrap();
 
-    let dates = db.dates_with_entries(range_start, range_end);
+    let dates = db.dates_with_entries(range_start, range_end).unwrap();
     assert_eq!(dates.len(), 3);
     assert!(dates.contains(&d1));
     assert!(dates.contains(&d3));
     assert!(dates.contains(&d5));
 
     // Narrow range
-    let dates = db.dates_with_entries(d3, d5);
+    let dates = db.dates_with_entries(d3, d5).unwrap();
     assert_eq!(dates.len(), 2);
 }
 
@@ -1746,7 +1720,7 @@ fn test_nutrient_breakdown_workflow() {
         .unwrap();
 
     // Protein breakdown (nutrient 1003)
-    let breakdown = db.nutrient_breakdown_by_food(today, 1003);
+    let breakdown = db.nutrient_breakdown_by_food(today, 1003).unwrap();
     assert_eq!(breakdown.len(), 2);
 
     // Chicken should be first (higher protein contribution)

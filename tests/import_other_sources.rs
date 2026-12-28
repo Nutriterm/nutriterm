@@ -356,6 +356,28 @@ fn failed_catalog_import_preserves_journal_diary_and_source_list() {
 }
 
 #[test]
+fn off_retains_distinct_packages_and_deduplicates_repeat_scans() {
+    let db = nutriterm::db::Database::open_in_memory().unwrap();
+    let conn = db.conn();
+    conn.execute(
+        "INSERT OR IGNORE INTO nutrients (id, name, unit) VALUES (1008, 'Energy', 'KCAL')",
+        [],
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("test.tsv");
+    std::fs::write(&file, "code\tproduct_name\tbrands\tenergy-kcal_100g\n036000291452\tSoup\tExample\t55\n4006381333931\tSoup\tExample\t86\n").unwrap();
+    for _ in 0..2 {
+        nutriterm::import::off::import_from_file(conn, &file).unwrap();
+        assert_eq!(db.search_foods("Soup", 5).len(), 2);
+        let first = db.search_foods("036000291452", 5);
+        let second = db.search_foods("4006381333931", 5);
+        assert_eq!((first.len(), second.len()), (1, 1));
+        assert_ne!(first[0].0, second[0].0);
+    }
+}
+
+#[test]
 fn off_synthetic_tsv_imports_with_nutrient_rescaling() {
     let conn = Connection::open_in_memory().unwrap();
     setup_schema(&conn);
@@ -429,11 +451,11 @@ fn off_refuses_gzipped_input() {
 }
 
 // ─────────────────────────────────────────────────────────────────
-// dsld.rs — NIH DSLD JSON cache importer
+// dsld.rs — NIH DSLD importer
 // ─────────────────────────────────────────────────────────────────
 
 #[test]
-fn dsld_json_cache_imports_supplements_with_iu_conversion() {
+fn dsld_json_imports_supplements_with_iu_conversion() {
     let conn = Connection::open_in_memory().unwrap();
     setup_schema(&conn);
 
@@ -482,7 +504,7 @@ fn dsld_json_cache_imports_supplements_with_iu_conversion() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("dsld.json");
     std::fs::write(&path, json).unwrap();
-    let report = nutriterm::import::dsld::import_from_cache(&conn, &path)
+    let report = nutriterm::import::dsld::import_from_file(&conn, &path)
         .expect("dsld import should succeed");
     // This small catalog has no DFE definition. The other nutrients survive.
     assert_eq!(report.skipped_nutrients, 1);
@@ -518,6 +540,104 @@ fn dsld_json_cache_imports_supplements_with_iu_conversion() {
         "expected brand in desc: {}",
         desc
     );
+}
+
+fn dsld_zip(labels: &[(&str, &str, &str)]) -> Vec<u8> {
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let opts = zip::write::SimpleFileOptions::default();
+    zip.start_file("DSLD-full-database-JSON/ReadMe.csv", opts)
+        .unwrap();
+    zip.write_all(b"Welcome to Your DSLD Download\n").unwrap();
+    for (id, name, rest) in labels {
+        zip.start_file(format!("DSLD-full-database-JSON/{id}.json"), opts)
+            .unwrap();
+        write!(
+            zip,
+            r#"{{"id":{id},"fullName":"{name}","brandName":"WellnessCo"{rest}}}"#
+        )
+        .unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+#[test]
+fn dsld_zip_keeps_the_same_label_ids_on_every_import() {
+    use nutriterm::import::dsld::import_from_file;
+    const ZINC: &str = r#","ingredientRows":[{"ingredientGroup":"Zinc","quantity":[{"quantity":15,"unit":"mg"},{"quantity":30,"unit":"mg"}],"nestedRows":[{"ingredientGroup":"Iron","quantity":[{"quantity":1,"unit":"mg"}]}]}]"#;
+    const NONE: &str = r#","ingredientRows":null"#;
+    let conn = Connection::open_in_memory().unwrap();
+    setup_schema(&conn);
+    conn.execute_batch("INSERT INTO nutrients (id, name, unit) VALUES (1095, 'Zinc', 'MG')")
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("labels.zip");
+    let foods = || -> Vec<(String, String, f64)> {
+        conn.prepare(
+            "SELECT source_food_id, description, amount
+             FROM foods JOIN food_nutrients ON food_id = id ORDER BY id",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+    };
+
+    // The ZIP lists 10 before 9. Two package sizes share a name, and the
+    // lower ID stays, as in earlier downloads.
+    let labels = [
+        ("10", "Zinc", ZINC),
+        ("11", "Zinc Plus", ZINC),
+        ("12", "No Amounts", NONE),
+        ("13", "No Rows", ""),
+        ("9", "Zinc", ZINC),
+    ];
+    let whole = dsld_zip(&labels);
+    for part in [&whole[..whole.len() / 2], &whole[..whole.len() - 1]] {
+        std::fs::write(&path, part).unwrap();
+        assert!(import_from_file(&conn, &path).is_err());
+    }
+    std::fs::write(&path, &whole).unwrap();
+    let report = import_from_file(&conn, &path).unwrap();
+    assert_eq!((report.imported, report.skipped_labels), (2, 3));
+    let expected = [
+        ("9".into(), "Zinc (WellnessCo)".into(), 15.0),
+        ("11".into(), "Zinc Plus (WellnessCo)".into(), 15.0),
+    ];
+    assert_eq!(foods(), expected);
+
+    // Again, after one label got another name.
+    let renamed = [("11", "Zinc Extra", ZINC), ("9", "Zinc", ZINC)];
+    std::fs::write(&path, dsld_zip(&renamed)).unwrap();
+    let report = import_from_file(&conn, &path).unwrap();
+    assert_eq!((report.imported, report.skipped_labels), (0, 2));
+    assert_eq!(foods(), expected);
+}
+
+#[test]
+fn dsld_files_without_a_usable_label_are_refused() {
+    let conn = Connection::open_in_memory().unwrap();
+    setup_schema(&conn);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("labels");
+    let no_labels = dsld_zip(&[]);
+    let no_nutrients = dsld_zip(&[("1", "Empty", "")]);
+    for file in [
+        &no_labels[..],
+        &no_nutrients,
+        b"[]",
+        br#"[{"fullName":"No ID"}]"#,
+        br#"[{"id":1,"fullN"#,
+        b"DSLD ID,Product Name\n",
+        b"",
+    ] {
+        std::fs::write(&path, file).unwrap();
+        assert!(nutriterm::import::dsld::import_from_file(&conn, &path).is_err());
+        let sources: i64 = conn
+            .query_row("SELECT count(*) FROM food_sources", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(sources, 0);
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────

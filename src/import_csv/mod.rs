@@ -1,8 +1,13 @@
+use anyhow::{ensure, Context, Result};
 use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::Path;
 
 pub mod cronometer;
 pub mod headers;
 pub mod loseit;
+mod mapped;
 pub mod mfp;
 pub mod nutrients;
 pub mod persist;
@@ -14,13 +19,67 @@ pub use types::{
     ParsedDiaryEntry, ParsedImport, ParsedNote, ParsedWeight, SkippedFile, Warning,
 };
 
+/// Keep desktop and terminal file handling and limits identical.
+pub fn read_folder(path: &Path) -> Result<HashMap<String, String>> {
+    let mut files = HashMap::new();
+    let mut left = 64 * 1024 * 1024u64;
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        let file = entry.path();
+        if !file
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("csv"))
+        {
+            continue;
+        }
+        ensure!(entry.file_type()?.is_file(), "Use regular CSV files only.");
+        let mut text = String::new();
+        File::open(&file)?
+            .take(left + 1)
+            .read_to_string(&mut text)
+            .context("Check that the CSV files are UTF-8.")?;
+        left = left
+            .checked_sub(text.len() as u64)
+            .context("Import up to 64 MB of CSV files at a time.")?;
+        files.insert(
+            entry
+                .file_name()
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("Rename the CSV files using UTF-8."))?,
+            text,
+        );
+    }
+    ensure!(!files.is_empty(), "Choose a folder with CSV files.");
+    Ok(files)
+}
+
 /// Top-level entry point. Picks the right parser based on `source`.
 pub fn parse_import(source: ImportSource, files: HashMap<String, String>) -> ParsedImport {
     match source {
         ImportSource::Cronometer => cronometer::parse(files),
         ImportSource::Mfp => mfp::parse(files),
         ImportSource::Loseit => loseit::parse(files),
+        _ => mapped::parse(source, files),
     }
+}
+
+/// Distinctive headers allow the same export to be renamed on either platform.
+/// Generic mappings must be requested or supplied with a columns.csv file.
+pub fn detect_export(files: &HashMap<String, String>) -> Option<ImportSource> {
+    let names: Vec<_> = files.keys().cloned().collect();
+    if names.iter().any(|n| n.eq_ignore_ascii_case("columns.csv")) {
+        return Some(ImportSource::Csv);
+    }
+    let mut found = None;
+    for (name, input) in files {
+        if let Some(src) = mapped::detect(name, input) {
+            if found.is_some_and(|other| other != src) {
+                return None;
+            }
+            found = Some(src);
+        }
+    }
+    found.or_else(|| detect_source(&names))
 }
 
 /// Best-effort source detection from filenames alone. Picks the
@@ -29,7 +88,13 @@ pub fn parse_import(source: ImportSource, files: HashMap<String, String>) -> Par
 pub fn detect_source(filenames: &[String]) -> Option<ImportSource> {
     let cron_hits = filenames
         .iter()
-        .filter(|n| n.starts_with("Cronometer_") || n.starts_with("cronometer_"))
+        .filter(|n| {
+            n.to_lowercase().starts_with("cronometer_")
+                || matches!(
+                    n.to_lowercase().as_str(),
+                    "servings.csv" | "biometrics.csv" | "exercises.csv" | "dailysummary.csv"
+                )
+        })
         .count();
     let loseit_hits = filenames
         .iter()

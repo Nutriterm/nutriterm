@@ -1,7 +1,11 @@
+// Modified for Nutriterm 1.0 from v0.6.1 on 2026-12-20.
 //! The create dialogs own their entire footer, including validation feedback.
-use super::{clear, compute_search_scroll_offset, truncate_str};
-use crate::app::{App, CreateFoodField, CreateFoodMethod, InputMode, RecipeField};
+use super::popup::{key, opposite, Hit};
+use super::{clear, search_top, truncate_str};
+use crate::app::{typed_number, App, CreateFoodField, CreateFoodMethod, InputMode, RecipeField};
+use crate::numbers;
 use crate::theme::Theme;
+use crossterm::event::KeyCode;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -9,15 +13,19 @@ use ratatui::widgets::{Block, BorderType};
 use ratatui::Frame;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-type Shortcut = (&'static str, &'static str);
+pub(crate) type Shortcut = (&'static str, &'static str);
 const NEXT: Shortcut = ("Tab/Enter/↓", "Next");
 const PREVIOUS: Shortcut = ("Shift+Tab/↑", "Previous");
 const CANCEL: Shortcut = ("Esc", "Cancel");
 const SAVE: Shortcut = ("F10", "Save recipe");
 
+/// In a recipe, the rows after its four fields are ingredients, or the foods
+/// found for one.
+pub(crate) const FIRST_INGREDIENT: usize = 4;
+
 const PICKER_HEIGHT: u16 = 8;
 const FIRST_CHOICE: u16 = 1;
-const CHOICES: [(CreateFoodMethod, Shortcut); 2] = [
+pub(crate) const CHOICES: [(CreateFoodMethod, Shortcut); 2] = [
     (CreateFoodMethod::Manual, ("m/1", "Enter nutrition by hand")),
     (
         CreateFoodMethod::Recipe,
@@ -36,18 +44,6 @@ fn popup_rect(area: Rect, height: u16) -> Rect {
     )
 }
 
-pub(crate) fn method_at(area: Rect, x: u16, y: u16) -> Option<CreateFoodMethod> {
-    if area.width < super::MIN_COLS || area.height < super::MIN_ROWS {
-        return None;
-    }
-    let popup = popup_rect(area, PICKER_HEIGHT);
-    if x <= popup.left() || x >= popup.right() - 1 {
-        return None;
-    }
-    let row = y.checked_sub(popup.top() + 1 + FIRST_CHOICE)?;
-    CHOICES.get(usize::from(row)).map(|(method, _)| *method)
-}
-
 pub(super) fn render(f: &mut Frame, app: &App, area: Rect) {
     let (title, height) = match app.input_mode {
         InputMode::CreateFoodPicker => ("Create Custom Food", PICKER_HEIGHT),
@@ -59,17 +55,15 @@ pub(super) fn render(f: &mut Frame, app: &App, area: Rect) {
         ),
         _ => return,
     };
-    let popup = popup_rect(area, height);
-    // A diary icon can straddle the left edge. Its second cell would hide the border.
-    if popup.x > area.x {
-        for y in popup.top()..popup.bottom() {
-            let cell = &mut f.buffer_mut()[(popup.x - 1, y)];
-            if cell.symbol().width() > 1 {
-                cell.reset();
-                cell.set_style(app.theme.base());
-            }
+    let labelled_title;
+    let title = match (&app.create_food_barcode, &app.input_mode) {
+        (Some(code), InputMode::CreateFoodPicker | InputMode::CreateFood) => {
+            labelled_title = format!("Create food · {code}");
+            &labelled_title
         }
-    }
+        _ => title,
+    };
+    let popup = popup_rect(area, height);
     clear(f, app, popup);
     let t = &app.theme;
     let accent = Style::new().fg(t.accent).add_modifier(Modifier::BOLD);
@@ -81,9 +75,14 @@ pub(super) fn render(f: &mut Frame, app: &App, area: Rect) {
         block = block
             .title(Line::from(Span::styled(" * Required ", Style::new().fg(t.fg))).right_aligned());
     }
+    if app.input_mode == InputMode::CreateFood && app.create_food_online.is_some() {
+        let credit = " © Open Food Facts contributors · ODbL 1.0 ";
+        block = block.title_bottom(Span::styled(credit, Style::new().fg(t.fg_dim)));
+    }
     f.render_widget(block, popup);
     let mut form = Form {
         frame: f,
+        app,
         t,
         accent,
         body: Rect::new(popup.x + 3, popup.y + 1, popup.width - 6, popup.height - 2),
@@ -92,7 +91,15 @@ pub(super) fn render(f: &mut Frame, app: &App, area: Rect) {
         InputMode::CreateFoodPicker => {
             for (i, (method, shortcut)) in CHOICES.into_iter().enumerate() {
                 let y = FIRST_CHOICE + i as u16;
-                form.shortcut(2, y, 8, shortcut);
+                let shortcut = match (method, &app.create_food_barcode) {
+                    (CreateFoodMethod::Manual, Some(_)) => {
+                        (shortcut.0, "Enter nutrition and save barcode")
+                    }
+                    _ => shortcut,
+                };
+                form.text(2, y, shortcut.1, Style::new().fg(t.fg));
+                form.shortcut(form.body.width - 6, y, 0, (shortcut.0, ""));
+                form.hit(0, y, form.body.width, Hit::Row(i));
                 if method == app.create_food_method {
                     form.text(0, y, "▸", accent);
                     let row = Rect::new(form.body.x, form.body.y + y, form.body.width, 1);
@@ -106,13 +113,14 @@ pub(super) fn render(f: &mut Frame, app: &App, area: Rect) {
             form.shortcut(third, y, 7, ("Enter", "Open"));
             form.shortcut(2 * third, y, 7, CANCEL);
         }
-        InputMode::CreateFood => form.manual(app),
-        _ => form.recipe(app),
+        InputMode::CreateFood => form.manual(),
+        _ => form.recipe(),
     }
 }
 
 struct Form<'a, 'b> {
     frame: &'a mut Frame<'b>,
+    app: &'a App,
     t: &'a Theme,
     accent: Style,
     body: Rect,
@@ -120,7 +128,7 @@ struct Form<'a, 'b> {
 
 // Editing happens at the end of the field. Keep the cursor in view even for
 // long names, and count terminal columns rather than bytes.
-fn tail(value: &str, width: usize) -> &str {
+pub(super) fn tail(value: &str, width: usize) -> &str {
     let mut left = width;
     for (i, ch) in value.char_indices().rev() {
         let Some(remaining) = left.checked_sub(ch.width().unwrap_or(0)) else {
@@ -142,6 +150,13 @@ fn grams(n: f64) -> String {
 }
 
 impl Form<'_, '_> {
+    /// What a click on `width` columns from here does.
+    fn hit(&self, x: u16, y: u16, width: u16, hit: Hit) {
+        let b = self.body;
+        let area = Rect::new(b.x + x, b.y + y, width, 1);
+        self.app.popup.borrow_mut().add(area.intersection(b), hit);
+    }
+
     fn text(&mut self, x: u16, y: u16, text: &str, style: Style) {
         let b = self.body;
         self.frame
@@ -178,20 +193,29 @@ impl Form<'_, '_> {
 
     fn shortcut(&mut self, x: u16, y: u16, label: u16, (keys, action): Shortcut) {
         let mut pos = x;
-        for key in keys.split('/') {
+        let mut events = vec![];
+        for name in keys.split('/') {
             if pos > x {
                 self.text(pos, y, " / ", self.dim());
                 pos += 3;
             }
-            self.text(pos, y, key, self.accent);
-            pos += key.width() as u16;
+            self.text(pos, y, name, self.accent);
+            let width = name.width() as u16;
+            if let Some((event, _)) = key(name) {
+                self.hit(pos, y, width, Hit::Key(event));
+                events.push(event);
+            }
+            pos += width;
         }
-        self.text(
-            (x + label).max(pos + 2),
-            y,
-            action,
-            Style::new().fg(self.t.fg),
-        );
+        if !action.is_empty() {
+            let at = (x + label).max(pos + 2);
+            self.text(at, y, action, Style::new().fg(self.t.fg));
+            // The words do what any of the keys does, unless those differ.
+            let differ = matches!(events[..], [a, b, ..] if opposite(a, b));
+            if let Some(&event) = events.first().filter(|_| !differ) {
+                self.hit(x, y, at + action.width() as u16 - x, Hit::Key(event));
+            }
+        }
     }
 
     // Reserve the footer first so scrolling can never push a key or an error
@@ -256,23 +280,32 @@ impl Form<'_, '_> {
         }
     }
 
-    fn manual(&mut self, app: &App) {
+    fn manual(&mut self) {
         use CreateFoodField::*;
+        let app = self.app;
         // At 60×16 only the blank rows go away, never fields or shortcuts.
         let mut y = u16::from(self.body.height >= 16);
+        let ml = app.create_food_in_ml();
         for (i, &field) in CreateFoodField::ALL.iter().enumerate() {
             if field == Calories {
                 y += u16::from(self.body.height >= 17);
-                self.section(y, "Nutrition per serving", "Leave blank if unknown");
+                let note = if ml {
+                    "1 ml counts as 1 g"
+                } else {
+                    "Leave blank if unknown"
+                };
+                self.section(y, "Nutrition per serving", note);
                 y += 1;
             }
             let label = match field {
                 Name => "Name *",
+                ServingGrams if ml => "Serving size *",
                 ServingGrams => "Serving weight *",
                 _ => field.label(),
             };
             let unit = match field {
                 Name | ServingName => "",
+                ServingGrams if ml => "ml",
                 Calories => "kcal",
                 Sodium => "mg",
                 _ => "g",
@@ -285,6 +318,7 @@ impl Form<'_, '_> {
                 unit,
                 field == app.create_food_field,
             );
+            self.hit(0, y, self.body.width, Hit::Row(i));
             y += 1;
         }
         let keys: &[Shortcut] = if app.create_food_field == Sodium {
@@ -300,12 +334,13 @@ impl Form<'_, '_> {
         self.footer(keys, app.status_msg.as_deref());
     }
 
-    fn recipe(&mut self, app: &App) {
+    fn recipe(&mut self) {
         use RecipeField::*;
+        let app = self.app;
         let items = &app.recipe_ingredients;
         let total: f64 = items.iter().map(|i| i.gram_weight).sum();
-        let auto = match app.recipe_servings.parse::<f64>() {
-            Ok(n) if n > 0.0 && n.is_finite() && total > 0.0 => {
+        let auto = match typed_number(&app.recipe_servings, numbers::RECIPE_SERVINGS) {
+            Ok(Some(n)) if total > 0.0 => {
                 format!("Auto · {} g", grams(total / n))
             }
             _ => "Auto from ingredients".to_string(),
@@ -320,7 +355,11 @@ impl Form<'_, '_> {
             ),
             (
                 ServingGrams,
-                "Serving weight",
+                if app.recipe_serving_grams.is_empty() {
+                    "Serving weight"
+                } else {
+                    "Fixed weight"
+                },
                 &app.recipe_serving_grams,
                 auto.as_str(),
             ),
@@ -336,8 +375,21 @@ impl Form<'_, '_> {
             };
             let y = i as u16 + 1;
             self.field(y, label, value, hint, unit, active);
+            self.hit(0, y, self.body.width, Hit::Row(i));
             if active && *field == Servings && app.recipe_servings_selected {
                 self.text(22, y, &format!("{value} "), self.t.selected());
+            }
+        }
+        if app.input_mode == InputMode::CreateFoodRecipe && app.recipe_field == ServingGrams {
+            let hint = if app.recipe_serving_grams.is_empty() {
+                "Calculated from ingredients · type to fix weight".to_string()
+            } else {
+                format!("Del  Calculate from ingredients · {auto}")
+            };
+            self.text(2, 5, &hint, self.dim());
+            if !app.recipe_serving_grams.is_empty() {
+                let width = hint.split(" · ").next().unwrap_or_default().width() as u16;
+                self.hit(2, 5, width, Hit::from(KeyCode::Delete));
             }
         }
         let note = if items.is_empty() {
@@ -347,7 +399,7 @@ impl Form<'_, '_> {
         };
         self.section(6, &format!("Ingredients ({}) *", items.len()), &note);
         if app.input_mode == InputMode::RecipeSearch {
-            self.search(app);
+            self.search();
             return;
         }
 
@@ -369,11 +421,9 @@ impl Form<'_, '_> {
                 CANCEL,
             ]
         };
-        let error = if editing && app.recipe_amount_grams().is_none() {
-            Some("Enter a weight above 0 g")
-        } else {
-            app.status_msg.as_deref()
-        };
+        let missing = editing && app.recipe_amount_grams().is_none();
+        let hint = missing.then_some("Enter a weight above 0 g");
+        let error = app.status_msg.as_deref().or(hint);
         let rows = (self.footer(keys, error) - 7) as usize;
         if items.is_empty() {
             if focused {
@@ -381,8 +431,9 @@ impl Form<'_, '_> {
             } else {
                 self.text(2, 7, "No ingredients yet", self.dim());
             }
+            self.hit(0, 7, self.body.width, Hit::Row(FIRST_INGREDIENT));
         }
-        let start = compute_search_scroll_offset(app.recipe_cursor, items.len(), rows);
+        let start = search_top(app, app.recipe_cursor, items.len(), rows);
         for (i, item) in items.iter().enumerate().skip(start).take(rows) {
             let y = 7 + (i - start) as u16;
             let selected = focused && i == app.recipe_cursor;
@@ -402,6 +453,7 @@ impl Form<'_, '_> {
             let amount = truncate_str(&amount, 24);
             let x = self.body.width - amount.width() as u16;
             self.item(y, &item.food_name, selected, x - 2);
+            self.hit(0, y, self.body.width, Hit::Row(FIRST_INGREDIENT + i));
             self.text(x, y, &amount, style);
         }
     }
@@ -416,7 +468,8 @@ impl Form<'_, '_> {
         self.text(2, y, &truncate_str(name, (width - 2) as usize), style);
     }
 
-    fn search(&mut self, app: &App) {
+    fn search(&mut self) {
+        let app = self.app;
         self.field(
             7,
             "Search",
@@ -438,14 +491,11 @@ impl Form<'_, '_> {
             self.text(2, 8, "No matches", self.dim());
         } else {
             let cursor = app.recipe_search_cursor;
-            let start = compute_search_scroll_offset(cursor, results.len(), rows);
+            let start = search_top(app, cursor, results.len(), rows);
             for (i, result) in results.iter().enumerate().skip(start).take(rows) {
-                self.item(
-                    8 + (i - start) as u16,
-                    &result.description,
-                    i == cursor,
-                    self.body.width,
-                );
+                let y = 8 + (i - start) as u16;
+                self.item(y, &result.description, i == cursor, self.body.width);
+                self.hit(0, y, self.body.width, Hit::Row(FIRST_INGREDIENT + i));
             }
         }
     }

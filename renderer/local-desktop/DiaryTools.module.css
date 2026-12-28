@@ -1,0 +1,35 @@
+.tool, .edit {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  line-height: 1.25;
+}
+.tool {
+  min-height: 32px;
+  padding: 5px 10px;
+  font-size: 13px;
+  border-radius: var(--control-radius);
+  border: 1px solid var(--border);
+  color: var(--foreground);
+  background: var(--panel);
+}
+.tool:hover:enabled { border-color: var(--accent); color: var(--accent); }
+.tool:disabled { opacity: .48; }
+.tool[aria-pressed=true] { border-color: var(--accent); color: var(--accent); }
+.edit { text-align: left; overflow-wrap: anywhere; }
+.edit svg { width: 13px; flex: none; color: var(--text-dim); }
+.edit:is(:hover,:focus-visible), .edit:hover svg { color: var(--accent); }
+.error { color: var(--danger); font-size: 13px; }
+@media (max-width: 760px) {
+  /* Undo can fail while the options that show it are closed. */
+  button.error {
+    visibility: visible;
+    position: fixed;
+    inset: auto calc(var(--edge) + env(safe-area-inset-right)) calc(var(--bottom) + 8px) calc(var(--edge) + env(safe-area-inset-left));
+    padding: 12px 14px;
+    border: 1px solid var(--border);
+    border-radius: var(--control-radius);
+    background: var(--surface);
+  }
+}

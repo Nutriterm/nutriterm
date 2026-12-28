@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use super::nutrients::lbs_to_kg;
 use super::records::{self, Rows};
 use super::types::{
     ImportSource, ParsedActivity, ParsedCustomFood, ParsedDailyMeal, ParsedDiaryEntry,
@@ -97,6 +96,7 @@ fn parse_food_logs(
             food_external_id: external_id,
             qty: 1.0,
             gram_weight: 100.0,
+            logged_at: None,
         });
         meal_keys.insert(format!("{}|{}", date, meal));
     }
@@ -196,13 +196,9 @@ fn parse_weights(rows: Rows) -> Vec<ParsedWeight> {
     let mut out = Vec::new();
     for row in rows {
         let date = row["Date"].clone();
-        let lbs = row.get("Weight").and_then(|s| parse_num(s));
-        let Some(lbs) = lbs else { continue };
-        out.push(ParsedWeight {
-            external_id: date.clone(),
-            date,
-            weight_kg: lbs_to_kg(lbs),
-        });
+        let weight = row.get("Weight").and_then(|s| parse_num(s));
+        let Some(weight) = weight else { continue };
+        out.push(ParsedWeight::unlabelled(date, weight));
     }
     out
 }
@@ -231,6 +227,7 @@ fn parse_exercise(rows: Rows) -> Vec<ParsedActivity> {
             name,
             kcal: cal_raw.map(|c| c.abs().round() as i64).unwrap_or(0),
             duration_min: minutes,
+            logged_at: None,
         });
     }
     out
@@ -258,6 +255,11 @@ fn parse_notes(rows: Rows) -> Vec<ParsedNote> {
 
 pub fn parse(files: HashMap<String, String>) -> ParsedImport {
     let mut out = ParsedImport::empty(ImportSource::Loseit);
+    // An export has many files with no diary equivalent. Without food or
+    // weights, an unknown one may be a misspelled name, which stops the import.
+    let diary = files.keys().any(|name| {
+        name.eq_ignore_ascii_case("food-logs.csv") || name.eq_ignore_ascii_case("weights.csv")
+    });
     let mut rows = records::read(&mut out, files, |name| match name {
         "food-logs.csv" => Some("loseit:food_logs"),
         "custom-foods.csv" => Some("loseit:custom_foods"),
@@ -266,14 +268,12 @@ pub fn parse(files: HashMap<String, String>) -> ParsedImport {
         "exercise-logs.csv" => Some("loseit:exercise_logs"),
         "notes.csv" => Some("loseit:notes"),
         "daily-calorie-summary.csv" => Some("computed_locally"),
-        // Extra Lose It! exports with no diary equivalent. Keep this list
-        // explicit so a misspelled food or weight file still stops import.
         "achievements.csv"
         | "fasting-logs.csv"
         | "fasting.csv"
         | "course-progress.csv"
         | "meds.csv" => Some("unsupported_category"),
-        _ => None,
+        _ => diary.then_some("unsupported_category"),
     });
     if let Some(food) = rows.remove("loseit:food_logs") {
         (out.custom_foods, out.diary_entries, out.daily_meals) = parse_food_logs(food);

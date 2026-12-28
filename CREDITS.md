@@ -1,3 +1,4 @@
+<!-- Modified for Nutriterm 1.0 from v0.6.1 on 2026-12-20. -->
 # Credits
 
 nutriterm stands on the shoulders of an enormous amount of freely available data and open source software. Thank you to everyone who has contributed to the resources below.
@@ -23,7 +24,7 @@ Published by the National Institutes of Health Office of Dietary Supplements. Al
 - [world.openfoodfacts.org](https://world.openfoodfacts.org/)
 - License: **Open Database License (ODbL) v1.0** — [opendatacommons.org/licenses/odbl/1-0](https://opendatacommons.org/licenses/odbl/1-0/)
 
-Open Food Facts is a community-maintained global database of food products. Nutriterm supports importing Open Food Facts data but does **not** bundle or redistribute it. If you import Open Food Facts data into your local nutriterm database, any derivative database you then redistribute remains subject to the ODbL, including its share-alike and attribution requirements.
+Open Food Facts is a community-maintained global database of food products. Nutriterm can import Open Food Facts data and look up a barcode or search there when you ask, but does **not** bundle or redistribute it. If you add Open Food Facts data into your local nutriterm database, any derivative database you then redistribute remains subject to the ODbL, including its share-alike and attribution requirements.
 
 ### Built-in supplements dataset
 
@@ -52,7 +53,7 @@ Nutriterm exists because the terminal is underserved by nutrition tooling, and b
 
 ## README artwork and desktop
 
-The sample diary is fictional. The screenshots show Nutriterm running in Kitty on Ubuntu. The desktop uses i3, Picom, Polybar, CAVA, gVim and JetBrains Mono. The terminal colors follow [Sakura Mochi](https://github.com/OldJobobo/omarchy-sakura-mochi-theme) by OldJobobo. The Shade wallpaper was generated with OpenAI’s image generator for Nutriterm.
+The examples use fictional diaries. The terminal screenshots show Nutriterm running in Kitty on Ubuntu. Other captures show the shared desktop and web interface in Chromium and the phone app in mobile WebKit and Chromium. The desktop uses i3, Picom, Polybar, CAVA, gVim and JetBrains Mono. The terminal colors follow [Sakura Mochi](https://github.com/OldJobobo/omarchy-sakura-mochi-theme) by OldJobobo. The Shade wallpaper was generated with OpenAI’s image generator for Nutriterm.
 
 The following notice applies to the Sakura Mochi theme.
 

@@ -225,32 +225,6 @@ fn test_import_from_synthetic_zip() {
 }
 
 #[test]
-fn test_embedded_sr_legacy_zip_is_valid() {
-    let conn = Connection::open_in_memory().unwrap();
-    setup_schema(&conn);
-
-    nutriterm::import::sr_legacy::import_embedded(&conn).unwrap();
-
-    let food_count: i64 = conn
-        .query_row("SELECT COUNT(*) FROM foods", [], |row| row.get(0))
-        .unwrap();
-    assert_eq!(food_count, 7793);
-
-    // Spot check: chicken breast exists with correct calories
-    let cal: f64 = conn
-        .query_row(
-            "SELECT fn.amount FROM food_nutrients fn
-             JOIN foods f ON f.id = fn.food_id
-             WHERE f.description LIKE '%Chicken breast%' AND fn.nutrient_id = 1008
-             LIMIT 1",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert!(cal > 100.0 && cal < 300.0);
-}
-
-#[test]
 fn test_import_from_bundled_zip_file() {
     let zip_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("data/sr_legacy.zip");
     let conn = Connection::open_in_memory().unwrap();
@@ -273,6 +247,19 @@ fn test_import_from_bundled_zip_file() {
         .query_row("SELECT COUNT(*) FROM food_portions", [], |row| row.get(0))
         .unwrap();
     assert_eq!(portion_count, 14449);
+
+    // Spot check: chicken breast exists with correct calories
+    let cal: f64 = conn
+        .query_row(
+            "SELECT fn.amount FROM food_nutrients fn
+             JOIN foods f ON f.id = fn.food_id
+             WHERE f.description LIKE '%Chicken breast%' AND fn.nutrient_id = 1008
+             LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(cal > 100.0 && cal < 300.0);
 }
 
 #[test]

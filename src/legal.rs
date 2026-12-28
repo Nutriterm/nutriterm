@@ -46,6 +46,14 @@ pub const FIRST_RUN_PROMPT: &str = "\
 Press Enter to acknowledge and continue, or Ctrl+C to exit.
 ";
 
+/// Short first-launch notice. D opens the full panel before acknowledgement.
+pub const FIRST_RUN_SUMMARY: &[&str] = &[
+    "Nutriterm is an informational tool, not medical advice.",
+    "Food data can be incomplete or inaccurate. Calorie and nutrient targets are estimates.",
+    "Avoid calorie tracking if you have a history of disordered eating or tracking could harm you.",
+    "Consult a qualified healthcare professional before changing your diet, exercise or supplements.",
+];
+
 /// Disclaimer lines shown in the Options → Legal panel. Long-form
 /// version of the first-run prompt, formatted for the in-app overlay
 /// (no box-drawing header, no "Press Enter" footer). Lines are wrapped
