@@ -22,7 +22,7 @@ README = (ROOT / "README.md").read_text(encoding="utf-8")
 # here and a test that runs it.
 COMMANDS = {
     "Get Started": ["terminal"],
-    "Install From A Release": ["desktop", "server", "docker"],
+    "Install From A Release": ["desktop", "server", "docker", "brew-terminal", "brew-desktop", "cargo", "scoop"],
     "Build From Source": ["clone"],
     "Terminal And CLI": ["build-terminal", "trial"],
     "Desktop": ["build-desktop"],
@@ -33,7 +33,7 @@ COMMANDS = {
     "Scripts And Agents": ["scripts"],
     "Run The Checks And Build An Archive": ["checks"],
 }
-INSTALLS = COMMANDS["Get Started"] + COMMANDS["Install From A Release"]
+INSTALLS = ["terminal", "desktop", "server", "docker"]
 # These open the app. Each screen it shows a new diary, and the key to press there.
 APPS = ["build-terminal", "trial"]
 SCREENS = [("\x1b[?1049h", ""), ("Continue", "\r"), ("acknowledge", "\r"), ("help", "q"), ("\x1b[?1049l", "")]
@@ -50,8 +50,8 @@ def commands():
             found.setdefault(section, []).extend("\n".join(block).strip().split("\n\n"))
             block = None
         elif re.match(r"\s*(```|~~~)", line):
-            if line != "```sh":
-                raise SystemExit(f"README.md has a block under {section} that isn't marked sh")
+            if line not in ("```sh", "```powershell"):
+                raise SystemExit(f"README.md has a block under {section} that isn't marked sh or powershell")
             block = []
         elif title := re.match(r"## (.+)|<summary><strong>(.+?)</strong>", line):
             section = title[1] or title[2]
