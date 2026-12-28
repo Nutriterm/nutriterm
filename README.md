@@ -7,7 +7,7 @@
 </p>
 
 <p align="center"><strong>An open-source, offline, self-hostable nutrition tracker.</strong><br>
-Start in your terminal. Keep your diary on one device or sync it through your own server.</p>
+Available for the terminal, desktop (Windows, macOS and Linux) and phone (Android and iPhone).</p>
 
 <p align="center">
   <a href="https://nutriterm.com/">Website</a> · <a href="TERMINAL.md">Terminal</a> · <a href="desktop/README.md">Desktop</a> · <a href="docs/phones.md">Phone</a> · <a href="web/README.md">Web</a> · <a href="docs/self-hosting.md">Self-Hosting</a>
@@ -15,7 +15,7 @@ Start in your terminal. Keep your diary on one device or sync it through your ow
 
 [![Nutriterm in the terminal, on the desktop and on a phone](docs/showcase/nutriterm.png)](docs/showcase/nutriterm.png)
 
-<p align="center"><a href="docs/diary.png">Diary close-up</a> &nbsp;·&nbsp; <a href="docs/demo.gif">Short demo</a> &nbsp;·&nbsp; <a href="TERMINAL.md#match-your-terminal">Theme setup</a></p>
+<p align="center"><a href="docs/showcase/diary.png">Diary close-up</a> &nbsp;·&nbsp; <a href="docs/demo.gif">Short demo</a> &nbsp;·&nbsp; <a href="TERMINAL.md#match-your-terminal">Theme setup</a></p>
 
 Search **13,324 foods and supplements** offline, log a serving and see how it changes your daily totals. Save meals you make often so you can log them again in seconds.
 
@@ -59,7 +59,7 @@ The [script](https://github.com/Nutriterm/nutriterm/blob/main/install.sh) checks
 
 | App | What You Need |
 | --- | --- |
-| [Terminal And CLI](TERMINAL.md#install-the-command) | [Linux x86-64 or Apple silicon Mac](TERMINAL.md#install-it-by-hand) · [Windows with WSL2](TERMINAL.md#windows-with-wsl2) |
+| [Terminal&nbsp;And&nbsp;CLI](TERMINAL.md#install-the-command) | [Linux x86-64 or Apple silicon Mac](TERMINAL.md#install-it-by-hand) · [Windows with WSL2](TERMINAL.md#windows-with-wsl2) |
 | Desktop | [Linux x86-64](desktop/README.md#linux) · [Apple silicon Mac](desktop/README.md#macos) · [Windows x64](desktop/README.md#windows) |
 | Phone | [Android 10+](docs/phones.md#android) · [iPhone with iOS 16+, built on a Mac with Xcode](docs/phones.md#iphone) |
 | Browser | An existing [web host and browser key](web/README.md#open-your-diary), or start your own with the [Linux kit](docs/self-hosting.md#linux-kit) or [Docker Compose](docs/self-hosting.md#docker-compose) |
