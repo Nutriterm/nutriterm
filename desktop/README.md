@@ -75,7 +75,9 @@ For a separate diary, quit the app and run this. If you used the command above, 
 ## Windows
 
 1. Download [`Nutriterm-1.0.0-Windows-x64-Setup.exe`](https://github.com/Nutriterm/nutriterm/releases/download/v1.0.0/Nutriterm-1.0.0-Windows-x64-Setup.exe).
-2. Open it, choose the installation folder and launch **Nutriterm** from Start. The app and its installer are signed by Richly Labs Inc. Windows can still ask before it opens a new release.
+2. Open it, choose the installation folder and launch **Nutriterm** from Start. The app and its installer are signed by Richly Labs Inc.
+
+   Windows can still show **Windows protected your PC** for a new release. Choose **More info**, check that the publisher includes Richly Labs Inc. and choose **Run anyway**.
 3. [Start logging](#first-launch).
 
 **Doesn’t open?** Check **Settings → Apps → Installed apps** for Microsoft Edge WebView2 Runtime. Windows 11 [normally includes it](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/distribution). The Nutriterm installer doesn’t install it. If it’s missing, run Microsoft’s [WebView2 Evergreen Bootstrapper](https://developer.microsoft.com/microsoft-edge/webview2/).
