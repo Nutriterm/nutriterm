@@ -22,7 +22,7 @@ README = (ROOT / "README.md").read_text(encoding="utf-8")
 # here and a test that runs it.
 COMMANDS = {
     "Get Started": ["terminal"],
-    "Install From A Release": ["desktop", "server", "docker", "brew-terminal", "brew-desktop", "cargo", "scoop"],
+    "Install From A Release": ["desktop", "server", "docker", "brew-terminal", "brew-desktop", "cargo", "winget", "scoop"],
     "Build From Source": ["clone"],
     "Terminal And CLI": ["build-terminal", "trial"],
     "Desktop": ["build-desktop"],

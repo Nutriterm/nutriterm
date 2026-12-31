@@ -73,6 +73,12 @@ brew tap nutriterm/tap && brew install --cask nutriterm/tap/nutriterm-app
 cargo install nutriterm --locked
 ```
 
+**Desktop app with WinGet**, on Windows:
+
+```powershell
+winget install RichlyLabs.Nutriterm
+```
+
 **Desktop app with Scoop**, on Windows:
 
 ```powershell
